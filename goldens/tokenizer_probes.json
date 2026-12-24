@@ -1,0 +1,917 @@
+{
+  "note": "probes 1-5 use parse_special=true (default parsing); probe 6 uses parse_special=false over tag-like plaintext",
+  "probes": [
+    {
+      "add_special": false,
+      "id": "ascii_prose",
+      "label": "ASCII prose",
+      "n_tokens": 18,
+      "parse_special": true,
+      "text": "The quick brown fox jumps over the lazy dog while the sun sets behind the quiet harbor.",
+      "tokens": [
+        {
+          "id": 2599,
+          "piece": "The"
+        },
+        {
+          "id": 15327,
+          "piece": " quick"
+        },
+        {
+          "id": 47938,
+          "piece": " brown"
+        },
+        {
+          "id": 142486,
+          "piece": " fox"
+        },
+        {
+          "id": 148678,
+          "piece": " jumps"
+        },
+        {
+          "id": 2584,
+          "piece": " over"
+        },
+        {
+          "id": 1327,
+          "piece": " the"
+        },
+        {
+          "id": 58479,
+          "piece": " lazy"
+        },
+        {
+          "id": 17234,
+          "piece": " dog"
+        },
+        {
+          "id": 4770,
+          "piece": " while"
+        },
+        {
+          "id": 1327,
+          "piece": " the"
+        },
+        {
+          "id": 14792,
+          "piece": " sun"
+        },
+        {
+          "id": 19706,
+          "piece": " sets"
+        },
+        {
+          "id": 20917,
+          "piece": " behind"
+        },
+        {
+          "id": 1327,
+          "piece": " the"
+        },
+        {
+          "id": 38546,
+          "piece": " quiet"
+        },
+        {
+          "id": 112786,
+          "piece": " harbor"
+        },
+        {
+          "id": 1046,
+          "piece": "."
+        }
+      ]
+    },
+    {
+      "add_special": false,
+      "id": "c_code",
+      "label": "C code",
+      "n_tokens": 54,
+      "parse_special": true,
+      "text": "int main(void) {\n    int *p = malloc(sizeof(int) * 16);\n    for (int i = 0; i < 16; i++) { p[i] = i * i; }\n    free(p);\n    return 0;\n}\n",
+      "tokens": [
+        {
+          "id": 1615,
+          "piece": "int"
+        },
+        {
+          "id": 4271,
+          "piece": " main"
+        },
+        {
+          "id": 22281,
+          "piece": "(void"
+        },
+        {
+          "id": 1041,
+          "piece": ")"
+        },
+        {
+          "id": 1503,
+          "piece": " {\n"
+        },
+        {
+          "id": 1284,
+          "piece": "   "
+        },
+        {
+          "id": 2105,
+          "piece": " int"
+        },
+        {
+          "id": 1549,
+          "piece": " *"
+        },
+        {
+          "id": 1112,
+          "piece": "p"
+        },
+        {
+          "id": 1354,
+          "piece": " ="
+        },
+        {
+          "id": 76276,
+          "piece": " malloc"
+        },
+        {
+          "id": 69616,
+          "piece": "(sizeof"
+        },
+        {
+          "id": 5232,
+          "piece": "(int"
+        },
+        {
+          "id": 1041,
+          "piece": ")"
+        },
+        {
+          "id": 1549,
+          "piece": " *"
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1941,
+          "piece": "16"
+        },
+        {
+          "id": 1462,
+          "piece": ");\n"
+        },
+        {
+          "id": 1284,
+          "piece": "   "
+        },
+        {
+          "id": 1476,
+          "piece": " for"
+        },
+        {
+          "id": 1338,
+          "piece": " ("
+        },
+        {
+          "id": 1615,
+          "piece": "int"
+        },
+        {
+          "id": 1607,
+          "piece": " i"
+        },
+        {
+          "id": 1354,
+          "piece": " ="
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1048,
+          "piece": "0"
+        },
+        {
+          "id": 1059,
+          "piece": ";"
+        },
+        {
+          "id": 1607,
+          "piece": " i"
+        },
+        {
+          "id": 1453,
+          "piece": " <"
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1941,
+          "piece": "16"
+        },
+        {
+          "id": 1059,
+          "piece": ";"
+        },
+        {
+          "id": 1607,
+          "piece": " i"
+        },
+        {
+          "id": 8018,
+          "piece": "++)"
+        },
+        {
+          "id": 1426,
+          "piece": " {"
+        },
+        {
+          "id": 1276,
+          "piece": " p"
+        },
+        {
+          "id": 3428,
+          "piece": "[i"
+        },
+        {
+          "id": 1093,
+          "piece": "]"
+        },
+        {
+          "id": 1354,
+          "piece": " ="
+        },
+        {
+          "id": 1607,
+          "piece": " i"
+        },
+        {
+          "id": 1549,
+          "piece": " *"
+        },
+        {
+          "id": 1607,
+          "piece": " i"
+        },
+        {
+          "id": 1059,
+          "piece": ";"
+        },
+        {
+          "id": 1865,
+          "piece": " }\n"
+        },
+        {
+          "id": 1284,
+          "piece": "   "
+        },
+        {
+          "id": 7124,
+          "piece": " free"
+        },
+        {
+          "id": 5689,
+          "piece": "(p"
+        },
+        {
+          "id": 1462,
+          "piece": ");\n"
+        },
+        {
+          "id": 1284,
+          "piece": "   "
+        },
+        {
+          "id": 1919,
+          "piece": " return"
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1048,
+          "piece": "0"
+        },
+        {
+          "id": 1357,
+          "piece": ";\n"
+        },
+        {
+          "id": 1869,
+          "piece": "}\n"
+        }
+      ]
+    },
+    {
+      "add_special": false,
+      "id": "utf8_emoji",
+      "label": "UTF-8 / emoji",
+      "n_tokens": 29,
+      "parse_special": true,
+      "text": "Greetings from Zürich — café, naïve, 日本語テキスト, 🚀🦖✨, Ωμέγα, и мир!",
+      "tokens": [
+        {
+          "id": 1071,
+          "piece": "G"
+        },
+        {
+          "id": 219023,
+          "piece": "reetings"
+        },
+        {
+          "id": 1848,
+          "piece": " from"
+        },
+        {
+          "id": 80815,
+          "piece": " Zürich"
+        },
+        {
+          "id": 3206,
+          "piece": " —"
+        },
+        {
+          "id": 37862,
+          "piece": " café"
+        },
+        {
+          "id": 1044,
+          "piece": ","
+        },
+        {
+          "id": 191875,
+          "piece": " naï"
+        },
+        {
+          "id": 1651,
+          "piece": "ve"
+        },
+        {
+          "id": 1044,
+          "piece": ","
+        },
+        {
+          "id": 72127,
+          "piece": " 日本"
+        },
+        {
+          "id": 54456,
+          "piece": "語"
+        },
+        {
+          "id": 248257,
+          "piece": "テキスト"
+        },
+        {
+          "id": 1044,
+          "piece": ","
+        },
+        {
+          "id": 14809,
+          "piece": " �"
+        },
+        {
+          "id": 1154,
+          "piece": "�"
+        },
+        {
+          "id": 1128,
+          "piece": "�"
+        },
+        {
+          "id": 9895,
+          "piece": "�"
+        },
+        {
+          "id": 1166,
+          "piece": "�"
+        },
+        {
+          "id": 1150,
+          "piece": "�"
+        },
+        {
+          "id": 199476,
+          "piece": "✨"
+        },
+        {
+          "id": 1044,
+          "piece": ","
+        },
+        {
+          "id": 158641,
+          "piece": " Ω"
+        },
+        {
+          "id": 28006,
+          "piece": "μέ"
+        },
+        {
+          "id": 175965,
+          "piece": "γα"
+        },
+        {
+          "id": 1044,
+          "piece": ","
+        },
+        {
+          "id": 1680,
+          "piece": " и"
+        },
+        {
+          "id": 41964,
+          "piece": " мир"
+        },
+        {
+          "id": 1033,
+          "piece": "!"
+        }
+      ]
+    },
+    {
+      "add_special": false,
+      "id": "whitespace_numbers",
+      "label": "whitespace / numbers",
+      "n_tokens": 39,
+      "parse_special": true,
+      "text": "  0123456789  -42  3.14159  2.718e-10\n\t\t0x1F  1000000  007  \n",
+      "tokens": [
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1048,
+          "piece": "0"
+        },
+        {
+          "id": 9768,
+          "piece": "123"
+        },
+        {
+          "id": 17635,
+          "piece": "456"
+        },
+        {
+          "id": 21385,
+          "piece": "789"
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1389,
+          "piece": " -"
+        },
+        {
+          "id": 4100,
+          "piece": "42"
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1051,
+          "piece": "3"
+        },
+        {
+          "id": 1046,
+          "piece": "."
+        },
+        {
+          "id": 1963,
+          "piece": "14"
+        },
+        {
+          "id": 19286,
+          "piece": "159"
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1050,
+          "piece": "2"
+        },
+        {
+          "id": 1046,
+          "piece": "."
+        },
+        {
+          "id": 36696,
+          "piece": "718"
+        },
+        {
+          "id": 1101,
+          "piece": "e"
+        },
+        {
+          "id": 1045,
+          "piece": "-"
+        },
+        {
+          "id": 1585,
+          "piece": "10"
+        },
+        {
+          "id": 1010,
+          "piece": "\n"
+        },
+        {
+          "id": 1009,
+          "piece": "\t"
+        },
+        {
+          "id": 1009,
+          "piece": "\t"
+        },
+        {
+          "id": 1048,
+          "piece": "0"
+        },
+        {
+          "id": 1120,
+          "piece": "x"
+        },
+        {
+          "id": 1049,
+          "piece": "1"
+        },
+        {
+          "id": 1070,
+          "piece": "F"
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1049,
+          "piece": "1"
+        },
+        {
+          "id": 1860,
+          "piece": "000"
+        },
+        {
+          "id": 1860,
+          "piece": "000"
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 5326,
+          "piece": "007"
+        },
+        {
+          "id": 4414,
+          "piece": "  \n"
+        }
+      ]
+    },
+    {
+      "add_special": false,
+      "id": "repeated_word",
+      "label": "long repeated word",
+      "n_tokens": 38,
+      "parse_special": true,
+      "text": "buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer buffer ring",
+      "tokens": [
+        {
+          "id": 16411,
+          "piece": "buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 15518,
+          "piece": " buffer"
+        },
+        {
+          "id": 11911,
+          "piece": " ring"
+        }
+      ]
+    },
+    {
+      "add_special": false,
+      "id": "bracket_tags",
+      "label": "brackets/tags resembling special tokens (parse_special = false)",
+      "n_tokens": 35,
+      "parse_special": false,
+      "text": "<|begin_of_text|> <|user|> hello <|end_of_text|> <s>[INST] like </s> [TAG] {\"a\": 1} <real/>",
+      "tokens": [
+        {
+          "id": 210677,
+          "piece": "<|"
+        },
+        {
+          "id": 3616,
+          "piece": "begin"
+        },
+        {
+          "id": 11276,
+          "piece": "_of"
+        },
+        {
+          "id": 13450,
+          "piece": "_text"
+        },
+        {
+          "id": 76921,
+          "piece": "|>"
+        },
+        {
+          "id": 109505,
+          "piece": " <|"
+        },
+        {
+          "id": 2837,
+          "piece": "user"
+        },
+        {
+          "id": 76921,
+          "piece": "|>"
+        },
+        {
+          "id": 67951,
+          "piece": " hello"
+        },
+        {
+          "id": 109505,
+          "piece": " <|"
+        },
+        {
+          "id": 1459,
+          "piece": "end"
+        },
+        {
+          "id": 11276,
+          "piece": "_of"
+        },
+        {
+          "id": 13450,
+          "piece": "_text"
+        },
+        {
+          "id": 76921,
+          "piece": "|>"
+        },
+        {
+          "id": 1453,
+          "piece": " <"
+        },
+        {
+          "id": 1115,
+          "piece": "s"
+        },
+        {
+          "id": 97437,
+          "piece": ">["
+        },
+        {
+          "id": 213975,
+          "piece": "INST"
+        },
+        {
+          "id": 1093,
+          "piece": "]"
+        },
+        {
+          "id": 4107,
+          "piece": " like"
+        },
+        {
+          "id": 2129,
+          "piece": " </"
+        },
+        {
+          "id": 1115,
+          "piece": "s"
+        },
+        {
+          "id": 1062,
+          "piece": ">"
+        },
+        {
+          "id": 1638,
+          "piece": " ["
+        },
+        {
+          "id": 113142,
+          "piece": "TAG"
+        },
+        {
+          "id": 1093,
+          "piece": "]"
+        },
+        {
+          "id": 6333,
+          "piece": " {\""
+        },
+        {
+          "id": 1097,
+          "piece": "a"
+        },
+        {
+          "id": 1557,
+          "piece": "\":"
+        },
+        {
+          "id": 1032,
+          "piece": " "
+        },
+        {
+          "id": 1049,
+          "piece": "1"
+        },
+        {
+          "id": 1125,
+          "piece": "}"
+        },
+        {
+          "id": 1453,
+          "piece": " <"
+        },
+        {
+          "id": 18982,
+          "piece": "real"
+        },
+        {
+          "id": 46096,
+          "piece": "/>"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,398 @@
+{
+  "n_tokens": 97,
+  "prompt_text": "I'm building a telemetry logger for an embedded C11 project and I need a single-producer single-consumer ring buffer that never blocks and never allocates after init. The producer runs in interrupt context, the consumer in a normal thread. Explain in plain prose why a relaxed load is not enough for the index the other thread writes, then show a short complete C11 snippet of the push and pop functions with the correct atomics and the cache-line padding you would actually ship.",
+  "tokenize": {
+    "add_special": true,
+    "parse_special": false
+  },
+  "tokens": [
+    {
+      "id": 1,
+      "piece": "<s>"
+    },
+    {
+      "id": 1073,
+      "piece": "I"
+    },
+    {
+      "id": 6466,
+      "piece": "'m"
+    },
+    {
+      "id": 14278,
+      "piece": " building"
+    },
+    {
+      "id": 1263,
+      "piece": " a"
+    },
+    {
+      "id": 215686,
+      "piece": " telemetry"
+    },
+    {
+      "id": 21456,
+      "piece": " logger"
+    },
+    {
+      "id": 1476,
+      "piece": " for"
+    },
+    {
+      "id": 1351,
+      "piece": " an"
+    },
+    {
+      "id": 54647,
+      "piece": " embedded"
+    },
+    {
+      "id": 1366,
+      "piece": " C"
+    },
+    {
+      "id": 1787,
+      "piece": "11"
+    },
+    {
+      "id": 5231,
+      "piece": " project"
+    },
+    {
+      "id": 1413,
+      "piece": " and"
+    },
+    {
+      "id": 1408,
+      "piece": " I"
+    },
+    {
+      "id": 2731,
+      "piece": " need"
+    },
+    {
+      "id": 1263,
+      "piece": " a"
+    },
+    {
+      "id": 8383,
+      "piece": " single"
+    },
+    {
+      "id": 11786,
+      "piece": "-pro"
+    },
+    {
+      "id": 37523,
+      "piece": "ducer"
+    },
+    {
+      "id": 8383,
+      "piece": " single"
+    },
+    {
+      "id": 22604,
+      "piece": "-con"
+    },
+    {
+      "id": 29444,
+      "piece": "sumer"
+    },
+    {
+      "id": 11911,
+      "piece": " ring"
+    },
+    {
+      "id": 15518,
+      "piece": " buffer"
+    },
+    {
+      "id": 1721,
+      "piece": " that"
+    },
+    {
+      "id": 11174,
+      "piece": " never"
+    },
+    {
+      "id": 32153,
+      "piece": " blocks"
+    },
+    {
+      "id": 1413,
+      "piece": " and"
+    },
+    {
+      "id": 11174,
+      "piece": " never"
+    },
+    {
+      "id": 20928,
+      "piece": " alloc"
+    },
+    {
+      "id": 2959,
+      "piece": "ates"
+    },
+    {
+      "id": 4750,
+      "piece": " after"
+    },
+    {
+      "id": 5764,
+      "piece": " init"
+    },
+    {
+      "id": 1046,
+      "piece": "."
+    },
+    {
+      "id": 1879,
+      "piece": " The"
+    },
+    {
+      "id": 61977,
+      "piece": " producer"
+    },
+    {
+      "id": 27177,
+      "piece": " runs"
+    },
+    {
+      "id": 1320,
+      "piece": " in"
+    },
+    {
+      "id": 39550,
+      "piece": " interrupt"
+    },
+    {
+      "id": 5497,
+      "piece": " context"
+    },
+    {
+      "id": 1044,
+      "piece": ","
+    },
+    {
+      "id": 1327,
+      "piece": " the"
+    },
+    {
+      "id": 33886,
+      "piece": " consumer"
+    },
+    {
+      "id": 1320,
+      "piece": " in"
+    },
+    {
+      "id": 1263,
+      "piece": " a"
+    },
+    {
+      "id": 7932,
+      "piece": " normal"
+    },
+    {
+      "id": 12272,
+      "piece": " thread"
+    },
+    {
+      "id": 1046,
+      "piece": "."
+    },
+    {
+      "id": 114556,
+      "piece": " Explain"
+    },
+    {
+      "id": 1320,
+      "piece": " in"
+    },
+    {
+      "id": 42182,
+      "piece": " plain"
+    },
+    {
+      "id": 70729,
+      "piece": " prose"
+    },
+    {
+      "id": 11564,
+      "piece": " why"
+    },
+    {
+      "id": 1263,
+      "piece": " a"
+    },
+    {
+      "id": 106745,
+      "piece": " relaxed"
+    },
+    {
+      "id": 8767,
+      "piece": " load"
+    },
+    {
+      "id": 1460,
+      "piece": " is"
+    },
+    {
+      "id": 1913,
+      "piece": " not"
+    },
+    {
+      "id": 14249,
+      "piece": " enough"
+    },
+    {
+      "id": 1476,
+      "piece": " for"
+    },
+    {
+      "id": 1327,
+      "piece": " the"
+    },
+    {
+      "id": 6109,
+      "piece": " index"
+    },
+    {
+      "id": 1327,
+      "piece": " the"
+    },
+    {
+      "id": 3370,
+      "piece": " other"
+    },
+    {
+      "id": 12272,
+      "piece": " thread"
+    },
+    {
+      "id": 69488,
+      "piece": " writes"
+    },
+    {
+      "id": 1044,
+      "piece": ","
+    },
+    {
+      "id": 3351,
+      "piece": " then"
+    },
+    {
+      "id": 3513,
+      "piece": " show"
+    },
+    {
+      "id": 1263,
+      "piece": " a"
+    },
+    {
+      "id": 9210,
+      "piece": " short"
+    },
+    {
+      "id": 9396,
+      "piece": " complete"
+    },
+    {
+      "id": 1366,
+      "piece": " C"
+    },
+    {
+      "id": 1787,
+      "piece": "11"
+    },
+    {
+      "id": 101584,
+      "piece": " snippet"
+    },
+    {
+      "id": 1398,
+      "piece": " of"
+    },
+    {
+      "id": 1327,
+      "piece": " the"
+    },
+    {
+      "id": 15080,
+      "piece": " push"
+    },
+    {
+      "id": 1413,
+      "piece": " and"
+    },
+    {
+      "id": 4499,
+      "piece": " pop"
+    },
+    {
+      "id": 11647,
+      "piece": " functions"
+    },
+    {
+      "id": 1724,
+      "piece": " with"
+    },
+    {
+      "id": 1327,
+      "piece": " the"
+    },
+    {
+      "id": 6342,
+      "piece": " correct"
+    },
+    {
+      "id": 47533,
+      "piece": " atom"
+    },
+    {
+      "id": 2756,
+      "piece": "ics"
+    },
+    {
+      "id": 1413,
+      "piece": " and"
+    },
+    {
+      "id": 1327,
+      "piece": " the"
+    },
+    {
+      "id": 19756,
+      "piece": " cache"
+    },
+    {
+      "id": 20328,
+      "piece": "-line"
+    },
+    {
+      "id": 12281,
+      "piece": " padding"
+    },
+    {
+      "id": 2072,
+      "piece": " you"
+    },
+    {
+      "id": 3801,
+      "piece": " would"
+    },
+    {
+      "id": 12412,
+      "piece": " actually"
+    },
+    {
+      "id": 27259,
+      "piece": " ship"
+    },
+    {
+      "id": 1046,
+      "piece": "."
+    }
+  ]
+}

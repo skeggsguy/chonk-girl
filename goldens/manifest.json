@@ -1,0 +1,196 @@
+{
+  "capture": {
+    "archive": "tensors.bin",
+    "callback": "llama_context_params::cb_eval via ggml_backend_sched",
+    "layout": "CHKG | u32 count | per tensor: u32 name_len, name, i32 ggml_type, i64 ne[4], u64 nbytes, raw bytes (little-endian)",
+    "pass": "first prompt evaluation pass only (eval_pass == 0)",
+    "selection": "checkpoint tensor names, first occurrence per name"
+  },
+  "model": "/Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "n_tensors": 15,
+  "n_vocab": 262144,
+  "tensors": [
+    {
+      "ggml_type": 0,
+      "name": "embd",
+      "nbytes": 1191936,
+      "ne": [
+        3072,
+        97,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "attn_norm-0",
+      "nbytes": 1191936,
+      "ne": [
+        3072,
+        97,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "l_out-0",
+      "nbytes": 3575808,
+      "ne": [
+        3,
+        297984,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "attn_norm-1",
+      "nbytes": 1191936,
+      "ne": [
+        3072,
+        97,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "l_out-1",
+      "nbytes": 3575808,
+      "ne": [
+        3,
+        297984,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "attn_norm-2",
+      "nbytes": 1191936,
+      "ne": [
+        3072,
+        97,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "l_out-2",
+      "nbytes": 3575808,
+      "ne": [
+        3,
+        297984,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "attn_norm-3",
+      "nbytes": 1191936,
+      "ne": [
+        3072,
+        97,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "ffn_moe_probs-3",
+      "nbytes": 198656,
+      "ne": [
+        512,
+        97,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 26,
+      "name": "ffn_moe_topk-3",
+      "nbytes": 196648,
+      "ne": [
+        10,
+        97,
+        1,
+        1
+      ],
+      "type_name": "i32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "ffn_moe_weights-3",
+      "nbytes": 3880,
+      "ne": [
+        1,
+        10,
+        97,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "l_out-3",
+      "nbytes": 3575808,
+      "ne": [
+        3,
+        297984,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "l_out-39",
+      "nbytes": 3575808,
+      "ne": [
+        3,
+        297984,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "result_norm",
+      "nbytes": 12288,
+      "ne": [
+        3072,
+        1,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    },
+    {
+      "ggml_type": 0,
+      "name": "result_output",
+      "nbytes": 1048576,
+      "ne": [
+        262144,
+        1,
+        1,
+        1
+      ],
+      "type_name": "f32"
+    }
+  ],
+  "tool": "capture_goldens",
+  "total_bytes": 25298768
+}

@@ -1,0 +1,265 @@
+{
+  "n_gen_requested": 64,
+  "n_generated": 64,
+  "sampling": "greedy argmax over raw logits, first-max tie-break, no penalties",
+  "stop_reason": "n_gen",
+  "text": " Keep it under 100 lines.\n\nWe are building a single-producer single-consumer (SPSC) ring buffer for an embedded C11 project.\n Requirements:\n   - Never blocks, never allocates after init.\n   - Producer runs in interrupt context, consumer in a normal thread.\n   - We need to explain why",
+  "tokens": [
+    {
+      "id": 44001,
+      "piece": " Keep"
+    },
+    {
+      "id": 1732,
+      "piece": " it"
+    },
+    {
+      "id": 3806,
+      "piece": " under"
+    },
+    {
+      "id": 1032,
+      "piece": " "
+    },
+    {
+      "id": 2270,
+      "piece": "100"
+    },
+    {
+      "id": 13395,
+      "piece": " lines"
+    },
+    {
+      "id": 1369,
+      "piece": ".\n\n"
+    },
+    {
+      "id": 4359,
+      "piece": "We"
+    },
+    {
+      "id": 1907,
+      "piece": " are"
+    },
+    {
+      "id": 14278,
+      "piece": " building"
+    },
+    {
+      "id": 1263,
+      "piece": " a"
+    },
+    {
+      "id": 8383,
+      "piece": " single"
+    },
+    {
+      "id": 11786,
+      "piece": "-pro"
+    },
+    {
+      "id": 37523,
+      "piece": "ducer"
+    },
+    {
+      "id": 8383,
+      "piece": " single"
+    },
+    {
+      "id": 22604,
+      "piece": "-con"
+    },
+    {
+      "id": 29444,
+      "piece": "sumer"
+    },
+    {
+      "id": 1338,
+      "piece": " ("
+    },
+    {
+      "id": 1083,
+      "piece": "S"
+    },
+    {
+      "id": 143690,
+      "piece": "PSC"
+    },
+    {
+      "id": 1041,
+      "piece": ")"
+    },
+    {
+      "id": 11911,
+      "piece": " ring"
+    },
+    {
+      "id": 15518,
+      "piece": " buffer"
+    },
+    {
+      "id": 1476,
+      "piece": " for"
+    },
+    {
+      "id": 1351,
+      "piece": " an"
+    },
+    {
+      "id": 54647,
+      "piece": " embedded"
+    },
+    {
+      "id": 1366,
+      "piece": " C"
+    },
+    {
+      "id": 1787,
+      "piece": "11"
+    },
+    {
+      "id": 5231,
+      "piece": " project"
+    },
+    {
+      "id": 1452,
+      "piece": ".\n"
+    },
+    {
+      "id": 54429,
+      "piece": " Requirements"
+    },
+    {
+      "id": 1708,
+      "piece": ":\n"
+    },
+    {
+      "id": 1256,
+      "piece": "  "
+    },
+    {
+      "id": 1389,
+      "piece": " -"
+    },
+    {
+      "id": 42768,
+      "piece": " Never"
+    },
+    {
+      "id": 32153,
+      "piece": " blocks"
+    },
+    {
+      "id": 1044,
+      "piece": ","
+    },
+    {
+      "id": 11174,
+      "piece": " never"
+    },
+    {
+      "id": 20928,
+      "piece": " alloc"
+    },
+    {
+      "id": 2959,
+      "piece": "ates"
+    },
+    {
+      "id": 4750,
+      "piece": " after"
+    },
+    {
+      "id": 5764,
+      "piece": " init"
+    },
+    {
+      "id": 1452,
+      "piece": ".\n"
+    },
+    {
+      "id": 1256,
+      "piece": "  "
+    },
+    {
+      "id": 1389,
+      "piece": " -"
+    },
+    {
+      "id": 141113,
+      "piece": " Producer"
+    },
+    {
+      "id": 27177,
+      "piece": " runs"
+    },
+    {
+      "id": 1320,
+      "piece": " in"
+    },
+    {
+      "id": 39550,
+      "piece": " interrupt"
+    },
+    {
+      "id": 5497,
+      "piece": " context"
+    },
+    {
+      "id": 1044,
+      "piece": ","
+    },
+    {
+      "id": 33886,
+      "piece": " consumer"
+    },
+    {
+      "id": 1320,
+      "piece": " in"
+    },
+    {
+      "id": 1263,
+      "piece": " a"
+    },
+    {
+      "id": 7932,
+      "piece": " normal"
+    },
+    {
+      "id": 12272,
+      "piece": " thread"
+    },
+    {
+      "id": 1452,
+      "piece": ".\n"
+    },
+    {
+      "id": 1256,
+      "piece": "  "
+    },
+    {
+      "id": 1389,
+      "piece": " -"
+    },
+    {
+      "id": 2831,
+      "piece": " We"
+    },
+    {
+      "id": 2731,
+      "piece": " need"
+    },
+    {
+      "id": 1376,
+      "piece": " to"
+    },
+    {
+      "id": 26787,
+      "piece": " explain"
+    },
+    {
+      "id": 11564,
+      "piece": " why"
+    }
+  ]
+}

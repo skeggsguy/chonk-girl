@@ -25,7 +25,8 @@ extern "C" {
 #endif
 
 /* Max experts per lookup_and_fetch / prefetch_carousel call (plan arrays). */
-#define CHONK_DESK_MAX_BATCH 64
+#define CHONK_DESK_MAX_BATCH  64
+#define CHONK_DESK_MAX_SPLITS 4
 
 enum {
     CHONK_DESK_OK     =  0,
@@ -94,11 +95,16 @@ chonk_desk_t *chonk_desk_init(uint8_t *pool_base,
                               uint32_t n_workers);
 
 /*
- * Attach a read-only drive fd as split `split_idx` (0 or 1). The desk applies
- * fcntl(fd, F_NOCACHE, 1) and uses the fd as-is (never closes it). n_drives
- * becomes max(n_drives, split_idx + 1); 1 or 2 drives are supported.
+ * Attach a read-only drive fd for (drive_idx, split_idx) where drive_idx is
+ * 0 or 1 (identical model copies across 1-2 SSDs) and split_idx is 0..3
+ * (GGUF split shard index matching loc->up_split / loc->down_split).
+ * Applies fcntl(fd, F_NOCACHE, 1) and never closes the fd.
  */
-int chonk_desk_add_drive(chonk_desk_t *desk, uint32_t split_idx, int fd);
+int chonk_desk_add_drive_split(chonk_desk_t *desk, uint32_t drive_idx,
+                               uint32_t split_idx, int fd);
+
+/* Convenience wrapper attaching split_idx = 0 on drive `drive_idx` (0 or 1). */
+int chonk_desk_add_drive(chonk_desk_t *desk, uint32_t drive_idx, int fd);
 
 /* Tie-break bandwidth weights used when both drives have equal in-flight
  * counts (default 0.53 / 0.47; ignored when only one drive is active). */

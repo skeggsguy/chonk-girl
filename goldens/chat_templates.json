@@ -1,0 +1,159 @@
+{
+  "fixed_now_epoch": 1767225600,
+  "fixtures": [
+    {
+      "id": "simple_chat",
+      "note": "Single user turn, generation prompt appended.",
+      "renders": [
+        {
+          "enable_thinking": true,
+          "label": "default",
+          "rendered_ok": true,
+          "rendered_prompt": "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]In two sentences, explain what a memory-mapped file is and when you would use one.[/INST]"
+        }
+      ],
+      "request": {
+        "messages": [
+          {
+            "content": "In two sentences, explain what a memory-mapped file is and when you would use one.",
+            "role": "user"
+          }
+        ]
+      }
+    },
+    {
+      "id": "system_multi_turn",
+      "note": "System prompt plus a multi-turn user/assistant/user history.",
+      "renders": [
+        {
+          "enable_thinking": true,
+          "label": "default",
+          "rendered_ok": true,
+          "rendered_prompt": "[SYSTEM_PROMPT]You are a concise senior C++ engineer. Answer in short paragraphs.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is the difference between std::unique_ptr and std::shared_ptr?[/INST]unique_ptr owns its object exclusively; shared_ptr shares ownership via reference counting.</s>[INST]And when would you still pick unique_ptr over shared_ptr?[/INST]"
+        }
+      ],
+      "request": {
+        "messages": [
+          {
+            "content": "You are a concise senior C++ engineer. Answer in short paragraphs.",
+            "role": "system"
+          },
+          {
+            "content": "What is the difference between std::unique_ptr and std::shared_ptr?",
+            "role": "user"
+          },
+          {
+            "content": "unique_ptr owns its object exclusively; shared_ptr shares ownership via reference counting.",
+            "role": "assistant"
+          },
+          {
+            "content": "And when would you still pick unique_ptr over shared_ptr?",
+            "role": "user"
+          }
+        ]
+      }
+    },
+    {
+      "id": "tool_call_turn",
+      "note": "Tool definitions plus an assistant tool_call turn and its tool result.",
+      "renders": [
+        {
+          "enable_thinking": true,
+          "label": "default",
+          "rendered_ok": true,
+          "rendered_prompt": "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a location.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"City name, e.g. San Francisco, CA\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"location\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is the weather in San Francisco right now?[/INST][TOOL_CALLS]get_weather[ARGS]{\"location\": \"San Francisco, CA\", \"unit\": \"celsius\"}</s>[TOOL_RESULTS]{\"temperature_c\": 15.5, \"conditions\": \"foggy\", \"wind_kph\": 12.0}[/TOOL_RESULTS]"
+        }
+      ],
+      "request": {
+        "messages": [
+          {
+            "content": "What is the weather in San Francisco right now?",
+            "role": "user"
+          },
+          {
+            "content": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"location\": \"San Francisco, CA\", \"unit\": \"celsius\"}",
+                  "name": "get_weather"
+                },
+                "id": "call_wx_0001",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "{\"temperature_c\": 15.5, \"conditions\": \"foggy\", \"wind_kph\": 12.0}",
+            "role": "tool",
+            "tool_call_id": "call_wx_0001"
+          }
+        ],
+        "tools": [
+          {
+            "function": {
+              "description": "Get the current weather for a location.",
+              "name": "get_weather",
+              "parameters": {
+                "properties": {
+                  "location": {
+                    "description": "City name, e.g. San Francisco, CA",
+                    "type": "string"
+                  },
+                  "unit": {
+                    "enum": [
+                      "celsius",
+                      "fahrenheit"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "location"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "function"
+          }
+        ]
+      }
+    },
+    {
+      "id": "thinking_toggle",
+      "note": "Same request rendered with thinking enabled and disabled.",
+      "renders": [
+        {
+          "enable_thinking": true,
+          "label": "thinking_on",
+          "rendered_ok": true,
+          "rendered_prompt": "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Think it through.[/INST]"
+        },
+        {
+          "enable_thinking": false,
+          "label": "thinking_off",
+          "rendered_ok": true,
+          "rendered_prompt": "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Think it through.[/INST]"
+        }
+      ],
+      "request": {
+        "messages": [
+          {
+            "content": "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost? Think it through.",
+            "role": "user"
+          }
+        ]
+      }
+    }
+  ],
+  "note": "exact rendered prompts via common_chat_templates_apply; fixed clock 2026-01-01T00:00:00Z for deterministic rendering",
+  "render_flags": {
+    "add_bos": false,
+    "add_eos": false,
+    "add_generation_prompt": true,
+    "use_jinja": true
+  },
+  "supports_enable_thinking": true,
+  "template_source": "{#- Mirrors mistral_common (tokenizer v15) InstructTokenizerV15 + InstructRequestNormalizerV15 -#}\n{%- macro content(message, state, strip=false) -%}\n    {%- set state.sep = '\\n\\n' if state.text else '' -%}\n    {%- if message.content is string and message.content -%}\n        {%- set c = message.content -%}\n        {%- if message.role in ['user', 'tool'] and '<__media_' in c -%}\n            {#- upstream llama.cpp server: media markers inside a string, no separator before an image -#}\n            {%- if state.img_first and c.endswith('__>') -%}\n                {#- the moved image was emitted after [INST]; slicing keeps llama.cpp's media mark on the marker -#}\n                {%- set c = c[:(c.split('<__media_')[0] | length)] -%}\n            {%- endif -%}\n            {%- if c.startswith('<__media_') -%}\n                {%- set state.sep = '' -%}\n            {%- endif -%}\n            {%- if c -%}\n                {{- state.sep + c -}}\n                {%- set state.text = not c.endswith('__>') -%}\n            {%- endif -%}\n        {%- else -%}\n            {{- state.sep + (c.rstrip(' ') if strip else c) -}}\n            {%- set state.text = true -%}\n        {%- endif -%}\n    {%- elif message.content -%}\n        {%- set last = namespace(idx=-1) -%}\n        {%- if strip -%}\n            {%- for part in message.content if part.type == 'text' and part.text -%}\n                {%- set last.idx = loop.index0 -%}\n            {%- endfor -%}\n        {%- endif -%}\n        {%- set texts = namespace(idx=0) -%}\n        {%- for part in message.content -%}\n            {%- if part.type == 'text' -%}\n                {%- if part.text -%}\n                    {{- state.sep + (part.text.rstrip(' ') if texts.idx == last.idx else part.text) -}}\n                    {%- set texts.idx = texts.idx + 1 -%}\n                    {%- set state.sep = '' -%}\n                    {%- set state.text = true -%}\n                {%- endif -%}\n            {%- elif part.type in ['image', 'image_url', 'media_marker'] and message.role in ['user', 'tool'] -%}\n                {#- the user turn's single trailing image is moved to the front of the turn, like mistral_common -#}\n                {%- if not state.img_first -%}\n                    {{- part.text if part.type == 'media_marker' else '[IMG]' -}}\n                    {%- set state.sep = '' -%}\n                    {%- set state.text = false -%}\n                {%- endif -%}\n            {%- elif part.type == 'thinking' and message.role == 'assistant' -%}\n                {{- '[THINK]' + part.thinking -}}\n                {%- set state.sep = '' -%}\n                {%- set state.text = false -%}\n                {%- if part.closed is not defined or part.closed -%}\n                    {{- '[/THINK]' -}}\n                {%- endif -%}\n            {%- else -%}\n                {{- raise_exception('Unsupported content for ' + message.role) -}}\n            {%- endif -%}\n        {%- endfor -%}\n    {%- endif -%}\n{%- endmacro -%}\n\n{{- bos_token -}}\n{%- set ns = namespace(first_user=true, calls=[], results=[], text=false, img_first=false, strip_idx=-1) -%}\n{%- for message in messages -%}\n    {%- set idx = loop.index0 -%}\n    {%- set first = loop.first or messages[loop.index0 - 1].role != message.role -%}\n    {%- set last = loop.last or messages[loop.index].role != message.role -%}\n    {%- if first or message.role == 'system' -%}\n        {%- set ns.text = false -%}\n    {%- endif -%}\n    {%- if first and message.role in ['user', 'assistant'] -%}\n        {#- scan the run of consecutive messages with this role -#}\n        {%- set run = namespace(open=true, n_img=0, n_text=0, last_img=false, img='', think=false, strip_idx=-1) -%}\n        {%- for m in messages[idx:] -%}\n            {%- set mi = idx + loop.index0 -%}\n            {%- if m.role != message.role -%}\n                {%- set run.open = false -%}\n            {%- endif -%}\n            {%- if run.open -%}\n                {%- if m.reasoning_content or m.reasoning -%}\n                    {%- set run.think = true -%}\n                {%- endif -%}\n                {%- if m.content is string -%}\n                    {%- set pieces = m.content.split('<__media_') if m.role == 'user' else [m.content] -%}\n                    {%- if pieces[0] or (pieces | length > 1 and not m.content.endswith('__>')) -%}\n                        {%- set run.n_text = run.n_text + 1 -%}\n                        {%- set run.strip_idx = mi -%}\n                    {%- endif -%}\n                    {%- if pieces | length > 1 -%}\n                        {%- set run.n_img = run.n_img + pieces | length - 1 -%}\n                        {%- set run.img = m.content[(m.content | length) - (pieces[-1] | length) - 9:] -%}\n                        {%- set run.last_img = m.content.endswith('__>') -%}\n                    {%- elif m.content -%}\n                        {%- set run.last_img = false -%}\n                    {%- endif -%}\n                {%- elif m.content -%}\n                    {%- for part in m.content -%}\n                        {%- if part.type == 'text' and part.text -%}\n                            {%- set run.n_text = run.n_text + 1 -%}\n                            {%- set run.last_img = false -%}\n                            {%- set run.strip_idx = mi -%}\n                        {%- elif part.type in ['image', 'image_url', 'media_marker'] -%}\n                            {%- set run.n_img = run.n_img + 1 -%}\n                            {%- set run.last_img = true -%}\n                            {%- set run.img = part.text if part.type == 'media_marker' else '[IMG]' -%}\n                        {%- elif part.type == 'thinking' -%}\n                            {%- set run.think = true -%}\n                        {%- endif -%}\n                    {%- endfor -%}\n                {%- endif -%}\n            {%- endif -%}\n        {%- endfor -%}\n        {%- set ns.img_first = message.role == 'user' and run.n_img == 1 and run.last_img and run.n_text > 0 -%}\n        {%- set ns.img = run.img -%}\n        {#- a pure-text assistant turn has its trailing spaces stripped -#}\n        {%- set ns.strip_idx = run.strip_idx if message.role == 'assistant' and not run.think else -1 -%}\n    {%- endif -%}\n    {%- if message.role == 'system' -%}\n        {{- '[SYSTEM_PROMPT]' + content(message, ns) + '[/SYSTEM_PROMPT]' -}}\n    {%- elif message.role == 'user' -%}\n        {%- if ns.first_user -%}\n            {%- set ns.first_user = false -%}\n            {%- if tools -%}\n                {{- '[AVAILABLE_TOOLS][' -}}\n                {%- for tool in tools -%}\n                    {%- set fn = tool.function -%}\n                    {%- set spec = {'name': fn.name, 'description': fn.description or '', 'parameters': fn.parameters or {}} -%}\n                    {{- {'type': 'function', 'function': spec} | tojson -}}\n                    {%- if not loop.last %}{{ ', ' }}{% endif -%}\n                {%- endfor -%}\n                {{- '][/AVAILABLE_TOOLS]' -}}\n            {%- endif -%}\n            {%- set effort = reasoning_effort | default('high', true) -%}\n            {%- if effort not in ['low', 'high', 'max'] -%}\n                {{- raise_exception('reasoning_effort must be low, high or max') -}}\n            {%- endif -%}\n            {%- set settings = {'reasoning_effort': effort} -%}\n            {%- set schema = json_schema if json_schema is defined else none -%}\n            {%- if schema is none and response_format is defined and response_format is not none -%}\n                {%- if response_format.type == 'json_schema' -%}\n                    {%- set schema = (response_format.json_schema or {}).schema -%}\n                {%- elif response_format.type == 'json_object' -%}\n                    {%- set schema = {'anyOf': [{'type': 'object'}, {'type': 'array'}]} -%}\n                {%- endif -%}\n            {%- endif -%}\n            {%- if schema is not none -%}\n                {%- set settings = {'json_schema': schema, 'reasoning_effort': effort} -%}\n            {%- endif -%}\n            {{- '[MODEL_SETTINGS]' + (settings | tojson) + '[/MODEL_SETTINGS]' -}}\n        {%- endif -%}\n        {%- if first %}{{ '[INST]' + (ns.img if ns.img_first else '') }}{% endif -%}\n        {{- content(message, ns) -}}\n        {%- if last %}{{ '[/INST]' }}{% endif -%}\n    {%- elif message.role == 'assistant' -%}\n        {%- set reasoning = message.reasoning_content or message.reasoning -%}\n        {%- if reasoning -%}\n            {{- '[THINK]' + reasoning + '[/THINK]' -}}\n            {%- set ns.text = false -%}\n        {%- endif -%}\n        {{- content(message, ns, idx == ns.strip_idx) -}}\n        {%- if first %}{% set ns.calls = [] %}{% endif -%}\n        {%- set ns.calls = ns.calls + (message.tool_calls or []) -%}\n        {%- if last -%}\n            {%- for call in ns.calls -%}\n                {%- set args = call.function.arguments or {} -%}\n                {{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' -}}\n                {{- args if args is string else args | tojson -}}\n            {%- endfor -%}\n            {%- if not message.prefix %}{{ eos_token }}{% endif -%}\n        {%- endif -%}\n    {%- elif message.role == 'tool' -%}\n        {%- set ns.results = ns.results + [message] -%}\n        {%- if last -%}\n            {%- set ids = ns.calls | map(attribute='id') | list -%}\n            {%- for id in ids if id -%}\n                {%- for result in ns.results if result.tool_call_id == id -%}\n                    {{- '[TOOL_RESULTS]' + content(result, namespace(text=false, img_first=false)) + '[/TOOL_RESULTS]' -}}\n                {%- endfor -%}\n            {%- endfor -%}\n            {%- for result in ns.results if not result.tool_call_id or result.tool_call_id not in ids -%}\n                {{- '[TOOL_RESULTS]' + content(result, namespace(text=false, img_first=false)) + '[/TOOL_RESULTS]' -}}\n            {%- endfor -%}\n            {%- set ns.results = [] -%}\n            {%- set ns.calls = [] -%}\n        {%- endif -%}\n    {%- else -%}\n        {{- raise_exception('Unsupported role: ' + message.role) -}}\n    {%- endif -%}\n{%- endfor -%}"
+}

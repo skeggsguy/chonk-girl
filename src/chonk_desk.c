@@ -91,8 +91,8 @@ struct chonk_desk {
     pthread_cond_t  work_cv;      /* job pushed / shutdown                  */
     pthread_cond_t  state_cv;     /* slot state transition                  */
 
-    /* drives */
-    int      fds[2];
+    /* drives: fds[drive_idx][split_idx] (-1 if unset) */
+    int      fds[2][CHONK_DESK_MAX_SPLITS];
     uint32_t n_drives;
     float    drive_bw[2];         /* tie-break weights (default 0.53/0.47)  */
     _Atomic int in_flight[2];
@@ -264,15 +264,22 @@ static void desk_run_job(chonk_desk_t *desk, chonk_job_t *job) {
     uint32_t map_idx = job->layer * desk->n_experts_per_layer + job->expert_id;
     uint8_t *slot_base = desk->pool_base + (size_t)slot_idx * desk->slot_stride_bytes;
     chonk_expert_loc_t loc;
-    int fd0, fd1;
+    int up_fds[2] = { -1, -1 };
+    int dn_fds[2] = { -1, -1 };
     uint32_t n_drives;
     float bw_a, bw_b;
 
     /* Snapshot everything the mutex protects before doing I/O. */
     pthread_mutex_lock(&desk->mtx);
     loc = desk->locs[map_idx];
-    fd0 = desk->fds[0];
-    fd1 = desk->fds[1];
+    if (loc.up_split < CHONK_DESK_MAX_SPLITS) {
+        up_fds[0] = desk->fds[0][loc.up_split];
+        up_fds[1] = desk->fds[1][loc.up_split];
+    }
+    if (loc.down_split < CHONK_DESK_MAX_SPLITS) {
+        dn_fds[0] = desk->fds[0][loc.down_split];
+        dn_fds[1] = desk->fds[1][loc.down_split];
+    }
     n_drives = desk->n_drives;
     bw_a = desk->drive_bw[0];
     bw_b = desk->drive_bw[1];
@@ -280,14 +287,14 @@ static void desk_run_job(chonk_desk_t *desk, chonk_job_t *job) {
 
     int rc = 0;
     uint64_t bytes = 0;
-    const int fds[2] = { fd0, fd1 };
 
     /* up extent */
     if (rc == 0) {
         uint32_t drv = desk_pick_drive(desk, n_drives, bw_a, bw_b);
+        if (up_fds[drv] < 0) drv = (drv == 0) ? 1u : 0u;
         atomic_fetch_add_explicit(&desk->in_flight[drv], 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&desk->st_drive_reads[drv], 1, memory_order_relaxed);
-        if (pread_full(fds[drv], slot_base, loc.up_bytes, loc.up_offset) != 0) {
+        if (up_fds[drv] < 0 || pread_full(up_fds[drv], slot_base, loc.up_bytes, loc.up_offset) != 0) {
             rc = -1;
         } else {
             bytes += loc.up_bytes;
@@ -297,10 +304,11 @@ static void desk_run_job(chonk_desk_t *desk, chonk_job_t *job) {
     /* down extent, packed directly after up within the slot */
     if (rc == 0) {
         uint32_t drv = desk_pick_drive(desk, n_drives, bw_a, bw_b);
+        if (dn_fds[drv] < 0) drv = (drv == 0) ? 1u : 0u;
         atomic_fetch_add_explicit(&desk->in_flight[drv], 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&desk->st_drive_reads[drv], 1, memory_order_relaxed);
-        if (pread_full(fds[drv], slot_base + loc.up_bytes, loc.down_bytes,
-                       loc.down_offset) != 0) {
+        if (dn_fds[drv] < 0 || pread_full(dn_fds[drv], slot_base + loc.up_bytes, loc.down_bytes,
+                                          loc.down_offset) != 0) {
             rc = -1;
         } else {
             bytes += loc.down_bytes;
@@ -428,7 +436,11 @@ chonk_desk_t *chonk_desk_init(uint8_t *pool_base,
     desk->n_layers = n_layers;
     desk->n_experts_per_layer = n_experts_per_layer;
     desk->n_workers = 0; /* grows one-by-one as threads are created */
-    desk->fds[0] = desk->fds[1] = -1;
+    for (uint32_t d = 0; d < 2; d++) {
+        for (uint32_t sp = 0; sp < CHONK_DESK_MAX_SPLITS; sp++) {
+            desk->fds[d][sp] = -1;
+        }
+    }
     desk->drive_bw[0] = 0.53f;
     desk->drive_bw[1] = 0.47f;
 
@@ -485,20 +497,25 @@ chonk_desk_t *chonk_desk_init(uint8_t *pool_base,
     return desk;
 }
 
-int chonk_desk_add_drive(chonk_desk_t *desk, uint32_t split_idx, int fd) {
-    if (desk == NULL || split_idx > 1 || fd < 0) {
+int chonk_desk_add_drive_split(chonk_desk_t *desk, uint32_t drive_idx,
+                               uint32_t split_idx, int fd) {
+    if (desk == NULL || drive_idx > 1 || split_idx >= CHONK_DESK_MAX_SPLITS || fd < 0) {
         return CHONK_DESK_EINVAL;
     }
     if (fcntl(fd, F_NOCACHE, 1) == -1) {
         return CHONK_DESK_EINVAL;
     }
     pthread_mutex_lock(&desk->mtx);
-    desk->fds[split_idx] = fd;
-    if (split_idx + 1 > desk->n_drives) {
-        desk->n_drives = split_idx + 1;
+    desk->fds[drive_idx][split_idx] = fd;
+    if (drive_idx + 1 > desk->n_drives) {
+        desk->n_drives = drive_idx + 1;
     }
     pthread_mutex_unlock(&desk->mtx);
     return CHONK_DESK_OK;
+}
+
+int chonk_desk_add_drive(chonk_desk_t *desk, uint32_t drive_idx, int fd) {
+    return chonk_desk_add_drive_split(desk, drive_idx, 0u, fd);
 }
 
 void chonk_desk_set_drive_bw(chonk_desk_t *desk, float ratio_a, float ratio_b) {

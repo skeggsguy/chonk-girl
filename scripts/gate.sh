@@ -169,17 +169,23 @@ cleanup() {
         sleep "$SETTLE_S"
         clear_halt_if_present
         echo "[gate] restoring co-hosted server: $LIBRARY_SH start"
-        if ! "$LIBRARY_SH" start; then
-            clear_halt_if_present
-            "$LIBRARY_SH" start || {
-                echo "[gate] ERROR: co-hosted server restart FAILED" >&2
+        "$LIBRARY_SH" start || { clear_halt_if_present; "$LIBRARY_SH" start || true; }
+        if ! wait_health "$WAIT_HEALTH_S"; then
+            if [ -n "$HALT_FILE" ] && [ -f "$HALT_FILE" ]; then
+                echo "[gate] doorman wrote HALT during settle; clearing and retrying once..."
+                clear_halt_if_present
+                sleep 10
+                "$LIBRARY_SH" stop || true
+                "$LIBRARY_SH" start || true
+                wait_health "$WAIT_HEALTH_S" || {
+                    echo "[gate] ERROR: co-hosted server did not become healthy after retry" >&2
+                    exit 1
+                }
+            else
+                echo "[gate] ERROR: co-hosted server did not become healthy" >&2
                 exit 1
-            }
+            fi
         fi
-        wait_health "$WAIT_HEALTH_S" || {
-            echo "[gate] ERROR: co-hosted server did not become healthy" >&2
-            exit 1
-        }
     fi
     exit "$rc"
 }

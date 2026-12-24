@@ -526,12 +526,21 @@ int run(const options & opts) {
     const std::filesystem::path out_dir(opts.out_dir);
     std::filesystem::create_directories(out_dir);
 
-    // ---- model: default full GPU offload (Metal on Apple silicon) ----
+    // ---- model: dense staff on Metal GPU, MoE experts streamed via CPU+moe_cache when requested ----
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers          = -1; // all layers to the GPU
+    mparams.n_gpu_layers          = -1; // all non-overridden layers to Metal GPU
     mparams.progress_callback     = model_progress_cb;
     int progress_last             = -1;
     mparams.progress_callback_user_data = &progress_last;
+
+    static const char * k_moe_pattern = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps";
+    llama_model_tensor_buft_override tbo[2] = {
+        { k_moe_pattern, ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr }
+    };
+    if (opts.moe_cache_mib > 0) {
+        mparams.tensor_buft_overrides = tbo;
+    }
 
     llama_model * model_raw = llama_model_load_from_file(opts.model_path.c_str(), mparams);
     if (model_raw == nullptr) {
