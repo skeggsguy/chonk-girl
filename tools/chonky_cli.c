@@ -658,6 +658,157 @@ fail:
 }
 
 /* ------------------------------------------------------------------ */
+/* Step 5: Multi-Session Ragged Batch Parity (Tier-A memcmp==0) + C1-4 */
+/* ------------------------------------------------------------------ */
+
+static int verify_batch(chonk_model_t *m, const char *gdir, uint32_t n_steps) {
+    if (chonk_model_n_slots(m) < 5u) {
+        fprintf(stderr, "verify_batch requires --n-slots 5\n");
+        return 1;
+    }
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/prompt_tokens.json", gdir);
+    int32_t *prompt_ids = NULL;
+    uint32_t n_prompt = 0;
+    if (load_json_token_ids(path, &prompt_ids, &n_prompt) != 0 || n_prompt < 80) {
+        fprintf(stderr, "failed to load %s\n", path);
+        return 1;
+    }
+
+    const uint32_t V = chonk_model_hparams(m)->vocab_size;
+    /* 4 distinct prompt lengths (ragged!) */
+    const uint32_t lens[4] = { 64u, 73u, 85u, n_prompt };
+    float *solo_logits = (float *)malloc((size_t)4u * V * sizeof(float));
+    float *bat_logits  = (float *)malloc((size_t)4u * V * sizeof(float));
+    float *rev_logits  = (float *)malloc((size_t)4u * V * sizeof(float));
+    int32_t first_toks[4];
+    if (!solo_logits || !bat_logits || !rev_logits) return 1;
+
+    /* 1) Solo B=1 reference for 4 distinct slots. */
+    printf("=== Step 5 Wave 5B: Full 40-Layer Tier-A Multi-Session Determinism ===\n");
+    chonk_model_reset_state(m);
+    for (uint32_t s = 0; s < 4u; s++) {
+        if (chonk_model_slot_forward_prefill(m, s, prompt_ids, lens[s], true,
+                                             solo_logits + (size_t)s * V, NULL) != 0)
+            return 1;
+        first_toks[s] = argmax_f32(solo_logits + (size_t)s * V, V);
+    }
+    /* Step each slot 1 token solo. */
+    for (uint32_t s = 0; s < 4u; s++) {
+        if (chonk_model_decode_batch(m, &s, &first_toks[s], 1u,
+                                     solo_logits + (size_t)s * V, NULL) != 0)
+            return 1;
+    }
+
+    /* 2) Ragged B=4 [0, 1, 2, 3] vs solo => MUST BE BIT-IDENTICAL (memcmp==0)! */
+    chonk_model_reset_state(m);
+    for (uint32_t s = 0; s < 4u; s++) {
+        if (chonk_model_slot_forward_prefill(m, s, prompt_ids, lens[s], false, NULL, NULL) != 0)
+            return 1;
+    }
+    uint32_t order_fwd[4] = { 0u, 1u, 2u, 3u };
+    if (chonk_model_decode_batch(m, order_fwd, first_toks, 4u, bat_logits, NULL) != 0) return 1;
+
+    /* 3) Reversed B=4 [3, 2, 1, 0] vs solo => MUST BE BIT-IDENTICAL (memcmp==0)! */
+    chonk_model_reset_state(m);
+    for (uint32_t s = 0; s < 4u; s++) {
+        if (chonk_model_slot_forward_prefill(m, s, prompt_ids, lens[s], false, NULL, NULL) != 0)
+            return 1;
+    }
+    uint32_t order_rev[4] = { 3u, 2u, 1u, 0u };
+    int32_t toks_rev[4] = { first_toks[3], first_toks[2], first_toks[1], first_toks[0] };
+    if (chonk_model_decode_batch(m, order_rev, toks_rev, 4u, rev_logits, NULL) != 0) return 1;
+
+    int pass = 1;
+    for (uint32_t s = 0; s < 4u; s++) {
+        int eq_fwd = (memcmp(solo_logits + (size_t)s * V, bat_logits + (size_t)s * V, (size_t)V * sizeof(float)) == 0);
+        int eq_rev = (memcmp(solo_logits + (size_t)s * V, rev_logits + (size_t)(3u - s) * V, (size_t)V * sizeof(float)) == 0);
+        float max_d_fwd = 0.0f, max_d_rev = 0.0f;
+        for (uint32_t i = 0; i < V; i++) {
+            float df = fabsf(solo_logits[(size_t)s * V + i] - bat_logits[(size_t)s * V + i]);
+            float dr = fabsf(solo_logits[(size_t)s * V + i] - rev_logits[(size_t)(3u - s) * V + i]);
+            if (df > max_d_fwd) max_d_fwd = df;
+            if (dr > max_d_rev) max_d_rev = dr;
+        }
+        printf("  slot %u (len=%u): B=4_fwd memcmp=%s (max_diff=%.2e) | B=4_rev memcmp=%s (max_diff=%.2e)\n",
+               s, lens[s], eq_fwd ? "0(EXACT)" : "DIFF", max_d_fwd,
+               eq_rev ? "0(EXACT)" : "DIFF", max_d_rev);
+        if (!eq_fwd || !eq_rev) pass = 0;
+    }
+
+    /* 4) Checkpoint Export/Import exact parity (slot 0 -> slot 4 at page boundary 64). */
+    chonk_model_reset_state(m);
+    if (chonk_model_slot_forward_prefill(m, 0u, prompt_ids, 64u, false, NULL, NULL) != 0) return 1;
+    size_t gdp_sz = chonk_model_gdp_state_size(m);
+    size_t kv_sz  = chonk_model_kv_page_bytes(m);
+    void *gdp_buf = malloc(gdp_sz);
+    void *kv_buf  = malloc(kv_sz);
+    if (!gdp_buf || !kv_buf) return 1;
+    if (chonk_model_slot_export_gdp(m, 0u, gdp_buf) != 0 ||
+        chonk_model_slot_export_kv(m, 0u, 1u, kv_buf) != 0) return 1;
+    if (chonk_model_slot_import_kv(m, 4u, 1u, kv_buf) != 0 ||
+        chonk_model_slot_import_gdp(m, 4u, gdp_buf) != 0) return 1;
+    uint32_t s0 = 0u, s4 = 4u;
+    int32_t next_t = prompt_ids[64];
+    if (chonk_model_decode_batch(m, &s0, &next_t, 1u, solo_logits, NULL) != 0 ||
+        chonk_model_decode_batch(m, &s4, &next_t, 1u, bat_logits, NULL) != 0) return 1;
+    int ckpt_eq = (memcmp(solo_logits, bat_logits, (size_t)V * sizeof(float)) == 0);
+    printf("  checkpoint export/import (slot 0 -> slot 4, 64 tok): memcmp=%s\n",
+           ckpt_eq ? "0(EXACT)" : "DIFF");
+    if (!ckpt_eq) pass = 0;
+
+    /* 5) CoW Prefix Attach parity (slot 0 shares page with slot 4). */
+    chonk_model_reset_state(m);
+    if (chonk_model_slot_forward_prefill(m, 0u, prompt_ids, 64u, false, NULL, NULL) != 0) return 1;
+    uint32_t ppages[4], n_full = 0;
+    if (chonk_model_slot_export_gdp(m, 0u, gdp_buf) != 0 ||
+        chonk_model_slot_get_pages(m, 0u, ppages, 4u, &n_full) != 0 || n_full != 1u) return 1;
+    if (chonk_model_slot_attach_pages(m, 4u, ppages, n_full, gdp_buf) != 0) return 1;
+    if (chonk_model_decode_batch(m, &s0, &next_t, 1u, solo_logits, NULL) != 0 ||
+        chonk_model_decode_batch(m, &s4, &next_t, 1u, bat_logits, NULL) != 0) return 1;
+    int cow_eq = (memcmp(solo_logits, bat_logits, (size_t)V * sizeof(float)) == 0);
+    printf("  CoW prefix attach (slot 0 <-> slot 4, 64 tok): memcmp=%s\n",
+           cow_eq ? "0(EXACT)" : "DIFF");
+    if (!cow_eq) pass = 0;
+    free(gdp_buf);
+    free(kv_buf);
+
+    /* 6) Live C1..C4 Multi-Session Throughput Benchmark (warm desk). */
+    printf("\n=== Live Multi-Session Throughput (C1..C4, %u steps each) ===\n", n_steps);
+    for (uint32_t B = 1u; B <= 4u; B++) {
+        chonk_model_reset_state(m);
+        uint32_t sids[4];
+        int32_t cur_toks[4];
+        for (uint32_t b = 0; b < B; b++) {
+            sids[b] = b;
+            if (chonk_model_slot_forward_prefill(m, b, prompt_ids, lens[b], true,
+                                                 bat_logits + (size_t)b * V, NULL) != 0)
+                return 1;
+            cur_toks[b] = argmax_f32(bat_logits + (size_t)b * V, V);
+        }
+        /* 4 warmup steps to warm active slots. */
+        for (uint32_t w = 0; w < 4u; w++) {
+            if (chonk_model_decode_batch(m, sids, cur_toks, B, bat_logits, NULL) != 0) return 1;
+            for (uint32_t b = 0; b < B; b++) cur_toks[b] = argmax_f32(bat_logits + (size_t)b * V, V);
+        }
+        double t0 = now_ms();
+        for (uint32_t st = 0; st < n_steps; st++) {
+            if (chonk_model_decode_batch(m, sids, cur_toks, B, bat_logits, NULL) != 0) return 1;
+            for (uint32_t b = 0; b < B; b++) cur_toks[b] = argmax_f32(bat_logits + (size_t)b * V, V);
+        }
+        double ms = now_ms() - t0;
+        double agg_tps = (double)(B * n_steps) / (ms / 1000.0);
+        double user_tps = agg_tps / (double)B;
+        printf("  [C%u B=%u] %u tok in %.1f ms => %.2f tok/s agg (%.2f tok/s per user, %.1f ms/step)\n",
+               B, B, B * n_steps, ms, agg_tps, user_tps, ms / (double)n_steps);
+    }
+
+    printf("=== MULTI-SESSION BATCH VERIFICATION: %s ===\n", pass ? "PASSED" : "FAILED");
+    free(solo_logits); free(bat_logits); free(rev_logits); free(prompt_ids);
+    return pass ? 0 : 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -667,13 +818,15 @@ static void usage(const char *prog) {
             "  --mirror <gguf>             Optional 2nd SSD mirror shard-1 path\n"
             "  --mtp <gguf>                Optional native MTP Layer 40 GGUF path\n"
             "  --mtp-k <1..4>              MTP draft length K (default: 3)\n"
-            "  --mtp-p-min <F>             MTP early-stop min prob (default: 0.0)\n"
+            "  --mtp-p-min <F>             MTP early-stop min prob (default: 0.4)\n"
+            "  --n-slots <N>               Number of KV/GDP slots (default: 1, max: 8)\n"
             "  --desk-mib <N>              Expert desk pool MiB (default: 32768)\n"
             "  --max-seq <N>               Max sequence length (default: 409600)\n"
             "  --max-batch <N>             Max batch tokens (default: 512)\n"
             "  --verify-tokenizer <dir>    Verify Tekken v15 probes (Tier 1)\n"
             "  --verify-goldens <dir>      Verify full-model goldens (Tier 2)\n"
             "  --verify-mtp <dir>          Verify MTP greedy parity + K=1..4 sweep\n"
+            "  --verify-batch <dir>        Verify Tier-A B=4 memcmp==0 + C1..C4 bench\n"
             "  --prompt <text>             Run prompt generation\n"
             "  -n <N>                      Tokens to generate (default: 64)\n"
             "  --temp <F>                  Sampling temp (default: 0.0 greedy)\n"
@@ -688,6 +841,7 @@ int main(int argc, char **argv) {
     const char *verify_tok_dir = NULL;
     const char *verify_gold_dir = NULL;
     const char *verify_mtp_dir = NULL;
+    const char *verify_batch_dir = NULL;
     const char *prompt = NULL;
     uint32_t n_gen = 64;
     uint32_t mtp_k = 2;
@@ -702,12 +856,14 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) cfg.mtp_path = argv[++i];
         else if (strcmp(argv[i], "--mtp-k") == 0 && i + 1 < argc) mtp_k = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--mtp-p-min") == 0 && i + 1 < argc) mtp_p_min = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--n-slots") == 0 && i + 1 < argc) cfg.n_slots = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--desk-mib") == 0 && i + 1 < argc) cfg.desk_mib = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) cfg.max_seq_len = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-batch") == 0 && i + 1 < argc) cfg.max_batch_tokens = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--verify-tokenizer") == 0 && i + 1 < argc) verify_tok_dir = argv[++i];
         else if (strcmp(argv[i], "--verify-goldens") == 0 && i + 1 < argc) verify_gold_dir = argv[++i];
         else if (strcmp(argv[i], "--verify-mtp") == 0 && i + 1 < argc) verify_mtp_dir = argv[++i];
+        else if (strcmp(argv[i], "--verify-batch") == 0 && i + 1 < argc) verify_batch_dir = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) n_gen = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
@@ -734,6 +890,8 @@ int main(int argc, char **argv) {
         rc = verify_goldens(m, verify_gold_dir, profile);
     } else if (verify_mtp_dir) {
         rc = verify_mtp(m, verify_mtp_dir, n_gen, mtp_p_min);
+    } else if (verify_batch_dir) {
+        rc = verify_batch(m, verify_batch_dir, n_gen);
     } else if (prompt) {
         chonk_tokenizer_t *tok = chonk_tok_load_gguf(cfg.model_path);
         if (!tok) { chonk_model_free(m); return 1; }

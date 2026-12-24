@@ -47,6 +47,11 @@ enum {
     K_KV_STORE_Q8_PAGED,
     K_INDEXER_SCORE_PAGED,
     K_MQA_ATTN_PAGED,
+    K_GDP_CONV_SLOTS,
+    K_GDP_STEP_SLOTS,
+    K_KV_STORE_Q8_SLOTS,
+    K_INDEXER_SCORE_SLOTS,
+    K_MQA_ATTN_SLOTS,
     K_COUNT
 };
 
@@ -83,6 +88,11 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_kv_store_q8_paged",
     "chonk_ops_indexer_score_paged",
     "chonk_ops_mqa_attn_paged",
+    "chonk_ops_gdp_conv1d_silu_slots",
+    "chonk_ops_gdp_step_slots",
+    "chonk_ops_kv_store_q8_slots",
+    "chonk_ops_indexer_score_slots",
+    "chonk_ops_mqa_attn_slots",
 };
 
 struct chonk_ops_ctx {
@@ -640,4 +650,133 @@ bool chonk_ops_mqa_attn_paged(chonk_ops_ctx        *ops,
     };
     const chonk_metal_buf_arg_t bufs[5] = { q, slab_ptrs, page_table, topk_ids, out };
     return dispatch(ops, K_MQA_ATTN_PAGED, cmd, bufs, 5, &args, sizeof(args), H_q, T);
+}
+
+/* ------------------------------------------------------------------ */
+/* Step 5 Wave 5A: Ragged Multi-Slot Batched Decode Kernels (B <= 8).  */
+/* ------------------------------------------------------------------ */
+
+bool chonk_ops_gdp_conv1d_silu_slots(chonk_ops_ctx        *ops,
+                                     chonk_metal_cmd       *cmd,
+                                     chonk_metal_buf_arg_t  q,
+                                     chonk_metal_buf_arg_t  k,
+                                     chonk_metal_buf_arg_t  v,
+                                     chonk_metal_buf_arg_t  conv_base,
+                                     chonk_metal_buf_arg_t  conv_w,
+                                     chonk_metal_buf_arg_t  out_mixed,
+                                     chonk_metal_buf_arg_t  slot_ids,
+                                     uint32_t B, uint32_t H, uint32_t D,
+                                     uint32_t V, uint32_t R,
+                                     uint64_t slot_stride_floats) {
+    chonk_args_gdp_slots_t args = { B, H, D, V, R, 0.0f, slot_stride_floats };
+    const chonk_metal_buf_arg_t bufs[7] = {
+        q, k, v, conv_base, conv_w, out_mixed, slot_ids
+    };
+    const uint32_t C = H * (D + R * (D + V));
+    return dispatch(ops, K_GDP_CONV_SLOTS, cmd, bufs, 7, &args, sizeof(args),
+                    GRID_DIV(C), B);
+}
+
+bool chonk_ops_gdp_step_slots(chonk_ops_ctx        *ops,
+                              chonk_metal_cmd       *cmd,
+                              chonk_metal_buf_arg_t  mixed,
+                              chonk_metal_buf_arg_t  alpha_raw,
+                              chonk_metal_buf_arg_t  beta_raw,
+                              chonk_metal_buf_arg_t  gate_raw,
+                              chonk_metal_buf_arg_t  ssm_a,
+                              chonk_metal_buf_arg_t  ssm_dt_b,
+                              chonk_metal_buf_arg_t  ssm_norm,
+                              chonk_metal_buf_arg_t  state_base,
+                              chonk_metal_buf_arg_t  out,
+                              chonk_metal_buf_arg_t  slot_ids,
+                              uint32_t B, uint32_t H, uint32_t D,
+                              uint32_t V, uint32_t R, float rms_eps,
+                              uint64_t slot_stride_floats) {
+    chonk_args_gdp_slots_t args = { B, H, D, V, R, rms_eps, slot_stride_floats };
+    const chonk_metal_buf_arg_t bufs[10] = {
+        mixed, alpha_raw, beta_raw, gate_raw, ssm_a, ssm_dt_b, ssm_norm,
+        state_base, out, slot_ids
+    };
+    return dispatch(ops, K_GDP_STEP_SLOTS, cmd, bufs, 10, &args, sizeof(args), H, B);
+}
+
+bool chonk_ops_kv_store_q8_slots(chonk_ops_ctx        *ops,
+                                 chonk_metal_cmd       *cmd,
+                                 chonk_metal_buf_arg_t  k,
+                                 chonk_metal_buf_arg_t  v,
+                                 chonk_metal_buf_arg_t  k_idx,
+                                 chonk_metal_buf_arg_t  slab_ptrs,
+                                 chonk_metal_buf_arg_t  page_tables,
+                                 chonk_metal_buf_arg_t  slot_ids,
+                                 chonk_metal_buf_arg_t  slot_pos,
+                                 uint64_t k_layer_off, uint64_t v_layer_off,
+                                 uint64_t idx_layer_off,
+                                 uint32_t B, uint32_t max_pages,
+                                 uint32_t D_kv, uint32_t D_idx) {
+    chonk_args_kv_slots_t args = {
+        k_layer_off, v_layer_off, idx_layer_off, B, max_pages, D_kv, D_idx
+    };
+    const chonk_metal_buf_arg_t bufs[7] = {
+        k, v, k_idx, slab_ptrs, page_tables, slot_ids, slot_pos
+    };
+    const uint32_t total_blocks = (D_kv / 32u) * 2u + (D_idx / 32u);
+    return dispatch(ops, K_KV_STORE_Q8_SLOTS, cmd, bufs, 7, &args, sizeof(args),
+                    GRID_DIV(total_blocks), B);
+}
+
+bool chonk_ops_lightning_indexer_slots(chonk_ops_ctx        *ops,
+                                       chonk_metal_cmd       *cmd,
+                                       chonk_metal_buf_arg_t  q_idx,
+                                       chonk_metal_buf_arg_t  slab_ptrs,
+                                       chonk_metal_buf_arg_t  page_tables,
+                                       chonk_metal_buf_arg_t  slot_ids,
+                                       chonk_metal_buf_arg_t  slot_pos,
+                                       chonk_metal_buf_arg_t  w_idx,
+                                       chonk_metal_buf_arg_t  scores_scratch,
+                                       chonk_metal_buf_arg_t  out_topk,
+                                       uint64_t idx_layer_off,
+                                       uint32_t B, uint32_t max_pages,
+                                       uint32_t max_n_kv,
+                                       uint32_t H_idx, uint32_t D_idx,
+                                       uint32_t topk) {
+    chonk_args_idx_slots_t sargs = {
+        idx_layer_off, B, max_pages, max_n_kv, H_idx, D_idx, topk,
+        1.0f / sqrtf((float)(H_idx * D_idx)), 0u
+    };
+    const chonk_metal_buf_arg_t sbufs[7] = {
+        q_idx, slab_ptrs, page_tables, slot_ids, slot_pos, w_idx, scores_scratch
+    };
+    if (!dispatch(ops, K_INDEXER_SCORE_SLOTS, cmd, sbufs, 7, &sargs, sizeof(sargs),
+                  GRID_DIV(max_n_kv), B)) {
+        return false;
+    }
+    chonk_metal_cmd_barrier(cmd);
+    chonk_args_indexer_t targs = {
+        max_n_kv, B, max_n_kv, H_idx, D_idx, topk,
+        1.0f / sqrtf((float)(H_idx * D_idx)), 0u
+    };
+    const chonk_metal_buf_arg_t tbufs[2] = { scores_scratch, out_topk };
+    return dispatch(ops, K_INDEXER_TOPK, cmd, tbufs, 2, &targs, sizeof(targs), B, 1);
+}
+
+bool chonk_ops_mqa_attn_slots(chonk_ops_ctx        *ops,
+                              chonk_metal_cmd       *cmd,
+                              chonk_metal_buf_arg_t  q,
+                              chonk_metal_buf_arg_t  slab_ptrs,
+                              chonk_metal_buf_arg_t  page_tables,
+                              chonk_metal_buf_arg_t  slot_ids,
+                              chonk_metal_buf_arg_t  slot_pos,
+                              chonk_metal_buf_arg_t  topk_ids,
+                              chonk_metal_buf_arg_t  out,
+                              uint64_t k_layer_off, uint64_t v_layer_off,
+                              uint32_t B, uint32_t max_pages,
+                              uint32_t H_q, uint32_t D_kv, uint32_t topk) {
+    chonk_args_mqa_slots_t args = {
+        k_layer_off, v_layer_off, B, max_pages, H_q, D_kv, topk, 0u,
+        1.0f / sqrtf((float)D_kv), 0u
+    };
+    const chonk_metal_buf_arg_t bufs[7] = {
+        q, slab_ptrs, page_tables, slot_ids, slot_pos, topk_ids, out
+    };
+    return dispatch(ops, K_MQA_ATTN_SLOTS, cmd, bufs, 7, &args, sizeof(args), H_q, B);
 }

@@ -771,13 +771,170 @@ static void test_step4_fusions_and_gdp_snaps(chonk_metal_ctx *ctx, chonk_ops_ctx
     chonk_buf_free(mix_b); chonk_buf_free(out_b); chonk_buf_free(mix_s); chonk_buf_free(out_s);
 }
 
+static void test_step5_ragged_slots(chonk_metal_ctx *ctx, chonk_ops_ctx *ops) {
+    /* 1) Ragged GDP slots (B=3, slot_ids=[0, 2, 1]) vs solo B=1 => memcmp==0! */
+    const uint32_t B = 3, NS = 4, H = 4, Dg = 32, V = 16, R = 3;
+    const uint32_t qsz = H * Dg, ksz = H * Dg * R, vsz = H * V * R, C = qsz + ksz + vsz;
+    const size_t c_bytes = 3 * C * sizeof(float);
+    const size_t s_bytes = H * V * Dg * sizeof(float);
+    const size_t stride_bytes = ((c_bytes + s_bytes + 255u) & ~255u);
+    const uint64_t stride_floats = stride_bytes / sizeof(float);
+
+    chonk_metal_buffer *st_batch = chonk_buf_new(ctx, NS * stride_bytes);
+    chonk_metal_buffer *st_solo  = chonk_buf_new(ctx, NS * stride_bytes);
+    for (size_t i = 0; i < (NS * stride_bytes) / sizeof(float); i++) {
+        float v = frand() * 0.1f;
+        ((float *)chonk_buf_ptr(st_batch))[i] = v;
+        ((float *)chonk_buf_ptr(st_solo))[i]  = v;
+    }
+    chonk_metal_buffer *bq = chonk_buf_new(ctx, B * qsz * sizeof(float));
+    chonk_metal_buffer *bk = chonk_buf_new(ctx, B * ksz * sizeof(float));
+    chonk_metal_buffer *bv = chonk_buf_new(ctx, B * vsz * sizeof(float));
+    chonk_metal_buffer *bg = chonk_buf_new(ctx, B * H * V * sizeof(float));
+    chonk_metal_buffer *bal = chonk_buf_new(ctx, B * H * sizeof(float));
+    chonk_metal_buffer *bbe = chonk_buf_new(ctx, B * H * R * sizeof(float));
+    chonk_metal_buffer *cw = chonk_buf_new(ctx, C * 4 * sizeof(float));
+    chonk_metal_buffer *sa = chonk_buf_new(ctx, H * sizeof(float));
+    chonk_metal_buffer *dt = chonk_buf_new(ctx, H * sizeof(float));
+    chonk_metal_buffer *sn = chonk_buf_new(ctx, H * V * sizeof(float));
+    chonk_metal_buffer *mix_b = chonk_buf_new(ctx, B * C * sizeof(float));
+    chonk_metal_buffer *out_b = chonk_buf_new(ctx, B * H * V * sizeof(float));
+    chonk_metal_buffer *mix_s = chonk_buf_new(ctx, C * sizeof(float));
+    chonk_metal_buffer *out_s = chonk_buf_new(ctx, B * H * V * sizeof(float));
+    chonk_metal_buffer *sids = chonk_buf_new(ctx, B * sizeof(uint32_t));
+    for (uint32_t i = 0; i < B * qsz; i++) ((float *)chonk_buf_ptr(bq))[i] = frand();
+    for (uint32_t i = 0; i < B * ksz; i++) ((float *)chonk_buf_ptr(bk))[i] = frand();
+    for (uint32_t i = 0; i < B * vsz; i++) ((float *)chonk_buf_ptr(bv))[i] = frand();
+    for (uint32_t i = 0; i < B * H * V; i++) ((float *)chonk_buf_ptr(bg))[i] = frand();
+    for (uint32_t i = 0; i < B * H; i++) ((float *)chonk_buf_ptr(bal))[i] = frand();
+    for (uint32_t i = 0; i < B * H * R; i++) ((float *)chonk_buf_ptr(bbe))[i] = frand();
+    for (uint32_t i = 0; i < C * 4; i++) ((float *)chonk_buf_ptr(cw))[i] = frand();
+    for (uint32_t i = 0; i < H; i++) { ((float *)chonk_buf_ptr(sa))[i] = -0.4f; ((float *)chonk_buf_ptr(dt))[i] = frand(); }
+    for (uint32_t i = 0; i < H * V; i++) ((float *)chonk_buf_ptr(sn))[i] = 1.0f + 0.1f * frand();
+    uint32_t slots[3] = { 0u, 2u, 1u };
+    memcpy(chonk_buf_ptr(sids), slots, sizeof(slots));
+
+    chonk_metal_buf_arg_t cbase_b = { st_batch, 0 };
+    chonk_metal_buf_arg_t sbase_b = { st_batch, c_bytes };
+    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(ctx, false);
+    assert(chonk_ops_gdp_conv1d_silu_slots(ops, cmd, arg(bq), arg(bk), arg(bv), cbase_b, arg(cw), arg(mix_b), arg(sids), B, H, Dg, V, R, stride_floats));
+    assert(chonk_ops_gdp_step_slots(ops, cmd, arg(mix_b), arg(bal), arg(bbe), arg(bg), arg(sa), arg(dt), arg(sn), sbase_b, arg(out_b), arg(sids), B, H, Dg, V, R, 1e-5f, stride_floats));
+    assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+    chonk_metal_cmd_free(cmd);
+
+    for (uint32_t b = 0; b < B; b++) {
+        uint32_t s = slots[b];
+        chonk_metal_buf_arg_t cs_arg = { st_solo, (size_t)s * stride_bytes };
+        chonk_metal_buf_arg_t ss_arg = { st_solo, (size_t)s * stride_bytes + c_bytes };
+        chonk_metal_buf_arg_t qb = { bq, (size_t)b * qsz * sizeof(float) };
+        chonk_metal_buf_arg_t kb = { bk, (size_t)b * ksz * sizeof(float) };
+        chonk_metal_buf_arg_t vb = { bv, (size_t)b * vsz * sizeof(float) };
+        chonk_metal_buf_arg_t gb = { bg, (size_t)b * H * V * sizeof(float) };
+        chonk_metal_buf_arg_t ab = { bal, (size_t)b * H * sizeof(float) };
+        chonk_metal_buf_arg_t bb = { bbe, (size_t)b * H * R * sizeof(float) };
+        chonk_metal_buf_arg_t ob = { out_s, (size_t)b * H * V * sizeof(float) };
+        cmd = chonk_metal_cmd_begin(ctx, false);
+        assert(chonk_ops_gdp_conv1d_silu(ops, cmd, qb, kb, vb, cs_arg, arg(cw), arg(mix_s), 1, H, Dg, V, R));
+        assert(chonk_ops_gdp_step(ops, cmd, arg(mix_s), ab, bb, gb, arg(sa), arg(dt), arg(sn), ss_arg, ob, 1, H, Dg, V, R, 1e-5f));
+        assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+        chonk_metal_cmd_free(cmd);
+    }
+    assert(memcmp(chonk_buf_ptr(out_b), chonk_buf_ptr(out_s), B * H * V * sizeof(float)) == 0);
+    assert(memcmp(chonk_buf_ptr(st_batch), chonk_buf_ptr(st_solo), NS * stride_bytes) == 0);
+
+    /* 2) Ragged MQA+Indexer slots (mixed short pos=10 < topk=16 & long pos=72 >= topk)
+     *    vs solo paged AND reversed batch order => memcmp == 0! */
+    const uint32_t H_Q = 4, D_KV = 64, H_IDX = 2, D_IDX = 64, TOPK = 16, MAXP = 4;
+    const uint32_t k_row = (D_KV / 32u) * 34u, idx_row = (D_IDX / 32u) * 34u;
+    const uint64_t slab_tok = 65536u;
+    const uint64_t k_off = 0, v_off = slab_tok * k_row, i_off = v_off + slab_tok * k_row;
+    const size_t slab_sz = (size_t)(i_off + slab_tok * idx_row);
+    chonk_metal_buffer *slab = chonk_buf_new(ctx, slab_sz);
+    assert(chonk_metal_residency_add(ctx, slab) && chonk_metal_residency_commit(ctx));
+    chonk_metal_buffer *sptrs = chonk_buf_new(ctx, 32 * sizeof(uint64_t));
+    memset(chonk_buf_ptr(sptrs), 0, 32 * sizeof(uint64_t));
+    ((uint64_t *)chonk_buf_ptr(sptrs))[0] = chonk_buf_gpu_addr(slab);
+
+    chonk_metal_buffer *ptabs = chonk_buf_new(ctx, NS * MAXP * sizeof(uint32_t));
+    uint32_t *pt = (uint32_t *)chonk_buf_ptr(ptabs);
+    for (uint32_t s = 0; s < NS; s++)
+        for (uint32_t p = 0; p < MAXP; p++) pt[s * MAXP + p] = s * MAXP + p;
+
+    uint32_t pos_arr[3] = { 10u, 72u, 25u }; /* mixed short + multi-page long! */
+    chonk_metal_buffer *fk = chonk_buf_new(ctx, 80 * D_KV * sizeof(float));
+    chonk_metal_buffer *fv = chonk_buf_new(ctx, 80 * D_KV * sizeof(float));
+    chonk_metal_buffer *fi = chonk_buf_new(ctx, 80 * D_IDX * sizeof(float));
+    for (uint32_t i = 0; i < 80 * D_KV; i++) { ((float *)chonk_buf_ptr(fk))[i] = frand(); ((float *)chonk_buf_ptr(fv))[i] = frand(); }
+    for (uint32_t i = 0; i < 80 * D_IDX; i++) ((float *)chonk_buf_ptr(fi))[i] = frand();
+    /* Prefill each slot's prefix 0..pos-1 via paged kv_store. */
+    for (uint32_t b = 0; b < B; b++) {
+        chonk_metal_buf_arg_t ptab_s = { ptabs, (size_t)slots[b] * MAXP * sizeof(uint32_t) };
+        cmd = chonk_metal_cmd_begin(ctx, false);
+        assert(chonk_ops_kv_store_q8_paged(ops, cmd, arg(fk), arg(fv), arg(fi), arg(sptrs), ptab_s, k_off, v_off, i_off, 0, pos_arr[b], D_KV, D_IDX));
+        assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+        chonk_metal_cmd_free(cmd);
+    }
+
+    chonk_metal_buffer *mk = chonk_buf_new(ctx, B * D_KV * sizeof(float));
+    chonk_metal_buffer *mv = chonk_buf_new(ctx, B * D_KV * sizeof(float));
+    chonk_metal_buffer *mi = chonk_buf_new(ctx, B * D_IDX * sizeof(float));
+    chonk_metal_buffer *mq = chonk_buf_new(ctx, B * H_Q * D_KV * sizeof(float));
+    chonk_metal_buffer *mqi = chonk_buf_new(ctx, B * H_IDX * D_IDX * sizeof(float));
+    chonk_metal_buffer *mwi = chonk_buf_new(ctx, B * H_IDX * sizeof(float));
+    chonk_metal_buffer *msc = chonk_buf_new(ctx, B * 80 * sizeof(float));
+    chonk_metal_buffer *mtk = chonk_buf_new(ctx, B * TOPK * sizeof(int32_t));
+    chonk_metal_buffer *mo_b = chonk_buf_new(ctx, B * H_Q * D_KV * sizeof(float));
+    chonk_metal_buffer *mo_s = chonk_buf_new(ctx, B * H_Q * D_KV * sizeof(float));
+    chonk_metal_buffer *spos = chonk_buf_new(ctx, B * sizeof(uint32_t));
+    for (uint32_t i = 0; i < B * D_KV; i++) { ((float *)chonk_buf_ptr(mk))[i] = frand(); ((float *)chonk_buf_ptr(mv))[i] = frand(); }
+    for (uint32_t i = 0; i < B * D_IDX; i++) ((float *)chonk_buf_ptr(mi))[i] = frand();
+    for (uint32_t i = 0; i < B * H_Q * D_KV; i++) ((float *)chonk_buf_ptr(mq))[i] = frand();
+    for (uint32_t i = 0; i < B * H_IDX * D_IDX; i++) ((float *)chonk_buf_ptr(mqi))[i] = frand();
+    for (uint32_t i = 0; i < B * H_IDX; i++) ((float *)chonk_buf_ptr(mwi))[i] = frand();
+    memcpy(chonk_buf_ptr(spos), pos_arr, sizeof(pos_arr));
+
+    cmd = chonk_metal_cmd_begin(ctx, false);
+    assert(chonk_ops_kv_store_q8_slots(ops, cmd, arg(mk), arg(mv), arg(mi), arg(sptrs), arg(ptabs), arg(sids), arg(spos), k_off, v_off, i_off, B, MAXP, D_KV, D_IDX));
+    assert(chonk_ops_lightning_indexer_slots(ops, cmd, arg(mqi), arg(sptrs), arg(ptabs), arg(sids), arg(spos), arg(mwi), arg(msc), arg(mtk), i_off, B, MAXP, 73u, H_IDX, D_IDX, TOPK));
+    assert(chonk_ops_mqa_attn_slots(ops, cmd, arg(mq), arg(sptrs), arg(ptabs), arg(sids), arg(spos), arg(mtk), arg(mo_b), k_off, v_off, B, MAXP, H_Q, D_KV, TOPK));
+    assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+    chonk_metal_cmd_free(cmd);
+
+    for (uint32_t b = 0; b < B; b++) {
+        chonk_metal_buf_arg_t ptab_s = { ptabs, (size_t)slots[b] * MAXP * sizeof(uint32_t) };
+        chonk_metal_buf_arg_t qb  = { mq,  (size_t)b * H_Q * D_KV * sizeof(float) };
+        chonk_metal_buf_arg_t qib = { mqi, (size_t)b * H_IDX * D_IDX * sizeof(float) };
+        chonk_metal_buf_arg_t wib = { mwi, (size_t)b * H_IDX * sizeof(float) };
+        chonk_metal_buf_arg_t ob  = { mo_s,(size_t)b * H_Q * D_KV * sizeof(float) };
+        uint32_t nkv = pos_arr[b] + 1u;
+        uint32_t ut = (nkv > TOPK) ? 1u : 0u;
+        cmd = chonk_metal_cmd_begin(ctx, false);
+        if (ut) assert(chonk_ops_lightning_indexer_paged(ops, cmd, qib, arg(sptrs), ptab_s, wib, arg(msc), arg(mtk), i_off, pos_arr[b], 1, nkv, H_IDX, D_IDX, TOPK));
+        assert(chonk_ops_mqa_attn_paged(ops, cmd, qb, arg(sptrs), ptab_s, arg(mtk), ob, k_off, v_off, pos_arr[b], 1, nkv, H_Q, D_KV, TOPK, ut));
+        assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+        chonk_metal_cmd_free(cmd);
+    }
+    assert(memcmp(chonk_buf_ptr(mo_b), chonk_buf_ptr(mo_s), B * H_Q * D_KV * sizeof(float)) == 0);
+    printf("  step5 (ragged B=3 GDP+KV+indexer+MQA mixed short/long vs solo memcmp==0)\n");
+
+    chonk_buf_free(st_batch); chonk_buf_free(st_solo); chonk_buf_free(bq); chonk_buf_free(bk);
+    chonk_buf_free(bv); chonk_buf_free(bg); chonk_buf_free(bal); chonk_buf_free(bbe);
+    chonk_buf_free(cw); chonk_buf_free(sa); chonk_buf_free(dt); chonk_buf_free(sn);
+    chonk_buf_free(mix_b); chonk_buf_free(out_b); chonk_buf_free(mix_s); chonk_buf_free(out_s);
+    chonk_buf_free(sids); chonk_buf_free(slab); chonk_buf_free(sptrs); chonk_buf_free(ptabs);
+    chonk_buf_free(fk); chonk_buf_free(fv); chonk_buf_free(fi); chonk_buf_free(mk);
+    chonk_buf_free(mv); chonk_buf_free(mi); chonk_buf_free(mq); chonk_buf_free(mqi);
+    chonk_buf_free(mwi); chonk_buf_free(msc); chonk_buf_free(mtk); chonk_buf_free(mo_b);
+    chonk_buf_free(mo_s); chonk_buf_free(spos);
+}
+
 int main(void) {
     chonk_metal_ctx *ctx = chonk_metal_init();
     assert(ctx != NULL);
     chonk_ops_ctx *ops = chonk_ops_init(ctx);
     assert(ops != NULL);
 
-    printf("[test_ops] running all 30 NemoChonk Metal 4 ops vs CPU FP32 reference...\n");
+    printf("[test_ops] running all 35 NemoChonk Metal 4 ops vs CPU FP32 reference...\n");
     test_basic_and_hc(ctx, ops);
     test_linear_gemv_and_gemm(ctx, ops);
     test_moe(ctx, ops);
@@ -785,7 +942,8 @@ int main(void) {
     test_mqa_and_indexer(ctx, ops);
     test_grouped_moe_and_paged_kv(ctx, ops);
     test_step4_fusions_and_gdp_snaps(ctx, ops);
-    printf("test_ops: ALL 30 KERNELS PASSED\n");
+    test_step5_ragged_slots(ctx, ops);
+    printf("test_ops: ALL 35 KERNELS PASSED\n");
 
     chonk_ops_free(ops);
     chonk_metal_free(ctx);

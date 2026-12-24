@@ -25,6 +25,7 @@
 
 #include "chonk_desk.h"
 #include "chonk_gguf.h"
+#include "chonk_kv_pool.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,12 +33,14 @@ extern "C" {
 
 typedef struct chonk_model chonk_model_t;
 
-#define CHONK_MTP_MAX_K 4u
+#define CHONK_MTP_MAX_K  4u
+#define CHONK_MAX_SLOTS  8u
 
 typedef struct chonk_model_cfg {
     const char *model_path;       /* required: shard 1 (or single) GGUF path */
     const char *mirror_path;      /* optional: 2nd SSD byte-identical copy   */
     const char *mtp_path;         /* optional: native MTP Layer 40 GGUF path */
+    uint32_t    n_slots;          /* 0 => 1 (single slot); server uses 5     */
     uint32_t    max_seq_len;      /* 0 => default 409600                     */
     uint32_t    max_batch_tokens; /* 0 => default 512                        */
     uint32_t    desk_mib;         /* 0 => auto (<= 32768 MiB, >= 16 GiB free)*/
@@ -148,6 +151,62 @@ int chonk_model_mtp_commit(chonk_model_t         *m,
                            uint32_t               n_acc,
                            const int32_t         *draft_ids,
                            chonk_model_profile_t *prof);
+
+/* ------------------------------------------------------------------ */
+/* Step 5: Multi-Slot State, Ragged Batched Decode & Checkpoint I/O.   */
+/* ------------------------------------------------------------------ */
+
+uint32_t         chonk_model_n_slots(const chonk_model_t *m);
+uint32_t         chonk_model_slot_seq_pos(const chonk_model_t *m, uint32_t slot);
+void             chonk_model_slot_reset(chonk_model_t *m, uint32_t slot);
+chonk_kv_pool_t *chonk_model_kv_pool(chonk_model_t *m);
+
+/* Prefill tokens[0..n_tokens-1] into `slot` (chunked by max_batch_tokens). */
+int chonk_model_slot_forward_prefill(chonk_model_t         *m,
+                                     uint32_t               slot,
+                                     const int32_t         *tokens,
+                                     uint32_t               n_tokens,
+                                     bool                   compute_logits,
+                                     float                 *out_logits_last,
+                                     chonk_model_profile_t *prof);
+
+/* Ragged batched decode: 1 token per active slot in slot_ids[0..B-1]
+ * (1 <= B <= n_slots, distinct slots). Writes [B, vocab_size] FP32 logits into
+ * out_logits_flat and advances each slot's seq_pos by 1.
+ * Guaranteed Tier-A bit-identical (memcmp == 0) to solo B=1 decode! */
+int chonk_model_decode_batch(chonk_model_t         *m,
+                             const uint32_t        *slot_ids,
+                             const int32_t         *tokens,
+                             uint32_t               B,
+                             float                 *out_logits_flat,
+                             chonk_model_profile_t *prof);
+
+/* Exact FP32 GDP recurrent state & Q8_0 KV page checkpoint helpers
+ * (used by L1 RAM CoW prefix tree and L2 external-SSD cold shelf). */
+size_t chonk_model_gdp_state_size(const chonk_model_t *m);
+size_t chonk_model_kv_page_bytes(const chonk_model_t *m);
+
+int chonk_model_slot_export_gdp(const chonk_model_t *m, uint32_t slot, void *out_gdp);
+int chonk_model_slot_import_gdp(chonk_model_t *m, uint32_t slot, const void *gdp_buf);
+
+/* Copy slot's allocated physical page IDs covering full 64-token pages. */
+int chonk_model_slot_get_pages(const chonk_model_t *m, uint32_t slot,
+                               uint32_t *out_ppages, uint32_t max_pages,
+                               uint32_t *out_n_full_pages);
+
+/* Zero-copy CoW attach of `n_pages` shared prefix pages + FP32 GDP checkpoint
+ * to a freshly reset slot. Retains each ppage in kv_pool and sets
+ * slot_seq_pos = n_pages * CHONK_KV_PAGE_TOKENS. */
+int chonk_model_slot_attach_pages(chonk_model_t *m, uint32_t slot,
+                                  const uint32_t *ppages, uint32_t n_pages,
+                                  const void *gdp_ckpt);
+
+/* Pack / unpack `n_pages` of Q8_0 K+V+Indexer pages (n_pages * kv_page_bytes)
+ * for L2 external-SSD cold shelf spill & restore. */
+int chonk_model_slot_export_kv(const chonk_model_t *m, uint32_t slot,
+                               uint32_t n_pages, void *out_kv);
+int chonk_model_slot_import_kv(chonk_model_t *m, uint32_t slot,
+                               uint32_t n_pages, const void *kv_buf);
 
 /* Accessors. */
 const chonk_hparams_t *chonk_model_hparams(const chonk_model_t *m);
