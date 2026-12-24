@@ -673,24 +673,22 @@ kernel void chonk_ops_linear_q8_0_batch(
         uint  tid  [[thread_index_in_threadgroup]],
         uint  sg   [[simdgroup_index_in_threadgroup]]) {
     const uint lane = tid & 31u;
-    if (args.T >= 2u && args.T <= 4u) {
+    if (args.T >= 2u && args.T <= 8u) {
         const uint n0 = (tgid.x * 4u + sg) * 2u;
         if (n0 >= args.N) return;
         switch (args.T) {
             case 2u: linear_q8_0_batch_nr2_impl<2u>(x, W, y, args, n0, lane); return;
             case 3u: linear_q8_0_batch_nr2_impl<3u>(x, W, y, args, n0, lane); return;
-            default: linear_q8_0_batch_nr2_impl<4u>(x, W, y, args, n0, lane); return;
+            case 4u: linear_q8_0_batch_nr2_impl<4u>(x, W, y, args, n0, lane); return;
+            case 5u: linear_q8_0_batch_nr2_impl<5u>(x, W, y, args, n0, lane); return;
+            case 6u: linear_q8_0_batch_nr2_impl<6u>(x, W, y, args, n0, lane); return;
+            case 7u: linear_q8_0_batch_nr2_impl<7u>(x, W, y, args, n0, lane); return;
+            default: linear_q8_0_batch_nr2_impl<8u>(x, W, y, args, n0, lane); return;
         }
     }
     const uint n = tgid.x * 4u + sg;
     if (n >= args.N) return;
-    switch (args.T) {
-        case 5u: linear_q8_0_batch_impl<5u>(x, W, y, args, n, lane); return;
-        case 6u: linear_q8_0_batch_impl<6u>(x, W, y, args, n, lane); return;
-        case 7u: linear_q8_0_batch_impl<7u>(x, W, y, args, n, lane); return;
-        case 8u: linear_q8_0_batch_impl<8u>(x, W, y, args, n, lane); return;
-        default: linear_q8_0_batch_impl<1u>(x, W, y, args, n, lane); return;
-    }
+    linear_q8_0_batch_impl<1u>(x, W, y, args, n, lane);
 }
 
 // ---------------------------------------------------------------------------

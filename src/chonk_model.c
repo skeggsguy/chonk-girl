@@ -711,12 +711,9 @@ static int alloc_scratch(chonk_model_t *m) {
         m->sc.sh_out        = bump_alloc(b, &ov_moe, T * D * sizeof(float));
         m->sc.routed_out    = bump_alloc(b, &ov_moe, T * D * sizeof(float));
         m->sc.moe_mid       = bump_alloc(b, &ov_moe, T * k_exp * (size_t)max_exp_ff * sizeof(float));
-        /* sh_mid (T*4096) and pair_lat (T*10*768) never overlap in time! */
-        size_t ov_sh = ov_moe;
-        m->sc.sh_mid   = bump_alloc(b, &ov_sh, T * (size_t)max_exp_ff * sizeof(float));
-        size_t ov_pl = ov_moe;
-        m->sc.pair_lat = bump_alloc(b, &ov_pl, T * k_exp * D_lat * sizeof(float));
-        ov_moe = ov_sh > ov_pl ? ov_sh : ov_pl;
+        /* Keep sh_mid and pair_lat disjoint so shared FFN & routed MoE run concurrently! */
+        m->sc.sh_mid   = bump_alloc(b, &ov_moe, T * (size_t)max_exp_ff * sizeof(float));
+        m->sc.pair_lat = bump_alloc(b, &ov_moe, T * k_exp * D_lat * sizeof(float));
 
         size_t peak = ov_gdp;
         if (ov_mqa > peak) peak = ov_mqa;
@@ -1445,7 +1442,7 @@ static bool sync_and_reset_cmd(chonk_model_t *m, chonk_metal_cmd **cmd_p,
     *cmd_p = NULL;
     if (gpu_ms_acc) *gpu_ms_acc += ms;
     if (!ok) return false;
-    *cmd_p = chonk_metal_cmd_begin(m->metal, false);
+    *cmd_p = chonk_metal_cmd_begin(m->metal, true);
     return *cmd_p != NULL;
 }
 
@@ -1612,7 +1609,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
     bool has_prev_plan = false;
     const bool detail_prof = (prof != NULL && getenv("CHONK_PROFILE_DETAIL") != NULL);
 
-    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(m->metal, false);
+    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(m->metal, true);
     if (!cmd) return -1;
 
     /* Embedding (skipped when multimodal embd_override provided or resuming mid-stack) + HC 3-stream init. */
@@ -1764,16 +1761,31 @@ static int forward_chunk_ex(chonk_model_t               *m,
             const uint64_t v_off = k_off + m->kv_k_bytes_per_layer;
             const uint64_t i_off = v_off + m->kv_v_bytes_per_layer;
 
+            const bool need_topk = is_ragged ? (max_n_kv > topk) : (n_kv > topk);
             if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wq,         m->sc.q_buf,  T, H_q * D_kv, D)) goto fail;
             if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.k_buf,  T, D_kv,       D)) goto fail;
             if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.v_buf,  T, D_kv,       D)) goto fail;
             if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_attn_k, m->sc.idx_k0, T, D_idx,      D)) goto fail;
+            if (need_topk) {
+                if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur,
+                                         l->idx_q_norm.arg, l->idx_q_norm_b.arg,
+                                         m->sc.idx_q_ln, T, D, hp->norm_eps))
+                    goto fail;
+                if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_proj, m->sc.idx_w,
+                                 T, H_idx, D))
+                    goto fail;
+            }
             chonk_metal_cmd_barrier(cmd);
 
             if (!chonk_ops_layernorm(m->ops, cmd, m->sc.idx_k0,
                                      l->idx_k_norm.arg, l->idx_k_norm_b.arg,
                                      m->sc.idx_k, T, D_idx, hp->norm_eps))
                 goto fail;
+            if (need_topk) {
+                if (!linear_auto(m->ops, cmd, m->sc.idx_q_ln, &l->idx_attn_q_b,
+                                 m->sc.idx_q, T, H_idx * D_idx, D))
+                    goto fail;
+            }
             chonk_metal_cmd_barrier(cmd);
 
             if (is_ragged) {
@@ -1784,19 +1796,8 @@ static int forward_chunk_ex(chonk_model_t               *m,
                                                  k_off, v_off, i_off,
                                                  T, m->kv_max_pages, D_kv, D_idx))
                     goto fail;
-                if (max_n_kv > topk) {
-                    if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur,
-                                             l->idx_q_norm.arg, l->idx_q_norm_b.arg,
-                                             m->sc.idx_q_ln, T, D, hp->norm_eps))
-                        goto fail;
-                    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_proj, m->sc.idx_w,
-                                     T, H_idx, D))
-                        goto fail;
-                    chonk_metal_cmd_barrier(cmd);
-                    if (!linear_auto(m->ops, cmd, m->sc.idx_q_ln, &l->idx_attn_q_b,
-                                     m->sc.idx_q, T, H_idx * D_idx, D))
-                        goto fail;
-                    chonk_metal_cmd_barrier(cmd);
+                chonk_metal_cmd_barrier(cmd);
+                if (need_topk) {
                     /* Sub-chunk over B if B*max_n_kv > 4M floats (16 MiB cap). */
                     uint32_t b_step = CHONK_IDX_SCORES_CAP_FLOATS / max_n_kv;
                     if (b_step == 0) b_step = 1;
@@ -1823,7 +1824,6 @@ static int forward_chunk_ex(chonk_model_t               *m,
                         chonk_metal_cmd_barrier(cmd);
                     }
                 }
-                chonk_metal_cmd_barrier(cmd);
                 if (!chonk_ops_mqa_attn_slots(m->ops, cmd,
                                               m->sc.q_buf, slab_ptrs_arg, all_ptabs_arg,
                                               m->sc.slot_ids, m->sc.slot_pos,
@@ -1838,22 +1838,10 @@ static int forward_chunk_ex(chonk_model_t               *m,
                                                  k_off, v_off, i_off,
                                                  pos0, T, D_kv, D_idx))
                     goto fail;
+                chonk_metal_cmd_barrier(cmd);
 
-                const uint32_t use_topk = (n_kv > topk) ? 1u : 0u;
+                const uint32_t use_topk = need_topk ? 1u : 0u;
                 if (use_topk) {
-                    if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur,
-                                             l->idx_q_norm.arg, l->idx_q_norm_b.arg,
-                                             m->sc.idx_q_ln, T, D, hp->norm_eps))
-                        goto fail;
-                    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_proj, m->sc.idx_w,
-                                     T, H_idx, D))
-                        goto fail;
-                    chonk_metal_cmd_barrier(cmd);
-                    if (!linear_auto(m->ops, cmd, m->sc.idx_q_ln, &l->idx_attn_q_b,
-                                     m->sc.idx_q, T, H_idx * D_idx, D))
-                        goto fail;
-                    chonk_metal_cmd_barrier(cmd);
-
                     /* Sub-chunk indexer to keep idx_scores <= 16 MiB even at 1.2M ctx. */
                     uint32_t t_step = CHONK_IDX_SCORES_CAP_FLOATS / n_kv;
                     if (t_step == 0) t_step = 1;
@@ -1875,7 +1863,6 @@ static int forward_chunk_ex(chonk_model_t               *m,
                         chonk_metal_cmd_barrier(cmd);
                     }
                 }
-                chonk_metal_cmd_barrier(cmd);
 
                 if (!chonk_ops_mqa_attn_paged(m->ops, cmd,
                                               m->sc.q_buf, slab_ptrs_arg, page_tab_arg,
@@ -2090,20 +2077,15 @@ static int forward_chunk_ex(chonk_model_t               *m,
                 chonk_metal_buf_arg_t pool_arg = { m->desk_buf, 0 };
 
                 if (dplan.n_misses == 0) {
-                    /* Fast path: 100% RAM hits — encode directly into cmd and
+                    /* Fast path: 100% RAM hits — encode directly into concurrent cmd and
                      * DEFER unpin until the next layer's router sync (0 extra stops!). */
-                    cmd = chonk_metal_cmd_begin(m->metal, false);
+                    cmd = chonk_metal_cmd_begin(m->metal, true);
                     if (!cmd) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
 
-                    /* Shared expert MUST complete before down_grouped writes pair_lat
-                     * (sh_mid aliases pair_lat). */
+                    /* Wave 1 (concurrent): shared ffn_up + routed moe_up (disjoint buffers!). */
                     if (!linear_auto_relu_sqr(m->ops, cmd, m->sc.cur, &l->ffn_up_shexp,
                                               m->sc.sh_mid, T, d_ff_exp, D, 16.0f))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
-                    if (!linear_auto(m->ops, cmd, m->sc.sh_mid, &l->ffn_down_shexp,
-                                     m->sc.sh_out, T, D, d_ff_exp))
-                        { chonk_desk_unpin(m->desk, &dplan); goto fail; }
-
                     if (use_grouped) {
                         bool ok_up = use_moe_gemm
                             ? chonk_ops_moe_mxfp4_up_gemm(m->ops, cmd, m->sc.x_lat, pool_arg,
@@ -2117,6 +2099,20 @@ static int forward_chunk_ex(chonk_model_t               *m,
                                                              m->sc.grp_pairs, m->sc.moe_mid,
                                                              n_tiles, k_exp, D_lat, d_ff_exp, 16.0f);
                         if (!ok_up) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                    } else {
+                        if (!chonk_ops_moe_mxfp4_up(m->ops, cmd, m->sc.x_lat, pool_arg,
+                                                    m->sc.exp_offsets, m->sc.topk_ids,
+                                                    m->sc.moe_mid, T, k_exp, D_lat,
+                                                    d_ff_exp, 16.0f))
+                            { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                    }
+                    chonk_metal_cmd_barrier(cmd);
+
+                    /* Wave 2 (concurrent): shared ffn_down + routed moe_down (sh_mid != pair_lat!). */
+                    if (!linear_auto(m->ops, cmd, m->sc.sh_mid, &l->ffn_down_shexp,
+                                     m->sc.sh_out, T, D, d_ff_exp))
+                        { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                    if (use_grouped) {
                         bool ok_dn = use_moe_gemm
                             ? chonk_ops_moe_mxfp4_down_gemm(m->ops, cmd, m->sc.moe_mid, pool_arg,
                                                             m->sc.exp_offsets, m->sc.grp_exp,
@@ -2129,34 +2125,34 @@ static int forward_chunk_ex(chonk_model_t               *m,
                                                                m->sc.grp_pairs, m->sc.pair_lat,
                                                                n_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes);
                         if (!ok_dn) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                        chonk_metal_cmd_barrier(cmd);
                         if (!chonk_ops_moe_weighted_reduce(m->ops, cmd, m->sc.pair_lat,
                                                            m->sc.topk_w, m->sc.lat_out,
                                                            T, k_exp, D_lat))
                             { chonk_desk_unpin(m->desk, &dplan); goto fail; }
                     } else {
-                        if (!chonk_ops_moe_mxfp4_up(m->ops, cmd, m->sc.x_lat, pool_arg,
-                                                    m->sc.exp_offsets, m->sc.topk_ids,
-                                                    m->sc.moe_mid, T, k_exp, D_lat,
-                                                    d_ff_exp, 16.0f))
-                            { chonk_desk_unpin(m->desk, &dplan); goto fail; }
                         if (!chonk_ops_moe_mxfp4_down_acc(m->ops, cmd, m->sc.moe_mid, pool_arg,
                                                           m->sc.exp_offsets, m->sc.topk_ids,
                                                           m->sc.topk_w, m->sc.lat_out,
                                                           T, k_exp, D_lat, d_ff_exp, m->up_bytes))
                             { chonk_desk_unpin(m->desk, &dplan); goto fail; }
                     }
+                    chonk_metal_cmd_barrier(cmd);
 
                     if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.lat_out,
                                            l->ffn_routed_norm.arg, m->sc.lat_out,
                                            T, D_lat, hp->rms_eps))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                    chonk_metal_cmd_barrier(cmd);
                     if (!linear_auto(m->ops, cmd, m->sc.lat_out, &l->ffn_latent_up,
                                      m->sc.routed_out, T, D, D_lat))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                    chonk_metal_cmd_barrier(cmd);
                     if (!chonk_ops_add_hc_write_mix(m->ops, cmd, streams_arg,
                                                     l->hc_ffn_mix.arg, l->hc_ffn_write.arg,
                                                     m->sc.sh_out, m->sc.routed_out, T, D))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                    chonk_metal_cmd_barrier(cmd);
                     if (detail_prof && !sync_and_reset_cmd(m, &cmd, &prof->moe_exps_ms))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
 
@@ -2164,15 +2160,12 @@ static int forward_chunk_ex(chonk_model_t               *m,
                     has_prev_plan = true;
                 } else {
                     /* Desk-first GPU/SSD overlap: run shared expert + RAM hit
-                     * moe_up ASYNCHRONOUSLY while SSD workers fetch misses! */
-                    chonk_metal_cmd *hit_cmd = chonk_metal_cmd_begin(m->metal, false);
+                     * moe_up/down CONCURRENTLY while SSD workers fetch misses! */
+                    chonk_metal_cmd *hit_cmd = chonk_metal_cmd_begin(m->metal, true);
                     if (!hit_cmd) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
 
                     if (!linear_auto_relu_sqr(m->ops, hit_cmd, m->sc.cur, &l->ffn_up_shexp,
                                               m->sc.sh_mid, T, d_ff_exp, D, 16.0f))
-                        { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
-                    if (!linear_auto(m->ops, hit_cmd, m->sc.sh_mid, &l->ffn_down_shexp,
-                                     m->sc.sh_out, T, D, d_ff_exp))
                         { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
                     if (dplan.n_hits > 0) {
                         bool ok_hit = use_moe_gemm
@@ -2192,22 +2185,24 @@ static int forward_chunk_ex(chonk_model_t               *m,
                                                          m->sc.moe_mid, T, k_exp, D_lat,
                                                          d_ff_exp, 16.0f));
                         if (!ok_hit) { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
-                        /* Also overlap RAM-hit moe_down inside hit_cmd (disjoint (t,j) rows)! */
-                        if (use_grouped) {
-                            chonk_metal_cmd_barrier(hit_cmd);
-                            bool ok_hdn = use_moe_gemm
-                                ? chonk_ops_moe_mxfp4_down_gemm(m->ops, hit_cmd, m->sc.moe_mid, pool_arg,
-                                                                m->sc.exp_offsets, m->sc.grp_exp,
-                                                                m->sc.grp_start, m->sc.grp_count,
-                                                                m->sc.grp_pairs, m->sc.pair_lat,
-                                                                n_hit_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes)
-                                : chonk_ops_moe_mxfp4_down_grouped(m->ops, hit_cmd, m->sc.moe_mid, pool_arg,
-                                                                   m->sc.exp_offsets, m->sc.grp_exp,
-                                                                   m->sc.grp_start, m->sc.grp_count,
-                                                                   m->sc.grp_pairs, m->sc.pair_lat,
-                                                                   n_hit_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes);
-                            if (!ok_hdn) { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
-                        }
+                    }
+                    chonk_metal_cmd_barrier(hit_cmd);
+                    if (!linear_auto(m->ops, hit_cmd, m->sc.sh_mid, &l->ffn_down_shexp,
+                                     m->sc.sh_out, T, D, d_ff_exp))
+                        { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                    if (dplan.n_hits > 0 && use_grouped) {
+                        bool ok_hdn = use_moe_gemm
+                            ? chonk_ops_moe_mxfp4_down_gemm(m->ops, hit_cmd, m->sc.moe_mid, pool_arg,
+                                                            m->sc.exp_offsets, m->sc.grp_exp,
+                                                            m->sc.grp_start, m->sc.grp_count,
+                                                            m->sc.grp_pairs, m->sc.pair_lat,
+                                                            n_hit_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes)
+                            : chonk_ops_moe_mxfp4_down_grouped(m->ops, hit_cmd, m->sc.moe_mid, pool_arg,
+                                                               m->sc.exp_offsets, m->sc.grp_exp,
+                                                               m->sc.grp_start, m->sc.grp_count,
+                                                               m->sc.grp_pairs, m->sc.pair_lat,
+                                                               n_hit_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes);
+                        if (!ok_hdn) { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
                     }
                     if (!chonk_metal_cmd_commit_async(hit_cmd))
                         { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
@@ -2228,7 +2223,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                     }
 
                     /* Phase 2: encode compact miss-only moe_up + moe_down + reduce and DEFER unpin! */
-                    cmd = chonk_metal_cmd_begin(m->metal, false);
+                    cmd = chonk_metal_cmd_begin(m->metal, true);
                     if (!cmd) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
 
                     if (use_grouped) {
@@ -2274,23 +2269,28 @@ static int forward_chunk_ex(chonk_model_t               *m,
                                                     m->sc.moe_mid, T, k_exp, D_lat,
                                                     d_ff_exp, 16.0f))
                             { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                        chonk_metal_cmd_barrier(cmd);
                         if (!chonk_ops_moe_mxfp4_down_acc(m->ops, cmd, m->sc.moe_mid, pool_arg,
                                                           m->sc.exp_offsets, m->sc.topk_ids,
                                                           m->sc.topk_w, m->sc.lat_out,
                                                           T, k_exp, D_lat, d_ff_exp, m->up_bytes))
                             { chonk_desk_unpin(m->desk, &dplan); goto fail; }
                     }
+                    chonk_metal_cmd_barrier(cmd);
                     if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.lat_out,
                                            l->ffn_routed_norm.arg, m->sc.lat_out,
                                            T, D_lat, hp->rms_eps))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                    chonk_metal_cmd_barrier(cmd);
                     if (!linear_auto(m->ops, cmd, m->sc.lat_out, &l->ffn_latent_up,
                                      m->sc.routed_out, T, D, D_lat))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                    chonk_metal_cmd_barrier(cmd);
                     if (!chonk_ops_add_hc_write_mix(m->ops, cmd, streams_arg,
                                                     l->hc_ffn_mix.arg, l->hc_ffn_write.arg,
                                                     m->sc.sh_out, m->sc.routed_out, T, D))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                    chonk_metal_cmd_barrier(cmd);
                     if (detail_prof && !sync_and_reset_cmd(m, &cmd, &prof->moe_exps_ms))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
 
@@ -2594,22 +2594,28 @@ static int mtp_forward_chunk(chonk_model_t         *m,
     chonk_metal_buf_arg_t exps_pool_arg = { m->mtp.exps_buf, 0 };
     chonk_metal_buf_arg_t exps_offs_arg = { m->mtp.exp_offsets_buf, 0 };
 
-    /* Single serial command buffer — ZERO mid-layer CPU sync (all 512 experts pinned)! */
-    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(m->metal, false);
+    /* Single concurrent command buffer — ZERO mid-layer CPU sync (all 512 experts pinned)! */
+    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(m->metal, true);
     if (!cmd) return -1;
 
     /* 1) eh_proj(concat(rmsnorm(embed(tok), enorm), rmsnorm(h_in, hnorm))) -> x */
     if (!chonk_ops_embed_q8_0(m->ops, cmd, m->sc.tok_ids, m->token_embd.arg, m->sc.cur, T, D)) goto fail;
-    if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.cur, m->mtp.enorm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_h_in, m->mtp.hnorm.arg, m->mtp.sc_h_in, T, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
+    if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.cur, m->mtp.enorm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_concat2(m->ops, cmd, m->sc.cur, m->mtp.sc_h_in, m->mtp.sc_eh_cat, T, D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!linear_auto(m->ops, cmd, m->mtp.sc_eh_cat, &m->mtp.eh_proj, m->mtp.sc_x, T, D, 2u * D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
 
     /* 2) Sparse MQA + Lightning Indexer on blk.40's dedicated KV pool. */
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_x, l->attn_norm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     const uint64_t k_off = 0u;
     const uint64_t v_off = m->kv_k_bytes_per_layer;
     const uint64_t i_off = v_off + m->kv_v_bytes_per_layer;
+    const uint32_t use_topk = (!kv_only && n_kv > topk) ? 1u : 0u;
 
     if (!kv_only) {
         if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wq,     m->sc.q_buf,  T, H_q * D_kv, D)) goto fail;
@@ -2617,8 +2623,18 @@ static int mtp_forward_chunk(chonk_model_t         *m,
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.k_buf,  T, D_kv,       D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.v_buf,  T, D_kv,       D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_attn_k, m->sc.idx_k0, T, D_idx,      D)) goto fail;
+    if (use_topk) {
+        if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur, l->idx_q_norm.arg, l->idx_q_norm_b.arg,
+                                 m->sc.idx_q_ln, T, D, hp->norm_eps)) goto fail;
+        if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_proj, m->sc.idx_w, T, H_idx, D)) goto fail;
+    }
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_layernorm(m->ops, cmd, m->sc.idx_k0, l->idx_k_norm.arg, l->idx_k_norm_b.arg,
                              m->sc.idx_k, T, D_idx, hp->norm_eps)) goto fail;
+    if (use_topk) {
+        if (!linear_auto(m->ops, cmd, m->sc.idx_q_ln, &l->idx_attn_q_b, m->sc.idx_q, T, H_idx * D_idx, D)) goto fail;
+    }
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_kv_store_q8_paged(m->ops, cmd, m->sc.k_buf, m->sc.v_buf, m->sc.idx_k,
                                      slab_ptrs_arg, page_tab_arg, k_off, v_off, i_off,
                                      pos0, T, D_kv, D_idx)) goto fail;
@@ -2633,12 +2649,8 @@ static int mtp_forward_chunk(chonk_model_t         *m,
         return 0;
     }
 
-    const uint32_t use_topk = (n_kv > topk) ? 1u : 0u;
+    chonk_metal_cmd_barrier(cmd);
     if (use_topk) {
-        if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur, l->idx_q_norm.arg, l->idx_q_norm_b.arg,
-                                 m->sc.idx_q_ln, T, D, hp->norm_eps)) goto fail;
-        if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_proj, m->sc.idx_w, T, H_idx, D)) goto fail;
-        if (!linear_auto(m->ops, cmd, m->sc.idx_q_ln, &l->idx_attn_q_b, m->sc.idx_q, T, H_idx * D_idx, D)) goto fail;
         uint32_t t_step = CHONK_IDX_SCORES_CAP_FLOATS / n_kv;
         if (t_step == 0) t_step = 1;
         if (t_step > T) t_step = T;
@@ -2654,24 +2666,31 @@ static int mtp_forward_chunk(chonk_model_t         *m,
                                                    w_sub, m->sc.idx_scores, tk_sub, i_off,
                                                    pos0 + ts, tn, n_kv, H_idx, D_idx, topk))
                 goto fail;
+            chonk_metal_cmd_barrier(cmd);
         }
     }
     if (!chonk_ops_mqa_attn_paged(m->ops, cmd, m->sc.q_buf, slab_ptrs_arg, page_tab_arg,
                                   m->sc.idx_topk, m->sc.mqa_out, k_off, v_off,
                                   pos0, T, n_kv, H_q, D_kv, topk, use_topk)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!linear_auto(m->ops, cmd, m->sc.mqa_out, &l->wo, m->sc.attn_out, T, D, H_q * D_kv)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_add(m->ops, cmd, m->mtp.sc_x, m->sc.attn_out, m->mtp.sc_res, T * D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
 
     /* 3) Shortcut Latent MoE (shared from residual, routed from pre-attn x!). */
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_res, l->ffn_norm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_x, l->ffn_pre_exp_norm.arg, m->sc.routed_in, T, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!linear_auto(m->ops, cmd, m->sc.routed_in, &l->ffn_gate_inp, m->sc.router_logits, T, n_exp, D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.routed_in, &l->ffn_latent_down, m->sc.x_lat, T, D_lat, D)) goto fail;
+    if (!linear_auto_relu_sqr(m->ops, cmd, m->sc.cur, &l->ffn_up_shexp, m->sc.sh_mid, T, d_ff_exp, D, 16.0f)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_moe_route(m->ops, cmd, m->sc.router_logits, l->exp_probs_b.arg,
                              m->sc.topk_ids, m->sc.topk_w, T, n_exp, k_exp,
                              hp->expert_weights_scale)) goto fail;
-    if (!linear_auto_relu_sqr(m->ops, cmd, m->sc.cur, &l->ffn_up_shexp, m->sc.sh_mid, T, d_ff_exp, D, 16.0f)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.sh_mid, &l->ffn_down_shexp, m->sc.sh_out, T, D, d_ff_exp)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (T >= 16u) {
         double tmp_ms = 0.0;
         if (!chonk_metal_cmd_commit_sync(cmd, &tmp_ms)) goto fail;
@@ -2713,27 +2732,35 @@ static int mtp_forward_chunk(chonk_model_t         *m,
                 g_pairs[cur_off[e]++] = (t << 4) | j;
             }
         }
-        cmd = chonk_metal_cmd_begin(m->metal, false);
+        cmd = chonk_metal_cmd_begin(m->metal, true);
         if (!cmd) goto fail;
         if (!chonk_ops_moe_mxfp4_up_gemm(m->ops, cmd, m->sc.x_lat, exps_pool_arg, exps_offs_arg,
                                          m->sc.grp_exp, m->sc.grp_start, m->sc.grp_count, m->sc.grp_pairs,
                                          m->sc.moe_mid, n_tiles, k_exp, D_lat, d_ff_exp, 16.0f)) goto fail;
+        chonk_metal_cmd_barrier(cmd);
         if (!chonk_ops_moe_mxfp4_down_gemm(m->ops, cmd, m->sc.moe_mid, exps_pool_arg, exps_offs_arg,
                                            m->sc.grp_exp, m->sc.grp_start, m->sc.grp_count, m->sc.grp_pairs,
                                            m->sc.pair_lat, n_tiles, k_exp, D_lat, d_ff_exp, m->mtp.up_bytes)) goto fail;
+        chonk_metal_cmd_barrier(cmd);
         if (!chonk_ops_moe_weighted_reduce(m->ops, cmd, m->sc.pair_lat, m->sc.topk_w, m->sc.lat_out,
                                            T, k_exp, D_lat)) goto fail;
     } else {
         if (!chonk_ops_moe_mxfp4_up(m->ops, cmd, m->sc.x_lat, exps_pool_arg, exps_offs_arg,
                                     m->sc.topk_ids, m->sc.moe_mid, T, k_exp, D_lat, d_ff_exp, 16.0f)) goto fail;
+        chonk_metal_cmd_barrier(cmd);
         if (!chonk_ops_moe_mxfp4_down_acc(m->ops, cmd, m->sc.moe_mid, exps_pool_arg, exps_offs_arg,
                                           m->sc.topk_ids, m->sc.topk_w, m->sc.lat_out,
                                           T, k_exp, D_lat, d_ff_exp, m->mtp.up_bytes)) goto fail;
     }
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.lat_out, l->ffn_routed_norm.arg, m->sc.lat_out, T, D_lat, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!linear_auto(m->ops, cmd, m->sc.lat_out, &l->ffn_latent_up, m->sc.routed_out, T, D, D_lat)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_add(m->ops, cmd, m->sc.sh_out, m->sc.routed_out, m->sc.routed_out, T * D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_add(m->ops, cmd, m->mtp.sc_res, m->sc.routed_out, m->mtp.sc_res, T * D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
 
     /* 4) shared_head_norm (+ optional output.weight on last token). */
     if (compute_logits || out_h_last) {
@@ -2741,6 +2768,7 @@ static int mtp_forward_chunk(chonk_model_t         *m,
         last_res.offset += (size_t)(T - 1u) * D * sizeof(float);
         if (!chonk_ops_rmsnorm(m->ops, cmd, last_res, m->mtp.shared_head_norm.arg,
                                m->sc.result_norm, 1, D, hp->rms_eps)) goto fail;
+        chonk_metal_cmd_barrier(cmd);
         if (compute_logits) {
             if (!linear_auto(m->ops, cmd, m->sc.result_norm, &m->output_weight,
                              m->sc.logits_out, 1, hp->vocab_size, D)) goto fail;
@@ -3161,19 +3189,26 @@ int chonk_model_mtp_sync_after_batch(chonk_model_t  *m,
     const uint64_t v_off = m->kv_k_bytes_per_layer;
     const uint64_t i_off = v_off + m->kv_v_bytes_per_layer;
 
-    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(m->metal, false);
+    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(m->metal, true);
     if (!cmd) return -1;
     if (!chonk_ops_embed_q8_0(m->ops, cmd, m->sc.tok_ids, m->token_embd.arg, m->sc.cur, n_sync, D)) goto fail;
-    if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.cur, m->mtp.enorm.arg, m->sc.cur, n_sync, D, hp->rms_eps)) goto fail;
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_h_in, m->mtp.hnorm.arg, m->mtp.sc_h_in, n_sync, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
+    if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.cur, m->mtp.enorm.arg, m->sc.cur, n_sync, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_concat2(m->ops, cmd, m->sc.cur, m->mtp.sc_h_in, m->mtp.sc_eh_cat, n_sync, D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!linear_auto(m->ops, cmd, m->mtp.sc_eh_cat, &m->mtp.eh_proj, m->mtp.sc_x, n_sync, D, 2u * D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_x, l->attn_norm.arg, m->sc.cur, n_sync, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.k_buf,  n_sync, D_kv,  D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.v_buf,  n_sync, D_kv,  D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_attn_k, m->sc.idx_k0, n_sync, D_idx, D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_layernorm(m->ops, cmd, m->sc.idx_k0, l->idx_k_norm.arg, l->idx_k_norm_b.arg,
                              m->sc.idx_k, n_sync, D_idx, hp->norm_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_kv_store_q8_slots(m->ops, cmd, m->sc.k_buf, m->sc.v_buf, m->sc.idx_k,
                                      slab_ptrs_arg, all_ptabs_arg, m->sc.slot_ids, m->sc.slot_pos,
                                      k_off, v_off, i_off, n_sync, m->kv_max_pages, D_kv, D_idx)) goto fail;
@@ -3251,26 +3286,42 @@ static int mtp_forward_slots(chonk_model_t         *m,
     const uint64_t v_off = m->kv_k_bytes_per_layer;
     const uint64_t i_off = v_off + m->kv_v_bytes_per_layer;
 
-    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(m->metal, false);
+    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(m->metal, true);
     if (!cmd) return -1;
 
     /* 1) eh_proj(concat(rmsnorm(embed(tok), enorm), rmsnorm(h_in, hnorm))) -> x */
     if (!chonk_ops_embed_q8_0(m->ops, cmd, m->sc.tok_ids, m->token_embd.arg, m->sc.cur, T, D)) goto fail;
-    if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.cur, m->mtp.enorm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_h_in, m->mtp.hnorm.arg, m->mtp.sc_h_in, T, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
+    if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.cur, m->mtp.enorm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_concat2(m->ops, cmd, m->sc.cur, m->mtp.sc_h_in, m->mtp.sc_eh_cat, T, D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!linear_auto(m->ops, cmd, m->mtp.sc_eh_cat, &m->mtp.eh_proj, m->mtp.sc_x, T, D, 2u * D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
 
     /* 2) Sparse MQA + Lightning Indexer on blk.40's dedicated KV pool. */
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_x, l->attn_norm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
+    const bool need_topk = (!kv_only && max_n_kv > topk);
     if (!kv_only) {
         if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wq, m->sc.q_buf, T, H_q * D_kv, D)) goto fail;
     }
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.k_buf,  T, D_kv,  D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.v_buf,  T, D_kv,  D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_attn_k, m->sc.idx_k0, T, D_idx, D)) goto fail;
+    if (need_topk) {
+        if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur, l->idx_q_norm.arg, l->idx_q_norm_b.arg,
+                                 m->sc.idx_q_ln, T, D, hp->norm_eps)) goto fail;
+        if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_proj, m->sc.idx_w, T, H_idx, D)) goto fail;
+    }
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_layernorm(m->ops, cmd, m->sc.idx_k0, l->idx_k_norm.arg, l->idx_k_norm_b.arg,
                              m->sc.idx_k, T, D_idx, hp->norm_eps)) goto fail;
+    if (need_topk) {
+        if (!linear_auto(m->ops, cmd, m->sc.idx_q_ln, &l->idx_attn_q_b, m->sc.idx_q, T, H_idx * D_idx, D)) goto fail;
+    }
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_kv_store_q8_slots(m->ops, cmd, m->sc.k_buf, m->sc.v_buf, m->sc.idx_k,
                                      slab_ptrs_arg, all_ptabs_arg, m->sc.slot_ids, m->sc.slot_pos,
                                      k_off, v_off, i_off, T, m->kv_max_pages, D_kv, D_idx)) goto fail;
@@ -3283,11 +3334,8 @@ static int mtp_forward_slots(chonk_model_t         *m,
         return 0;
     }
 
-    if (max_n_kv > topk) {
-        if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur, l->idx_q_norm.arg, l->idx_q_norm_b.arg,
-                                 m->sc.idx_q_ln, T, D, hp->norm_eps)) goto fail;
-        if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_proj, m->sc.idx_w, T, H_idx, D)) goto fail;
-        if (!linear_auto(m->ops, cmd, m->sc.idx_q_ln, &l->idx_attn_q_b, m->sc.idx_q, T, H_idx * D_idx, D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
+    if (need_topk) {
         uint32_t b_step = CHONK_IDX_SCORES_CAP_FLOATS / max_n_kv;
         if (b_step == 0) b_step = 1;
         if (b_step > T) b_step = T;
@@ -3307,37 +3355,51 @@ static int mtp_forward_slots(chonk_model_t         *m,
                                                    sid_sub, pos_sub, w_sub, m->sc.idx_scores, tk_sub,
                                                    i_off, bn, m->kv_max_pages, max_n_kv,
                                                    H_idx, D_idx, topk)) goto fail;
+            chonk_metal_cmd_barrier(cmd);
         }
     }
     if (!chonk_ops_mqa_attn_slots(m->ops, cmd, m->sc.q_buf, slab_ptrs_arg, all_ptabs_arg,
                                   m->sc.slot_ids, m->sc.slot_pos, m->sc.idx_topk, m->sc.mqa_out,
                                   k_off, v_off, T, m->kv_max_pages, H_q, D_kv, topk)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!linear_auto(m->ops, cmd, m->sc.mqa_out, &l->wo, m->sc.attn_out, T, D, H_q * D_kv)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_add(m->ops, cmd, m->mtp.sc_x, m->sc.attn_out, m->mtp.sc_res, T * D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
 
     /* 3) Shortcut Latent MoE (all 512 experts pinned => ZERO CPU sync!). */
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_res, l->ffn_norm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_x, l->ffn_pre_exp_norm.arg, m->sc.routed_in, T, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!linear_auto(m->ops, cmd, m->sc.routed_in, &l->ffn_gate_inp, m->sc.router_logits, T, n_exp, D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.routed_in, &l->ffn_latent_down, m->sc.x_lat, T, D_lat, D)) goto fail;
+    if (!linear_auto_relu_sqr(m->ops, cmd, m->sc.cur, &l->ffn_up_shexp, m->sc.sh_mid, T, d_ff_exp, D, 16.0f)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_moe_route(m->ops, cmd, m->sc.router_logits, l->exp_probs_b.arg,
                              m->sc.topk_ids, m->sc.topk_w, T, n_exp, k_exp,
                              hp->expert_weights_scale)) goto fail;
-    if (!linear_auto_relu_sqr(m->ops, cmd, m->sc.cur, &l->ffn_up_shexp, m->sc.sh_mid, T, d_ff_exp, D, 16.0f)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.sh_mid, &l->ffn_down_shexp, m->sc.sh_out, T, D, d_ff_exp)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_moe_mxfp4_up(m->ops, cmd, m->sc.x_lat, exps_pool_arg, exps_offs_arg,
                                 m->sc.topk_ids, m->sc.moe_mid, T, k_exp, D_lat, d_ff_exp, 16.0f)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_moe_mxfp4_down_acc(m->ops, cmd, m->sc.moe_mid, exps_pool_arg, exps_offs_arg,
                                       m->sc.topk_ids, m->sc.topk_w, m->sc.lat_out,
                                       T, k_exp, D_lat, d_ff_exp, m->mtp.up_bytes)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.lat_out, l->ffn_routed_norm.arg, m->sc.lat_out, T, D_lat, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!linear_auto(m->ops, cmd, m->sc.lat_out, &l->ffn_latent_up, m->sc.routed_out, T, D, D_lat)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_add(m->ops, cmd, m->sc.sh_out, m->sc.routed_out, m->sc.routed_out, T * D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_add(m->ops, cmd, m->mtp.sc_res, m->sc.routed_out, m->mtp.sc_res, T * D)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
 
     /* 4) shared_head_norm + single output.weight read across all T slots! */
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_res, m->mtp.shared_head_norm.arg,
                            m->sc.result_norm, T, D, hp->rms_eps)) goto fail;
+    chonk_metal_cmd_barrier(cmd);
     if (compute_logits) {
         if (!linear_auto(m->ops, cmd, m->sc.result_norm, &m->output_weight,
                          m->sc.logits_out, T, hp->vocab_size, D)) goto fail;

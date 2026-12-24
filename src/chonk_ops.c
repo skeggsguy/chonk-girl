@@ -263,13 +263,9 @@ bool chonk_ops_linear_q8_0_act(chonk_ops_ctx       *ops,
         return dispatch(ops, K_LINEAR_Q8_0, cmd, bufs, 3, &args, sizeof(args),
                         (N + 7u) / 8u, 1u);
     }
-    if (T <= 4u) {
-        return dispatch(ops, K_LINEAR_Q8_0_BATCH, cmd, bufs, 3, &args,
-                        sizeof(args), (N + 7u) / 8u, 1u);
-    }
     if (T <= 8u) {
         return dispatch(ops, K_LINEAR_Q8_0_BATCH, cmd, bufs, 3, &args,
-                        sizeof(args), (N + 3u) / 4u, 1u);
+                        sizeof(args), (N + 7u) / 8u, 1u);
     }
     return dispatch(ops, K_LINEAR_Q8_0_GEMM, cmd, bufs, 3, &args,
                     sizeof(args), (N + 63u) / 64u, (T + 63u) / 64u);
