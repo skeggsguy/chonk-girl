@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Tier-1 HTTP/SSE contract test suite for chonky-server (--mock-engine, < 32 MiB)."""
+import http.client
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+BIN = "./build/bin/chonky-server"
+TINY_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+)
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def start_server(port, shelf_dir, extra=None):
+    cmd = [
+        BIN, "--mock-engine", "--host", "127.0.0.1", "--port", str(port),
+        "--shelf-dir", shelf_dir, "--shelf-gb", "1", "--max-body-mib", "1",
+    ]
+    if extra:
+        cmd.extend(extra)
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    for _ in range(50):
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+            conn.request("GET", "/health")
+            r = conn.getresponse()
+            if r.status == 200:
+                r.read()
+                conn.close()
+                return p
+            conn.close()
+        except OSError:
+            time.sleep(0.05)
+    err = p.stderr.read().decode("utf-8", "replace") if p.poll() is not None else "timeout"
+    p.kill()
+    raise RuntimeError(f"chonky-server failed to start: {err}")
+
+
+def req_json(port, method, path, body=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    payload = json.dumps(body).encode() if body is not None else None
+    conn.request(method, path, body=payload, headers=hdrs)
+    r = conn.getresponse()
+    raw = r.read().decode("utf-8", "replace")
+    conn.close()
+    return r.status, json.loads(raw) if raw else None
+
+
+def req_sse(port, path, body, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    conn.request("POST", path, body=json.dumps(body).encode(), headers=hdrs)
+    r = conn.getresponse()
+    assert r.status == 200, f"expected 200, got {r.status}"
+    assert "text/event-stream" in r.getheader("Content-Type", "")
+    raw = r.read().decode("utf-8", "replace")
+    conn.close()
+    return raw
+
+
+def main():
+    shelf_dir = tempfile.mkdtemp(prefix="chonk_srv_shelf_")
+    port = free_port()
+    srv = None
+    try:
+        srv = start_server(port, shelf_dir)
+
+        # 1. Health, Slots, Models
+        st, h = req_json(port, "GET", "/health")
+        assert st == 200 and h["status"] == "ok" and h["vision_loaded"] is False
+        assert h["vision_gpu_mib"] == 0.0 and h["shelf_enabled"] is True
+
+        st, sl = req_json(port, "GET", "/slots")
+        assert st == 200 and len(sl) == 5
+        assert [x["lane"] for x in sl] == ["main", "main", "main", "main", "utility"]
+
+        st, ms = req_json(port, "GET", "/v1/models")
+        assert st == 200 and len(ms["data"]) == 1
+
+        # 2. OpenAI non-streaming + streaming (reasoning_content + content + usage)
+        st, res = req_json(port, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": False,
+        })
+        assert st == 200
+        m0 = res["choices"][0]["message"]
+        assert m0["reasoning_content"] == "Let me think."
+        assert m0["content"] == "Hello world!"
+        assert res["choices"][0]["finish_reason"] == "stop"
+
+        sse = req_sse(port, "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": True,
+        })
+        assert "data: [DONE]" in sse
+        assert '"reasoning_content"' in sse and '"Hello"' in sse
+
+        # 3. OpenAI tool calls streaming + JSON schema response_format
+        sse_tc = req_sse(port, "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "read_file"}],
+            "stream": True,
+        })
+        assert '"name":"read_file"' in sse_tc
+        assert '"finish_reason":"tool_calls"' in sse_tc
+        assert 'main.c' in sse_tc
+
+        st, jres = req_json(port, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "json_mode"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "s",
+                    "schema": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]},
+                },
+            },
+            "stream": False,
+        })
+        assert st == 200
+        parsed_j = json.loads(jres["choices"][0]["message"]["content"])
+        assert parsed_j == {"a": 1}
+
+        # 4. Anthropic /v1/messages non-streaming + SSE (thinking + tool_use + input_json_delta)
+        st, ares = req_json(port, "POST", "/v1/messages", {
+            "system": "Be helpful.",
+            "messages": [{"role": "user", "content": "read_file"}],
+            "thinking": {"type": "enabled", "budget_tokens": 100},
+            "max_tokens": 64,
+            "stream": False,
+        })
+        assert st == 200 and ares["stop_reason"] == "tool_use"
+        types = [b["type"] for b in ares["content"]]
+        assert types == ["thinking", "tool_use"]
+        assert ares["content"][1]["name"] == "read_file"
+        assert ares["content"][1]["input"] == {"path": "main.c"}
+
+        asse = req_sse(port, "/v1/messages", {
+            "messages": [{"role": "user", "content": "read_file"}],
+            "thinking": {"type": "enabled", "budget_tokens": 100},
+            "max_tokens": 64,
+            "stream": True,
+        })
+        for ev in ("event: message_start", "event: content_block_start",
+                   "thinking_delta", "input_json_delta", "event: content_block_stop",
+                   "event: message_delta", "event: message_stop"):
+            assert ev in asse, f"missing {ev} in Anthropic SSE"
+
+        # 5. Anthropic hard thinking.budget_tokens=2 enforcement!
+        st, bres = req_json(port, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "thinking": {"type": "enabled", "budget_tokens": 2},
+            "max_tokens": 64,
+            "stream": False,
+        })
+        assert st == 200
+        # Scripted seq0 has 4 thinking tokens ("Let ", "me ", "think", ".");
+        # with budget_tokens=2, mask forces [/THINK] after 2 tokens!
+        think_blk = [b for b in bres["content"] if b["type"] == "thinking"][0]
+        assert len(think_blk["thinking"]) < len("Let me think."), f"budget not enforced: {think_blk}"
+
+        # 6. X-Lane: utility routing
+        st, ures = req_json(port, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 32,
+        }, headers={"X-Lane": "utility"})
+        assert st == 200 and ures["stop_reason"] == "end_turn"
+
+        # 7. Vision URI security (reject file:// and http://; allow data:image/png;base64)
+        st, _ = req_json(port, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "file:///etc/passwd"}},
+                {"type": "text", "text": "Hello"},
+            ]}],
+        })
+        assert st == 400
+        st, _ = req_json(port, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://127.0.0.1/x.png"}},
+                {"type": "text", "text": "Hello"},
+            ]}],
+        })
+        assert st == 400
+        st, vres = req_json(port, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{TINY_PNG_B64}"}},
+                {"type": "text", "text": "Hello"},
+            ]}],
+        })
+        assert st == 200 and vres["choices"][0]["message"]["content"] == "Hello world!"
+
+        # 8. HTTP 413 Payload Too Large (pre-parse cap 1 MiB)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.putrequest("POST", "/v1/chat/completions")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(2 * 1024 * 1024))
+        conn.endheaders()
+        r = conn.getresponse()
+        assert r.status == 413, f"expected 413, got {r.status}"
+        r.read()
+        conn.close()
+
+        # 9. SIGTERM shelf flush + reboot L2 cache_read_input_tokens > 0!
+        long_prompt = "Hello world! " * 60  # > 64 tokens so >= 1 full KV page cached
+        st, r1 = req_json(port, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": long_prompt}],
+            "max_tokens": 16,
+        })
+        assert st == 200 and r1["usage"]["input_tokens"] >= 64
+
+        srv.send_signal(signal.SIGTERM)
+        rc = srv.wait(timeout=5)
+        assert rc == 0, f"expected clean SIGTERM exit 0, got {rc}"
+        srv = None
+
+        # Restart fresh process on same shelf_dir
+        port2 = free_port()
+        srv = start_server(port2, shelf_dir)
+        st, r2 = req_json(port2, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": long_prompt + " more"}],
+            "max_tokens": 16,
+        })
+        assert st == 200
+        assert r2["usage"]["cache_read_input_tokens"] >= 64, f"expected L2 shelf hit, got {r2['usage']}"
+
+        # 10. Client disconnect mid-stream cancels slot cleanly
+        srv.send_signal(signal.SIGTERM)
+        srv.wait(timeout=5)
+        port3 = free_port()
+        srv = start_server(port3, shelf_dir, extra=["--mock-delay-ms", "40"])
+        s = socket.create_connection(("127.0.0.1", port3), timeout=2)
+        body_bytes = json.dumps({"messages": [{"role": "user", "content": "Hello"}], "stream": True}).encode()
+        s.sendall(
+            f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body_bytes)}\r\n\r\n".encode()
+            + body_bytes
+        )
+        s.recv(128)
+        s.close()  # abrupt disconnect mid-stream!
+        time.sleep(0.25)
+        st, h3 = req_json(port3, "GET", "/health")
+        assert st == 200 and h3["slots_active"] == 0, f"slot leaked after disconnect: {h3}"
+
+        print("test_server.py: ALL 10 CONTRACT SCENARIOS PASSED")
+    finally:
+        if srv is not None and srv.poll() is None:
+            srv.send_signal(signal.SIGTERM)
+            try:
+                srv.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                srv.kill()
+        shutil.rmtree(shelf_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

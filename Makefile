@@ -60,14 +60,15 @@ GRAM_BIN    := $(BUILD)/bin/test_grammar
 VISION_OBJ  := $(BUILD)/obj/chonk_vision.o
 VISION_BIN  := $(BUILD)/bin/test_vision
 CLI_BIN     := $(BUILD)/bin/chonky-cli
+SRV_BIN     := $(BUILD)/bin/chonky-server
 
 .PHONY: all test
 
-all: $(LIB_OBJ) $(CLI_BIN)
+all: $(LIB_OBJ) $(CLI_BIN) $(SRV_BIN)
 
 # Tier 1 tests: build then run (must stay < 256 MiB RAM and exit 0).
 # hw-bench and chonky-cli are BUILT here; only Tier 1 tests run here.
-test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CHAT_BIN) $(GRAM_BIN) $(VISION_BIN) $(CLI_BIN)
+test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CHAT_BIN) $(GRAM_BIN) $(VISION_BIN) $(CLI_BIN) $(SRV_BIN)
 	./$(TEST_BIN)
 	./$(TEST_METAL_BIN)
 	./$(SHELF_BIN)
@@ -80,6 +81,7 @@ test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) 
 	./$(CHAT_BIN)
 	./$(GRAM_BIN)
 	./$(VISION_BIN)
+	python3 tests/test_server.py
 	bash tests/test_gate.sh
 
 $(LIB_OBJ): $(LIB_SRC) $(HEADERS) | $(BUILD)/obj
@@ -173,6 +175,9 @@ $(MODEL_OBJ): src/chonk_model.c src/chonk_model.h src/chonk_ops.h src/chonk_meta
 
 $(CLI_BIN): tools/chonky_cli.c $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) | $(BUILD)/bin
 	$(CC) $(CFLAGS) $^ -L/opt/homebrew/opt/pcre2/lib -L/opt/homebrew/opt/json-c/lib -lpcre2-8 -ljson-c -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
+
+$(SRV_BIN): tools/chonky_server.c $(SCHED_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) $(CHAT_OBJ) $(GRAM_OBJ) $(VISION_OBJ) | $(BUILD)/bin
+	$(CC) $(CFLAGS) $^ -L/opt/homebrew/opt/pcre2/lib -L/opt/homebrew/opt/json-c/lib -lpcre2-8 -ljson-c -lpthread -lm -o $@ $(VISION_FRAMEWORKS)
 
 $(BUILD)/obj:
 	mkdir -p $@

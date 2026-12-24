@@ -23,5 +23,6 @@
 #define CHONK_TOK_TRES_OPEN      "\x5b" "TOOL_RESULTS" "\x5d"
 #define CHONK_TOK_TRES_CLOSE     "\x5b" "/TOOL_RESULTS" "\x5d"
 #define CHONK_TOK_IMG            "\x5b" "IMG" "\x5d"
+#define CHONK_TOK_IMG_END        "\x5b" "IMG_END" "\x5d"
 
 #endif /* CHONK_CHAT_TOKENS_H */

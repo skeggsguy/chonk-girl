@@ -359,26 +359,50 @@ int chonk_tok_encode(const chonk_tokenizer_t *tok, const char *text, size_t len,
     int err = 0;
     if (add_bos && tok->bos_id >= 0) enc_put(&e, tok->bos_id);
     for (size_t pos = 0; pos < len && !err;) {
-        if (parse_special && tok->n_spec && (tok->spec_first[buf[pos] >> 6] & (1ULL << (buf[pos] & 63)))) {
-            int32_t best = -1;
-            size_t bestlen = 0;
-            for (int32_t s = tok->spec_head[buf[pos]]; s != -1; s = tok->spec_next[s]) {
-                const char *st = tok->tokens[tok->spec_ids[s]];
-                size_t sl = strlen(st);
-                if (sl > bestlen && sl <= len - pos && memcmp(buf + pos, st, sl) == 0) {
-                    best = tok->spec_ids[s]; bestlen = sl;
+        /* When parse_special is enabled, find the earliest special token at or
+         * after `pos` BEFORE running the PCRE2 regex so punctuation adjacent to
+         * a control tag (e.g. `}[/MODEL_SETTINGS][INST][IMG]`) never swallows
+         * the tag's opening bracket! */
+        size_t seg_end = len;
+        int32_t next_best = -1;
+        size_t next_bestlen = 0;
+        if (parse_special && tok->n_spec) {
+            for (size_t scan = pos; scan < len; scan++) {
+                uint8_t b = buf[scan];
+                if (tok->spec_first[b >> 6] & (1ULL << (b & 63))) {
+                    int32_t best = -1;
+                    size_t bestlen = 0;
+                    for (int32_t s = tok->spec_head[b]; s != -1; s = tok->spec_next[s]) {
+                        const char *st = tok->tokens[tok->spec_ids[s]];
+                        size_t sl = strlen(st);
+                        if (sl > bestlen && sl <= len - scan && memcmp(buf + scan, st, sl) == 0) {
+                            best = tok->spec_ids[s]; bestlen = sl;
+                        }
+                    }
+                    if (best >= 0) {
+                        seg_end = scan;
+                        next_best = best;
+                        next_bestlen = bestlen;
+                        break;
+                    }
                 }
             }
-            if (best >= 0) { enc_put(&e, best); pos += bestlen; continue; }
         }
-        int mrc = tok->jit ? pcre2_jit_match(tok->re, (PCRE2_SPTR)buf, len, pos, PCRE2_NO_UTF_CHECK, tok->md, NULL)
-                           : pcre2_match(tok->re, (PCRE2_SPTR)buf, len, pos, PCRE2_NO_UTF_CHECK, tok->md, NULL);
-        if (mrc < 1) { err = bpe_span(tok, buf, pos, len - pos, &e) != 0; break; }
-        PCRE2_SIZE *ov = pcre2_get_ovector_pointer(tok->md);
-        if (ov[1] <= ov[0]) { pos++; continue; } /* empty-match guard */
-        if (ov[0] > pos) err = bpe_span(tok, buf, pos, ov[0] - pos, &e) != 0;
-        if (!err) err = bpe_span(tok, buf, ov[0], ov[1] - ov[0], &e) != 0;
-        pos = ov[1];
+        /* Run PCRE2 + BPE strictly within [pos, seg_end). */
+        while (pos < seg_end && !err) {
+            int mrc = tok->jit ? pcre2_jit_match(tok->re, (PCRE2_SPTR)buf, seg_end, pos, PCRE2_NO_UTF_CHECK, tok->md, NULL)
+                               : pcre2_match(tok->re, (PCRE2_SPTR)buf, seg_end, pos, PCRE2_NO_UTF_CHECK, tok->md, NULL);
+            if (mrc < 1) { err = bpe_span(tok, buf, pos, seg_end - pos, &e) != 0; pos = seg_end; break; }
+            PCRE2_SIZE *ov = pcre2_get_ovector_pointer(tok->md);
+            if (ov[1] <= ov[0]) { pos++; continue; } /* empty-match guard */
+            if (ov[0] > pos) err = bpe_span(tok, buf, pos, ov[0] - pos, &e) != 0;
+            if (!err) err = bpe_span(tok, buf, ov[0], ov[1] - ov[0], &e) != 0;
+            pos = ov[1];
+        }
+        if (!err && next_best >= 0) {
+            enc_put(&e, next_best);
+            pos = seg_end + next_bestlen;
+        }
     }
     free(san);
     if (out_n) *out_n = e.n;

@@ -91,6 +91,9 @@ typedef struct chonk_sched_backend {
     int  (*slot_prefill)(void *ctx, uint32_t slot, const int32_t *tokens,
                          uint32_t n_tokens, bool compute_logits,
                          float *out_logits_last);
+    int  (*slot_prefill_embd)(void *ctx, uint32_t slot, const float *embds,
+                              uint32_t n_tokens, bool compute_logits,
+                              float *out_logits_last);
     int  (*decode_batch)(void *ctx, const uint32_t *slot_ids,
                          const int32_t *tokens, uint32_t B,
                          float *out_logits_flat);
@@ -129,11 +132,20 @@ typedef struct chonk_sched_cfg {
     chonk_shelf *shelf;            /* optional L2 external-SSD shelf (borrowed)*/
 } chonk_sched_cfg_t;
 
+typedef struct chonk_sched_image_span {
+    uint32_t     pos;      /* start token offset in prompt_tokens */
+    uint32_t     n_tokens; /* number of vision tokens             */
+    uint32_t     dim;      /* embedding dim (3072)                */
+    const float *embds;    /* [n_tokens, dim] FP32 (copied on submit) */
+} chonk_sched_image_span_t;
+
 typedef struct chonk_sched_req {
-    const int32_t         *prompt_tokens;
-    uint32_t               n_prompt;
-    const uint8_t         *has_image_mask; /* optional [n_prompt] (multimodal CoW rule) */
-    uint32_t               max_tokens;     /* max generated tokens (default 512) */
+    const int32_t                  *prompt_tokens;
+    uint32_t                        n_prompt;
+    const uint8_t                  *has_image_mask; /* optional [n_prompt] (multimodal CoW rule) */
+    const chonk_sched_image_span_t *image_spans;    /* optional sorted non-overlapping vision spans */
+    uint32_t                        n_image_spans;
+    uint32_t                        max_tokens;     /* max generated tokens (default 512) */
     chonk_lane_t           lane;
     chonk_sampler_params_t sampler;
     int32_t                stop_tokens[8];

@@ -151,6 +151,16 @@ static void t_prompt_injection(void)
     CHECK(chonk_tok_encode(tok, text, tl, false, true, ids_t, 16, &nt) == 0
           && nt >= 1 && ids_t[0] == ID_CTRL_A,
           "parse_special=true first id: nt=%zu", nt);
+    /* Adjacent punctuation must never swallow following control tags! */
+    static const char adj[] = "{\"a\":1}[CTRL_A][CTRL_B]hi[CTRL_A]";
+    int32_t ids_a[32]; size_t na = 0;
+    CHECK(chonk_tok_encode(tok, adj, sizeof adj - 1, false, true, ids_a, 32, &na) == 0, "adj encode");
+    int seen_a = 0, seen_b = 0;
+    for (size_t i = 0; i < na; i++) {
+        if (ids_a[i] == ID_CTRL_A) seen_a++;
+        if (ids_a[i] == ID_CTRL_B) seen_b++;
+    }
+    CHECK(seen_a == 2 && seen_b == 1, "adjacent special tags lost: a=%d b=%d", seen_a, seen_b);
     int32_t ids_f[16]; size_t nf = 0;
     CHECK(chonk_tok_encode(tok, text, tl, false, false, ids_f, 16, &nf) == 0
           && nf > 0, "parse_special=false rc/n: nf=%zu", nf);
