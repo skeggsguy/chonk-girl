@@ -235,6 +235,46 @@ static void test_moe(chonk_metal_ctx *ctx, chonk_ops_ctx *ops) {
     printf("  moe (route+up+down_acc): max_abs_diff=%.2e\n", dm);
     assert(dm < 1e-4f);
 
+    /* Exact 512-expert router check (real NemoChonk E=512, K=10). */
+    {
+        const uint32_t E5 = 512, K5 = 10, T5 = 8;
+        chonk_metal_buffer *bl = chonk_buf_new(ctx, T5 * E5 * sizeof(float));
+        chonk_metal_buffer *bb = chonk_buf_new(ctx, E5 * sizeof(float));
+        chonk_metal_buffer *bi = chonk_buf_new(ctx, T5 * K5 * sizeof(int32_t));
+        chonk_metal_buffer *bw = chonk_buf_new(ctx, T5 * K5 * sizeof(float));
+        float *lp = (float *)chonk_buf_ptr(bl);
+        float *bp = (float *)chonk_buf_ptr(bb);
+        for (uint32_t i = 0; i < T5 * E5; i++) lp[i] = frand() * 4.0f;
+        for (uint32_t e = 0; e < E5; e++) bp[e] = frand() * 0.1f;
+        /* Inject an exact tie in row 0 */
+        lp[100] = lp[250] = 3.5f; bp[100] = bp[250] = 0.05f;
+        chonk_metal_cmd *c5 = chonk_metal_cmd_begin(ctx, false);
+        assert(chonk_ops_moe_route(ops, c5, arg(bl), arg(bb), arg(bi), arg(bw), T5, E5, K5, 3.16f));
+        assert(chonk_metal_cmd_commit_sync(c5, NULL));
+        chonk_metal_cmd_free(c5);
+        const int32_t *gi5 = (const int32_t *)chonk_buf_ptr(bi);
+        const float *gw5 = (const float *)chonk_buf_ptr(bw);
+        for (uint32_t t = 0; t < T5; t++) {
+            float pr[512], sl[512]; int u5[512] = {0}; float ws = 0.0f;
+            for (uint32_t e = 0; e < E5; e++) { pr[e] = 1.0f / (1.0f + expf(-lp[t*E5+e])); sl[e] = pr[e] + bp[e]; }
+            for (uint32_t j = 0; j < K5; j++) {
+                int best = -1;
+                for (uint32_t e = 0; e < E5; e++) if (!u5[e] && (best < 0 || sl[e] > sl[best])) best = (int)e;
+                u5[best] = 1; ws += pr[best];
+                if (gi5[t*K5+j] != best) {
+                    fprintf(stderr, "moe_route 512 FAIL t=%u j=%u got=%d ref=%d\n", t, j, gi5[t*K5+j], best);
+                    assert(0);
+                }
+            }
+            if (ws < 6.103515625e-5f) ws = 6.103515625e-5f;
+            for (uint32_t j = 0; j < K5; j++) {
+                float rw = (pr[gi5[t*K5+j]] / ws) * 3.16f;
+                assert(fabsf(gw5[t*K5+j] - rw) < 1e-5f);
+            }
+        }
+        chonk_buf_free(bl); chonk_buf_free(bb); chonk_buf_free(bi); chonk_buf_free(bw);
+    }
+
     chonk_buf_free(b_log); chonk_buf_free(b_bias); chonk_buf_free(b_ids);
     chonk_buf_free(b_w); chonk_buf_free(b_x); chonk_buf_free(b_pool);
     chonk_buf_free(b_offs); chonk_buf_free(b_mid); chonk_buf_free(b_out);
@@ -447,6 +487,63 @@ static void test_mqa_and_indexer(chonk_metal_ctx *ctx, chonk_ops_ctx *ops) {
     chonk_buf_free(b_sc); chonk_buf_free(b_tk); chonk_buf_free(b_out1); chonk_buf_free(b_out2);
 }
 
+static void test_linear_gemv_and_gemm(chonk_metal_ctx *ctx, chonk_ops_ctx *ops) {
+    const uint32_t T_big = 37, N = 131, K = 128;
+    chonk_metal_buffer *b_x  = chonk_buf_new(ctx, T_big * K * sizeof(float));
+    chonk_metal_buffer *b_wq = chonk_buf_new(ctx, N * (K / 32) * sizeof(chonk_block_q8_0));
+    chonk_metal_buffer *b_wf = chonk_buf_new(ctx, N * K * sizeof(float));
+    chonk_metal_buffer *b_y1 = chonk_buf_new(ctx, 1 * N * sizeof(float));
+    chonk_metal_buffer *b_y4 = chonk_buf_new(ctx, 4 * N * sizeof(float));
+    chonk_metal_buffer *b_yb = chonk_buf_new(ctx, T_big * N * sizeof(float));
+
+    float *xp = (float *)chonk_buf_ptr(b_x);
+    float *wf = (float *)chonk_buf_ptr(b_wf);
+    for (uint32_t i = 0; i < T_big * K; i++) xp[i] = frand() * 0.5f;
+    for (uint32_t i = 0; i < N * K; i++) wf[i] = frand() * 0.25f;
+    quant_q8(wf, (chonk_block_q8_0 *)chonk_buf_ptr(b_wq), N * K);
+
+    /* Q8_0 GEMV: M=1 vs M=4 row 0 Tier-A memcmp==0 */
+    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(ctx, false);
+    assert(chonk_ops_linear_q8_0(ops, cmd, arg(b_x), arg(b_wq), arg(b_y1), 1, N, K));
+    assert(chonk_ops_linear_q8_0(ops, cmd, arg(b_x), arg(b_wq), arg(b_y4), 4, N, K));
+    assert(chonk_ops_linear_q8_0(ops, cmd, arg(b_x), arg(b_wq), arg(b_yb), T_big, N, K));
+    assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+    chonk_metal_cmd_free(cmd);
+
+    assert(memcmp(chonk_buf_ptr(b_y1), chonk_buf_ptr(b_y4), N * sizeof(float)) == 0);
+
+    float *ref = (float *)malloc(T_big * N * sizeof(float));
+    const chonk_block_q8_0 *wb = (const chonk_block_q8_0 *)chonk_buf_ptr(b_wq);
+    for (uint32_t n = 0; n < N; n++) {
+        float wrow[128];
+        chonk_dequant_q8_0(wb + n * (K / 32), wrow, K);
+        for (uint32_t t = 0; t < T_big; t++) {
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < K; k++) acc += xp[t * K + k] * wrow[k];
+            ref[t * N + n] = acc;
+        }
+    }
+    float d_gemv = max_diff((const float *)chonk_buf_ptr(b_y4), ref, 4 * N);
+    float d_gemm = max_diff((const float *)chonk_buf_ptr(b_yb), ref, T_big * N);
+
+    /* F32 GEMV: M=1 vs M=4 row 0 Tier-A memcmp==0 */
+    cmd = chonk_metal_cmd_begin(ctx, false);
+    assert(chonk_ops_linear_f32(ops, cmd, arg(b_x), arg(b_wf), arg(b_y1), 1, N, K));
+    assert(chonk_ops_linear_f32(ops, cmd, arg(b_x), arg(b_wf), arg(b_y4), 4, N, K));
+    assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+    chonk_metal_cmd_free(cmd);
+    assert(memcmp(chonk_buf_ptr(b_y1), chonk_buf_ptr(b_y4), N * sizeof(float)) == 0);
+
+    printf("  linear (Q8 GEMV=%.2e, M4 matmul2d GEMM=%.2e, M=1/4 memcmp==0)\n",
+           d_gemv, d_gemm);
+    assert(d_gemv < 1e-4f);
+    assert(d_gemm < 5e-3f);
+
+    free(ref);
+    chonk_buf_free(b_x); chonk_buf_free(b_wq); chonk_buf_free(b_wf);
+    chonk_buf_free(b_y1); chonk_buf_free(b_y4); chonk_buf_free(b_yb);
+}
+
 int main(void) {
     chonk_metal_ctx *ctx = chonk_metal_init();
     assert(ctx != NULL);
@@ -455,6 +552,7 @@ int main(void) {
 
     printf("[test_ops] running all 20 NemoChonk Metal 4 ops vs CPU FP32 reference...\n");
     test_basic_and_hc(ctx, ops);
+    test_linear_gemv_and_gemm(ctx, ops);
     test_moe(ctx, ops);
     test_gdp(ctx, ops);
     test_mqa_and_indexer(ctx, ops);

@@ -22,6 +22,7 @@ enum {
     K_HC_READ_RMSNORM,
     K_HC_WRITE_MIX,
     K_LINEAR_Q8_0,
+    K_LINEAR_Q8_0_GEMM,
     K_LINEAR_F32,
     K_RELU_SQR_CLAMP,
     K_ADD,
@@ -46,6 +47,7 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_hc_read_rmsnorm",
     "chonk_ops_hc_write_mix",
     "chonk_ops_linear_q8_0",
+    "chonk_ops_linear_q8_0_gemm",
     "chonk_ops_linear_f32",
     "chonk_ops_relu_sqr_clamp",
     "chonk_ops_add",
@@ -194,8 +196,12 @@ bool chonk_ops_linear_q8_0(chonk_ops_ctx       *ops,
                            uint32_t T, uint32_t N, uint32_t K) {
     chonk_args_linear_t args = { T, N, K, 0 };
     const chonk_metal_buf_arg_t bufs[3] = { x, w_q8, y };
+    if (T > 16u) {
+        return dispatch(ops, K_LINEAR_Q8_0_GEMM, cmd, bufs, 3, &args,
+                        sizeof(args), (N + 63u) / 64u, (T + 31u) / 32u);
+    }
     return dispatch(ops, K_LINEAR_Q8_0, cmd, bufs, 3, &args, sizeof(args),
-                    GRID_DIV(N), T);
+                    (N + 3u) / 4u, T);
 }
 
 bool chonk_ops_linear_f32(chonk_ops_ctx       *ops,
@@ -207,7 +213,7 @@ bool chonk_ops_linear_f32(chonk_ops_ctx       *ops,
     chonk_args_linear_t args = { T, N, K, 0 };
     const chonk_metal_buf_arg_t bufs[3] = { x, w_f32, y };
     return dispatch(ops, K_LINEAR_F32, cmd, bufs, 3, &args, sizeof(args),
-                    GRID_DIV(N), T);
+                    (N + 3u) / 4u, T);
 }
 
 bool chonk_ops_relu_sqr_clamp(chonk_ops_ctx       *ops,
@@ -277,7 +283,7 @@ bool chonk_ops_moe_mxfp4_up(chonk_ops_ctx       *ops,
                                             expert_byte_offsets, topk_ids,
                                             out_mid };
     return dispatch(ops, K_MOE_MXFP4_UP, cmd, bufs, 5, &args, sizeof(args),
-                    GRID_DIV(k * D_ff), T);
+                    (D_ff + 3u) / 4u, T * k);
 }
 
 bool chonk_ops_moe_mxfp4_down_acc(chonk_ops_ctx       *ops,
@@ -295,7 +301,7 @@ bool chonk_ops_moe_mxfp4_down_acc(chonk_ops_ctx       *ops,
                                             expert_byte_offsets, topk_ids,
                                             topk_w, out_lat };
     return dispatch(ops, K_MOE_MXFP4_DOWN_ACC, cmd, bufs, 6, &args,
-                    sizeof(args), GRID_DIV(D_lat), T);
+                    sizeof(args), (D_lat + 3u) / 4u, T);
 }
 
 /* ------------------------------------------------------------------ */
