@@ -1149,6 +1149,47 @@ int main(void) {
         assert(dmqa_pf < 1e-3f);
         chonk_buf_free(bq_p); chonk_buf_free(bo_pf); chonk_buf_free(bo_s1);
 
+        /* R3-7: GPU logits_stats (R=4, V=65537 including ties + NaN row) vs CPU exact */
+        {
+            const uint32_t LR = 4u, LV = 65537u;
+            chonk_metal_buffer *blg = chonk_buf_new(ctx, LR * LV * sizeof(float));
+            chonk_metal_buffer *bpt = chonk_buf_new(ctx, LR * CHONK_LOGIT_STATS_P * sizeof(chonk_logit_stat_t));
+            chonk_metal_buffer *bst = chonk_buf_new(ctx, LR * sizeof(chonk_logit_stat_t));
+            float *lp = (float *)chonk_buf_ptr(blg);
+            for (size_t i = 0; i < (size_t)LR * LV; i++) lp[i] = frand() * 6.0f;
+            /* Plant exact tie on row 1 (lowest index 1234 must win over 54321!) and NaN on row 3 */
+            lp[1u * LV + 1234u]  = 12.5f;
+            lp[1u * LV + 54321u] = 12.5f;
+            lp[3u * LV + 777u]   = NAN;
+
+            cmd = chonk_metal_cmd_begin(ctx, true);
+            assert(chonk_ops_logits_stats(ops, cmd, arg(blg), arg(bpt), arg(bst), LR, LV));
+            assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+            chonk_metal_cmd_free(cmd);
+
+            const chonk_logit_stat_t *st = (const chonk_logit_stat_t *)chonk_buf_ptr(bst);
+            for (uint32_t r = 0; r < LR; r++) {
+                uint32_t best = 0; float mv = -INFINITY; uint32_t nf = 0;
+                for (uint32_t i = 0; i < LV; i++) {
+                    float v = lp[(size_t)r * LV + i];
+                    if (!isfinite(v)) { nf = 1u; continue; }
+                    if (v > mv) { mv = v; best = i; }
+                }
+                double es = 0.0;
+                for (uint32_t i = 0; i < LV; i++) {
+                    float v = lp[(size_t)r * LV + i];
+                    if (isfinite(v)) es += (double)expf(v - mv);
+                }
+                assert(st[r].has_nan_inf == nf);
+                assert(st[r].argmax == best);
+                assert(st[r].max_val == mv);
+                assert(fabs((double)st[r].exp_sum - es) / es < 1e-4);
+            }
+            assert(st[1].argmax == 1234u && st[3].has_nan_inf == 1u && st[0].has_nan_inf == 0u);
+            printf("  r3-7  (GPU logits_stats R=4 V=65537 argmax+tie+exp_sum+nan exact)\n");
+            chonk_buf_free(blg); chonk_buf_free(bpt); chonk_buf_free(bst);
+        }
+
         chonk_metal_residency_remove(ctx, slab);
         chonk_metal_residency_commit(ctx);
         chonk_buf_free(slab); chonk_buf_free(sptrs); chonk_buf_free(ptab);

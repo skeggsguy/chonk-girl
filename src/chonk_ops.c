@@ -60,6 +60,8 @@ enum {
     K_KV_STORE_Q8_SLOTS,
     K_INDEXER_SCORE_SLOTS,
     K_MQA_ATTN_SLOTS,
+    K_LOGITS_STATS_P1,
+    K_LOGITS_STATS_P2,
     K_COUNT
 };
 
@@ -109,6 +111,8 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_kv_store_q8_slots",
     "chonk_ops_indexer_score_slots",
     "chonk_ops_mqa_attn_slots",
+    "chonk_ops_logits_stats_p1",
+    "chonk_ops_logits_stats_p2",
 };
 
 struct chonk_ops_ctx {
@@ -938,4 +942,25 @@ bool chonk_ops_mqa_attn_slots(chonk_ops_ctx        *ops,
     };
     return dispatch(ops, K_MQA_ATTN_SLOTS, cmd, bufs, 7, &args, sizeof(args),
                     H_q, B);
+}
+
+bool chonk_ops_logits_stats(chonk_ops_ctx        *ops,
+                            chonk_metal_cmd       *cmd,
+                            chonk_metal_buf_arg_t  logits,
+                            chonk_metal_buf_arg_t  partials_scratch,
+                            chonk_metal_buf_arg_t  out_stats,
+                            uint32_t R, uint32_t V) {
+    if (!ops || !cmd || R == 0 || V == 0) return false;
+    chonk_args_logits_stats_t args = { R, V, CHONK_LOGIT_STATS_P, 0u };
+    const chonk_metal_buf_arg_t b1[2] = { logits, partials_scratch };
+    if (!chonk_metal_cmd_dispatch(cmd, ops->kern[K_LOGITS_STATS_P1], b1, 2,
+                                  &args, sizeof(args),
+                                  CHONK_LOGIT_STATS_P, R, 1u, 256u, 1u, 1u)) {
+        return false;
+    }
+    chonk_metal_cmd_barrier(cmd);
+    const chonk_metal_buf_arg_t b2[2] = { partials_scratch, out_stats };
+    return chonk_metal_cmd_dispatch(cmd, ops->kern[K_LOGITS_STATS_P2], b2, 2,
+                                    &args, sizeof(args),
+                                    1u, R, 1u, 32u, 1u, 1u);
 }

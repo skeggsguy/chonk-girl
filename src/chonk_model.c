@@ -148,6 +148,8 @@ typedef struct {
 
     chonk_metal_buf_arg_t result_norm;
     chonk_metal_buf_arg_t logits_out;
+    chonk_metal_buf_arg_t logit_stats_partials;
+    chonk_metal_buf_arg_t logit_stats;
 } chonk_scratch_t;
 
 #define CHONK_IDX_SCORES_CAP_FLOATS (4u * 1024u * 1024u) /* 16 MiB fixed cap */
@@ -638,8 +640,10 @@ static int alloc_scratch(chonk_model_t *m) {
         size_t rn_rows         = m->mtp.enabled ? T : (m->n_slots > 1u ? m->n_slots : 1u);
         size_t lg_rows         = m->mtp.enabled ? CHONK_MTP_BATCH_MAX_T : 1u;
         if (m->n_slots > lg_rows) lg_rows = m->n_slots;
-        m->sc.result_norm      = bump_alloc(b, &base, rn_rows * D * sizeof(float));
-        m->sc.logits_out       = bump_alloc(b, &base, lg_rows * (size_t)hp->vocab_size * sizeof(float));
+        m->sc.result_norm          = bump_alloc(b, &base, rn_rows * D * sizeof(float));
+        m->sc.logits_out           = bump_alloc(b, &base, lg_rows * (size_t)hp->vocab_size * sizeof(float));
+        m->sc.logit_stats_partials = bump_alloc(b, &base, lg_rows * CHONK_LOGIT_STATS_P * sizeof(chonk_logit_stat_t));
+        m->sc.logit_stats          = bump_alloc(b, &base, lg_rows * sizeof(chonk_logit_stat_t));
 
         /* Overlay A: GDP sublayer. */
         size_t ov_gdp = base;
@@ -2499,6 +2503,11 @@ static int forward_chunk_ex(chonk_model_t               *m,
             if (!linear_auto(m->ops, cmd, m->sc.cur, &m->output_weight,
                              m->sc.logits_out, pf_n_lg, hp->vocab_size, D))
                 goto fail;
+            chonk_metal_cmd_barrier(cmd);
+            if (!chonk_ops_logits_stats(m->ops, cmd, m->sc.logits_out,
+                                        m->sc.logit_stats_partials, m->sc.logit_stats,
+                                        pf_n_lg, hp->vocab_size))
+                goto fail;
         }
     } else if (all_rows_hidden) {
         if (!chonk_ops_hc_read_rmsnorm(m->ops, cmd, streams_arg,
@@ -2510,11 +2519,21 @@ static int forward_chunk_ex(chonk_model_t               *m,
             if (!linear_auto(m->ops, cmd, m->sc.result_norm, &m->output_weight,
                              m->sc.logits_out, T, hp->vocab_size, D))
                 goto fail;
+            chonk_metal_cmd_barrier(cmd);
+            if (!chonk_ops_logits_stats(m->ops, cmd, m->sc.logits_out,
+                                        m->sc.logit_stats_partials, m->sc.logit_stats,
+                                        T, hp->vocab_size))
+                goto fail;
         } else if (compute_logits) {
             chonk_metal_buf_arg_t last_rn = m->sc.result_norm;
             last_rn.offset += (size_t)(T - 1u) * D * sizeof(float);
             if (!linear_auto(m->ops, cmd, last_rn, &m->output_weight,
                              m->sc.logits_out, 1, hp->vocab_size, D))
+                goto fail;
+            chonk_metal_cmd_barrier(cmd);
+            if (!chonk_ops_logits_stats(m->ops, cmd, m->sc.logits_out,
+                                        m->sc.logit_stats_partials, m->sc.logit_stats,
+                                        1u, hp->vocab_size))
                 goto fail;
         }
     } else if (compute_logits) {
@@ -2527,6 +2546,11 @@ static int forward_chunk_ex(chonk_model_t               *m,
         chonk_metal_cmd_barrier(cmd);
         if (!linear_auto(m->ops, cmd, m->sc.result_norm, &m->output_weight,
                          m->sc.logits_out, 1, hp->vocab_size, D))
+            goto fail;
+        chonk_metal_cmd_barrier(cmd);
+        if (!chonk_ops_logits_stats(m->ops, cmd, m->sc.logits_out,
+                                    m->sc.logit_stats_partials, m->sc.logit_stats,
+                                    1u, hp->vocab_size))
             goto fail;
     }
 
@@ -2544,17 +2568,17 @@ static int forward_chunk_ex(chonk_model_t               *m,
         memcpy(out_hidden_all, arg_host_ptr(m->sc.result_norm),
                (size_t)T * D * sizeof(float));
     }
+    const chonk_logit_stat_t *lstats = (const chonk_logit_stat_t *)arg_host_ptr(m->sc.logit_stats);
     if (is_ragged_prefill) {
         if (pf_n_lg > 0u) {
-            const float *lg = (const float *)arg_host_ptr(m->sc.logits_out);
-            const size_t n_lg = (size_t)pf_n_lg * hp->vocab_size;
-            for (size_t i = 0; i < n_lg; i++) {
-                if (!isfinite(lg[i])) {
-                    fprintf(stderr, "chonk_model_prefill_batch: NaN/Inf at logit[%zu]\n", i);
+            for (uint32_t i = 0; i < pf_n_lg; i++) {
+                if (lstats[i].has_nan_inf) {
+                    fprintf(stderr, "chonk_model_prefill_batch: NaN/Inf at row %u\n", i);
                     return -1;
                 }
             }
             if (out_logits) {
+                const float *lg = (const float *)arg_host_ptr(m->sc.logits_out);
                 for (uint32_t i = 0; i < pf_n_lg; i++) {
                     memcpy(out_logits + (size_t)pf_lg_idx[i] * hp->vocab_size,
                            lg + (size_t)i * hp->vocab_size,
@@ -2563,25 +2587,24 @@ static int forward_chunk_ex(chonk_model_t               *m,
             }
         }
     } else if (all_rows_logits) {
-        const float *lg = (const float *)arg_host_ptr(m->sc.logits_out);
-        const size_t n_lg = (size_t)T * hp->vocab_size;
-        for (size_t i = 0; i < n_lg; i++) {
-            if (!isfinite(lg[i])) {
-                fprintf(stderr, "chonk_model_forward: NaN/Inf at verify logit[%zu]\n", i);
+        for (uint32_t r = 0; r < T; r++) {
+            if (lstats[r].has_nan_inf) {
+                fprintf(stderr, "chonk_model_forward: NaN/Inf at verify row %u\n", r);
                 return -1;
             }
         }
-        if (out_logits) memcpy(out_logits, lg, n_lg * sizeof(float));
+        if (out_logits) {
+            memcpy(out_logits, arg_host_ptr(m->sc.logits_out),
+                   (size_t)T * hp->vocab_size * sizeof(float));
+        }
     } else if (compute_logits) {
+        if (lstats[0].has_nan_inf) {
+            fprintf(stderr, "chonk_model_forward: NaN/Inf at logit (pos=%u)\n",
+                    pos0 + T - 1u);
+            return -1;
+        }
         const float *rn = (const float *)arg_host_ptr(m->sc.result_norm);
         const float *lg = (const float *)arg_host_ptr(m->sc.logits_out);
-        for (uint32_t i = 0; i < hp->vocab_size; i++) {
-            if (!isfinite(lg[i])) {
-                fprintf(stderr, "chonk_model_forward: NaN/Inf at logit[%u] (pos=%u)\n",
-                        i, pos0 + T - 1u);
-                return -1;
-            }
-        }
         if (probe) {
             const float *rn_last = all_rows_hidden ? (rn + (size_t)(T - 1u) * D) : rn;
             probe("result_norm", rn_last, NULL, D, probe_user);
@@ -2964,6 +2987,10 @@ static int mtp_forward_chunk(chonk_model_t         *m,
         if (compute_logits) {
             if (!linear_auto(m->ops, cmd, m->sc.result_norm, &m->output_weight,
                              m->sc.logits_out, 1, hp->vocab_size, D)) goto fail;
+            chonk_metal_cmd_barrier(cmd);
+            if (!chonk_ops_logits_stats(m->ops, cmd, m->sc.logits_out,
+                                        m->sc.logit_stats_partials, m->sc.logit_stats,
+                                        1u, hp->vocab_size)) goto fail;
         }
     }
 
@@ -3292,22 +3319,19 @@ int chonk_model_slot_mtp_draft(chonk_model_t         *m,
             free(cur_h); free(nxt_h);
             return -1;
         }
-        const float *lg = (const float *)arg_host_ptr(m->sc.logits_out);
-
-        /* Find argmax & max logit. */
-        uint32_t best = 0;
-        float max_l = lg[0];
-        for (uint32_t i = 1; i < V; i++) {
-            if (lg[i] > max_l) { max_l = lg[i]; best = i; }
-        }
+        const chonk_logit_stat_t *st = (const chonk_logit_stat_t *)arg_host_ptr(m->sc.logit_stats);
+        const uint32_t best = st[0].argmax;
+        const float max_l   = st[0].max_val;
 
         int32_t picked = (int32_t)best;
         if (temp > 0.0f) {
+            const float *lg = (const float *)arg_host_ptr(m->sc.logits_out);
             float inv_t = 1.0f / temp;
             float *probs = out_draft_probs_flat ? (out_draft_probs_flat + (size_t)k * V) : NULL;
             double sum = 0.0;
             for (uint32_t i = 0; i < V; i++) {
-                float e = expf((lg[i] - max_l) * inv_t);
+                float z = (lg[i] - max_l) * inv_t;
+                float e = (z > -30.0f) ? expf(z) : 0.0f;
                 if (probs) probs[i] = e;
                 sum += (double)e;
             }
@@ -3321,13 +3345,13 @@ int chonk_model_slot_mtp_draft(chonk_model_t         *m,
             double cdf = 0.0;
             picked = (int32_t)(V - 1u);
             for (uint32_t i = 0; i < V; i++) {
-                cdf += probs ? (double)probs[i] : (double)(expf((lg[i] - max_l) * inv_t) * inv_sum);
+                float p_i = probs ? probs[i] : (((lg[i] - max_l) * inv_t > -30.0f) ? expf((lg[i] - max_l) * inv_t) * inv_sum : 0.0f);
+                cdf += (double)p_i;
                 if (cdf >= u) { picked = (int32_t)i; break; }
             }
         } else if (p_min > 0.0f) {
-            double sum = 0.0;
-            for (uint32_t i = 0; i < V; i++) sum += (double)expf(lg[i] - max_l);
-            if ((float)(1.0 / sum) < p_min) break;
+            float top_p = (st[0].exp_sum > 0.0f) ? (1.0f / st[0].exp_sum) : 0.0f;
+            if (top_p < p_min) break;
         }
 
         out_draft_ids[n_draft++] = picked;
@@ -3710,6 +3734,10 @@ static int mtp_forward_slots(chonk_model_t         *m,
     if (compute_logits) {
         if (!linear_auto(m->ops, cmd, m->sc.result_norm, &m->output_weight,
                          m->sc.logits_out, T, hp->vocab_size, D)) goto fail;
+        chonk_metal_cmd_barrier(cmd);
+        if (!chonk_ops_logits_stats(m->ops, cmd, m->sc.logits_out,
+                                    m->sc.logit_stats_partials, m->sc.logit_stats,
+                                    T, hp->vocab_size)) goto fail;
     }
 
     double gpu_ms = 0.0;
@@ -3807,28 +3835,26 @@ int chonk_model_mtp_draft_batch(chonk_model_t         *m,
             return -1;
         }
         const float *lg_all = (const float *)arg_host_ptr(m->sc.logits_out);
+        const chonk_logit_stat_t *st_all = (const chonk_logit_stat_t *)arg_host_ptr(m->sc.logit_stats);
 
         for (uint32_t a = 0; a < n_act; a++) {
             uint32_t b = act_idx[a];
             if (k == 0u) out_did_step0[b] = 1u;
-            const float *lg = lg_all + (size_t)a * V;
             float t_b = temp[b];
-
-            uint32_t best = 0;
-            float max_l = lg[0];
-            for (uint32_t i = 1; i < V; i++) {
-                if (lg[i] > max_l) { max_l = lg[i]; best = i; }
-            }
+            const uint32_t best = st_all[a].argmax;
+            const float max_l   = st_all[a].max_val;
 
             int32_t picked = (int32_t)best;
             if (t_b > 0.0f) {
+                const float *lg = lg_all + (size_t)a * V;
                 float inv_t = 1.0f / t_b;
                 float *probs = out_draft_probs_flat
                                    ? (out_draft_probs_flat + (size_t)(prob_off_local[b] + k) * V)
                                    : NULL;
                 double sum = 0.0;
                 for (uint32_t i = 0; i < V; i++) {
-                    float e = expf((lg[i] - max_l) * inv_t);
+                    float z = (lg[i] - max_l) * inv_t;
+                    float e = (z > -30.0f) ? expf(z) : 0.0f;
                     if (probs) probs[i] = e;
                     sum += (double)e;
                 }
@@ -3842,13 +3868,13 @@ int chonk_model_mtp_draft_batch(chonk_model_t         *m,
                 double cdf = 0.0;
                 picked = (int32_t)(V - 1u);
                 for (uint32_t i = 0; i < V; i++) {
-                    cdf += probs ? (double)probs[i] : (double)(expf((lg[i] - max_l) * inv_t) * inv_sum);
+                    float p_i = probs ? probs[i] : (((lg[i] - max_l) * inv_t > -30.0f) ? expf((lg[i] - max_l) * inv_t) * inv_sum : 0.0f);
+                    cdf += (double)p_i;
                     if (cdf >= u) { picked = (int32_t)i; break; }
                 }
             } else if (p_min > 0.0f) {
-                double sum = 0.0;
-                for (uint32_t i = 0; i < V; i++) sum += (double)expf(lg[i] - max_l);
-                if ((float)(1.0 / sum) < p_min) { active[b] = false; continue; }
+                float top_p = (st_all[a].exp_sum > 0.0f) ? (1.0f / st_all[a].exp_sum) : 0.0f;
+                if (top_p < p_min) { active[b] = false; continue; }
             }
 
             out_draft_ids[(size_t)b * CHONK_MTP_MAX_K + out_n_draft[b]] = picked;
@@ -4207,6 +4233,17 @@ uint32_t chonk_model_seq_pos(const chonk_model_t *m) {
 int chonk_model_desk_stats(const chonk_model_t *m, chonk_desk_stats_t *out) {
     if (!m || !m->desk || !out) return -1;
     return chonk_desk_get_stats(m->desk, out);
+}
+
+const float *chonk_model_logits_ptr(const chonk_model_t *m) {
+    if (!m || !m->sc.logits_out.buf) return NULL;
+    return (const float *)arg_host_ptr(m->sc.logits_out);
+}
+
+int32_t chonk_model_logit_argmax(const chonk_model_t *m, uint32_t row) {
+    if (!m || !m->sc.logit_stats.buf) return -1;
+    const chonk_logit_stat_t *st = (const chonk_logit_stat_t *)arg_host_ptr(m->sc.logit_stats);
+    return (int32_t)st[row].argmax;
 }
 
 void chonk_model_mem_bytes(const chonk_model_t *m,

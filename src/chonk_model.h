@@ -341,6 +341,8 @@ int chonk_model_slot_import_kv(chonk_model_t *m, uint32_t slot,
 /* Accessors. */
 const chonk_hparams_t *chonk_model_hparams(const chonk_model_t *m);
 uint32_t               chonk_model_seq_pos(const chonk_model_t *m);
+const float           *chonk_model_logits_ptr(const chonk_model_t *m);
+int32_t                chonk_model_logit_argmax(const chonk_model_t *m, uint32_t row);
 int                    chonk_model_desk_stats(const chonk_model_t *m,
                                               chonk_desk_stats_t  *out);
 void                   chonk_model_mem_bytes(const chonk_model_t *m,

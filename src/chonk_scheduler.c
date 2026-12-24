@@ -262,6 +262,12 @@ static int mbe_attach_mtp_ckpt(void *ctx, uint32_t slot, const uint32_t *ppages,
     return chonk_model_slot_attach_mtp_ckpt((chonk_model_t *)ctx, slot, ppages,
                                             n_pages, pending_h);
 }
+static const float *mbe_logits_ptr(void *ctx) {
+    return chonk_model_logits_ptr((const chonk_model_t *)ctx);
+}
+static int32_t mbe_logit_argmax(void *ctx, uint32_t row) {
+    return chonk_model_logit_argmax((const chonk_model_t *)ctx, row);
+}
 
 /* ------------------------------------------------------------------ */
 /* Helpers: request item, L1 checkpoints, L2 shelf spill               */
@@ -632,6 +638,8 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .mtp_commit_batch     = mbe_mtp_commit_batch,
         .get_mtp_ckpt         = mbe_get_mtp_ckpt,
         .attach_mtp_ckpt      = mbe_attach_mtp_ckpt,
+        .logits_ptr           = mbe_logits_ptr,
+        .logit_argmax         = mbe_logit_argmax,
     };
     return chonk_sched_create_with_backend(&be, cfg);
 }
@@ -951,6 +959,20 @@ static int32_t sample_for_req(chonk_sched_t *s, sched_req_item_t *r, const float
                                 &r->sampler, r->hist, r->n_hist, mask, &r->rng);
 }
 
+static int32_t sample_for_req_row(chonk_sched_t *s, sched_req_item_t *r,
+                                  const float *logits_base, uint32_t row,
+                                  bool has_gpu_argmax) {
+    if (has_gpu_argmax && s->be.logit_argmax &&
+        !(r->sampler.temp > 0.0f) && !r->mask_fn &&
+        r->sampler.repeat_penalty == 1.0f &&
+        r->sampler.frequency_penalty == 0.0f &&
+        r->sampler.presence_penalty == 0.0f) {
+        int32_t gpu_tok = s->be.logit_argmax(s->be.ctx, row);
+        if (gpu_tok >= 0) return gpu_tok;
+    }
+    return sample_for_req(s, r, logits_base + (size_t)row * s->be.vocab_size);
+}
+
 static bool emit_sampled_token(chonk_sched_t *s, sched_slot_t *sl, int32_t tok) {
     sched_req_item_t *r = sl->req;
     if (req_is_stop_token(r, tok, s->be.eos_token)) {
@@ -1090,21 +1112,23 @@ int chonk_sched_step(chonk_sched_t *s) {
                                      draft, r->sampler.temp > 0.0f ? s->draft_probs_buf : NULL);
                 if (nd < 0) { finish_slot(s, sl0, CHONK_FINISH_ERROR); return 1; }
             }
+            const bool zc_lg = (s->be.logits_ptr != NULL);
             if (s->be.mtp_verify(s->be.ctx, sl0->slot_id, r->next_input_tok, draft, (uint32_t)nd,
-                                 s->logits_buf) != 0) {
+                                 zc_lg ? NULL : s->logits_buf) != 0) {
                 finish_slot(s, sl0, CHONK_FINISH_ERROR);
                 return 1;
             }
+            const float *lg_base = zc_lg ? s->be.logits_ptr(s->be.ctx) : s->logits_buf;
             const uint32_t V = s->be.vocab_size;
             uint32_t n_acc = 0;
             int32_t bonus = 0;
             for (int j = 0; j < nd; j++) {
-                const float *row_lg = s->logits_buf + (size_t)j * V;
                 if (r->sampler.temp <= 0.0f) {
-                    int32_t tgt = sample_for_req(s, r, row_lg);
+                    int32_t tgt = sample_for_req_row(s, r, lg_base, (uint32_t)j, zc_lg);
                     if (tgt == draft[j]) { n_acc++; }
                     else { bonus = tgt; break; }
                 } else {
+                    const float *row_lg = lg_base + (size_t)j * V;
                     chonk_sampler_probs(row_lg, (int32_t)V, &r->sampler,
                                         r->hist, r->n_hist, NULL, s->tgt_probs_buf);
                     int32_t corr = 0;
@@ -1116,7 +1140,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 }
             }
             if ((int)n_acc == nd) {
-                bonus = sample_for_req(s, r, s->logits_buf + (size_t)nd * V);
+                bonus = sample_for_req_row(s, r, lg_base, (uint32_t)nd, zc_lg);
             }
             if (s->be.mtp_commit(s->be.ctx, sl0->slot_id, n_acc, draft) != 0) {
                 finish_slot(s, sl0, CHONK_FINISH_ERROR);
@@ -1180,14 +1204,16 @@ int chonk_sched_step(chonk_sched_t *s) {
                 chonk_prefix_evict_pages(s->ptree, n_dec, on_ptree_evict_ckpt, s);
             }
 
+            const bool zc_lg = (s->be.logits_ptr != NULL);
             if (s->be.mtp_verify_batch(s->be.ctx, dec_slots, id_last, drafts_flat,
-                                       n_draft, n_dec, s->logits_buf, row_off) != 0) {
+                                       n_draft, n_dec, zc_lg ? NULL : s->logits_buf, row_off) != 0) {
                 for (uint32_t b = 0; b < n_dec; b++) {
                     finish_slot(s, &s->slots[dec_slots[b]], CHONK_FINISH_ERROR);
                 }
                 return 1;
             }
 
+            const float *lg_base = zc_lg ? s->be.logits_ptr(s->be.ctx) : s->logits_buf;
             const uint32_t V = s->be.vocab_size;
             uint32_t n_acc[CHONK_MAX_SLOTS] = {0};
             int32_t  bonus[CHONK_MAX_SLOTS] = {0};
@@ -1202,12 +1228,12 @@ int chonk_sched_step(chonk_sched_t *s) {
                 int32_t           bon_b = 0;
 
                 for (uint32_t j = 0; j < nd; j++) {
-                    const float *row_lg = s->logits_buf + (size_t)(row_off[b] + j) * V;
                     if (r->sampler.temp <= 0.0f) {
-                        int32_t tgt = sample_for_req(s, r, row_lg);
+                        int32_t tgt = sample_for_req_row(s, r, lg_base, row_off[b] + j, zc_lg);
                         if (tgt == dr[j]) { acc_b++; }
                         else { bon_b = tgt; break; }
                     } else {
+                        const float *row_lg = lg_base + (size_t)(row_off[b] + j) * V;
                         chonk_sampler_probs(row_lg, (int32_t)V, &r->sampler,
                                             r->hist, r->n_hist, NULL, s->tgt_probs_buf);
                         int32_t corr = 0;
@@ -1220,7 +1246,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                     }
                 }
                 if (acc_b == nd) {
-                    bon_b = sample_for_req(s, r, s->logits_buf + (size_t)(row_off[b] + nd) * V);
+                    bon_b = sample_for_req_row(s, r, lg_base, row_off[b] + nd, zc_lg);
                 }
                 n_acc[b] = acc_b;
                 bonus[b] = bon_b;
@@ -1278,7 +1304,9 @@ int chonk_sched_step(chonk_sched_t *s) {
             if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < n_dec) {
                 chonk_prefix_evict_pages(s->ptree, n_dec, on_ptree_evict_ckpt, s);
             }
-            if (s->be.decode_batch(s->be.ctx, dec_slots, in_toks, n_dec, s->logits_buf) != 0) {
+            const bool zc_lg = (s->be.logits_ptr != NULL);
+            if (s->be.decode_batch(s->be.ctx, dec_slots, in_toks, n_dec,
+                                   zc_lg ? NULL : s->logits_buf) != 0) {
                 for (uint32_t b = 0; b < n_dec; b++) {
                     finish_slot(s, &s->slots[dec_slots[b]], CHONK_FINISH_ERROR);
                 }
@@ -1293,10 +1321,10 @@ int chonk_sched_step(chonk_sched_t *s) {
                 }
             }
             s->stats.decode_batches++;
-            const uint32_t V = s->be.vocab_size;
+            const float *lg_base = zc_lg ? s->be.logits_ptr(s->be.ctx) : s->logits_buf;
             for (uint32_t b = 0; b < n_dec; b++) {
                 sched_slot_t *sl = &s->slots[dec_slots[b]];
-                int32_t tok = sample_for_req(s, sl->req, s->logits_buf + (size_t)b * V);
+                int32_t tok = sample_for_req_row(s, sl->req, lg_base, b, zc_lg);
                 (void)emit_sampled_token(s, sl, tok);
             }
         }

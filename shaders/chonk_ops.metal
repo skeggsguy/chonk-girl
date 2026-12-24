@@ -3973,3 +3973,152 @@ kernel void chonk_ops_mqa_attn_slots(
         if (d < D) orow[d] = oreg[ri] * inv_l;
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// 31) chonk_ops_logits_stats_p1 / p2 — Single-pass online-softmax GPU tail
+//     computing exact (argmax [lowest index on tie], max_val, exp_sum,
+//     has_nan_inf) over logits[R, V] straight out of SLC right after lm_head!
+// ---------------------------------------------------------------------------
+
+struct chonk_logit_stat {
+    uint  argmax;
+    float max_val;
+    float exp_sum;
+    uint  has_nan_inf;
+};
+static_assert(sizeof(chonk_logit_stat) == 16, "chonk_logit_stat == 16 B");
+
+struct chonk_args_logits_stats {
+    uint R;
+    uint V;
+    uint P;
+    uint _pad;
+};
+static_assert(sizeof(chonk_args_logits_stats) == 16, "chonk_args_logits_stats == 16 B");
+
+static inline bool chonk_f32_isfinite(float v) {
+    return (as_type<uint>(v) & 0x7F800000u) != 0x7F800000u;
+}
+
+static inline void chonk_logit_merge(thread float &m, thread uint &idx,
+                                     thread float &d, thread uint &nanf,
+                                     float om, uint oi, float od, uint on) {
+    nanf |= on;
+    if (oi == 0xFFFFFFFFu) return;
+    if (idx == 0xFFFFFFFFu) {
+        m = om; idx = oi; d = od;
+        return;
+    }
+    if (om > m) {
+        float diff = m - om;
+        d = (diff > -32.0f) ? fma(d, exp(diff), od) : od;
+        m = om;
+        idx = oi;
+    } else if (om == m) {
+        d += od;
+        if (oi < idx) idx = oi;
+    } else {
+        float diff = om - m;
+        if (diff > -32.0f) d = fma(od, exp(diff), d);
+    }
+}
+
+kernel void chonk_ops_logits_stats_p1(
+        device const float             *logits   [[buffer(0)]], // [R, V]
+        device chonk_logit_stat        *partials [[buffer(1)]], // [R, P]
+        constant chonk_args_logits_stats &args   [[buffer(2)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint p = tgid.x;
+    const uint r = tgid.y;
+    if (p >= args.P || r >= args.R) return;
+
+    device const float *row = logits + uint64_t(r) * args.V;
+    const uint stride = args.P * 256u;
+
+    float m    = -3.402823466e+38f;
+    uint  idx  = 0xFFFFFFFFu;
+    float d    = 0.0f;
+    uint  nanf = 0u;
+
+    for (uint i = p * 256u + tid; i < args.V; i += stride) {
+        const float v = row[i];
+        if (!chonk_f32_isfinite(v)) {
+            nanf = 1u;
+        } else if (idx == 0xFFFFFFFFu) {
+            m = v; idx = i; d = 1.0f;
+        } else if (v > m) {
+            const float diff = m - v;
+            d = (diff > -32.0f) ? fma(d, exp(diff), 1.0f) : 1.0f;
+            m = v;
+            idx = i;
+        } else if (v == m) {
+            d += 1.0f;
+            if (i < idx) idx = i;
+        } else {
+            const float diff = v - m;
+            if (diff > -32.0f) d += exp(diff);
+        }
+    }
+
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        chonk_logit_merge(m, idx, d, nanf,
+                          simd_shuffle_xor(m, off), simd_shuffle_xor(idx, off),
+                          simd_shuffle_xor(d, off), simd_shuffle_xor(nanf, off));
+    }
+
+    threadgroup float sm[8];
+    threadgroup uint  si[8];
+    threadgroup float sd[8];
+    threadgroup uint  sn[8];
+
+    const uint lane = tid & 31u;
+    if (lane == 0u) {
+        sm[sg] = m; si[sg] = idx; sd[sg] = d; sn[sg] = nanf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float fm = (lane < 8u) ? sm[lane] : -3.402823466e+38f;
+        uint  fi = (lane < 8u) ? si[lane] : 0xFFFFFFFFu;
+        float fd = (lane < 8u) ? sd[lane] : 0.0f;
+        uint  fn = (lane < 8u) ? sn[lane] : 0u;
+        for (uint off = 4u; off > 0u; off >>= 1u) {
+            chonk_logit_merge(fm, fi, fd, fn,
+                              simd_shuffle_xor(fm, off), simd_shuffle_xor(fi, off),
+                              simd_shuffle_xor(fd, off), simd_shuffle_xor(fn, off));
+        }
+        if (lane == 0u) {
+            partials[r * args.P + p] = { fi, fm, fd, fn };
+        }
+    }
+}
+
+kernel void chonk_ops_logits_stats_p2(
+        device const chonk_logit_stat    *partials  [[buffer(0)]], // [R, P]
+        device chonk_logit_stat          *out_stats [[buffer(1)]], // [R]
+        constant chonk_args_logits_stats &args      [[buffer(2)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]]) {
+    const uint r = tgid.y;
+    if (r >= args.R) return;
+
+    float m    = -3.402823466e+38f;
+    uint  idx  = 0xFFFFFFFFu;
+    float d    = 0.0f;
+    uint  nanf = 0u;
+    if (tid < args.P) {
+        chonk_logit_stat st = partials[r * args.P + tid];
+        m = st.max_val; idx = st.argmax; d = st.exp_sum; nanf = st.has_nan_inf;
+    }
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        chonk_logit_merge(m, idx, d, nanf,
+                          simd_shuffle_xor(m, off), simd_shuffle_xor(idx, off),
+                          simd_shuffle_xor(d, off), simd_shuffle_xor(nanf, off));
+    }
+    if (tid == 0u) {
+        out_stats[r] = { (idx == 0xFFFFFFFFu) ? 0u : idx, m, d, nanf };
+    }
+}

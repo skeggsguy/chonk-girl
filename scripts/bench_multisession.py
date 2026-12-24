@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 
 
 def free_port():
@@ -144,7 +145,7 @@ def make_distinct_doc(seed_tag, target_tokens):
     parts = [f"Technical specification dossier [{seed_tag}]:\n"]
     idx = 0
     while len(" ".join(parts)) < target_tokens * 4:
-        t = topics[(idx + abs(hash(seed_tag))) % len(topics)]
+        t = topics[(idx + zlib.crc32(seed_tag.encode())) % len(topics)]
         parts.append(
             f"Section {seed_tag}-{idx:04d}: Analysis of {t} under workload profile "
             f"alpha={idx*7+3}, beta={idx*13+5}, queue_depth={(idx%16)+1}, "

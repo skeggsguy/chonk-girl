@@ -197,7 +197,8 @@ int chonk_sampler_probs(const float *logits, int32_t vocab,
         }
     }
 
-    /* 2. Penalties over the rolling window (last repeat_last_n tokens). */
+    /* 2. Penalties over the rolling window (last repeat_last_n tokens).
+     *    Uses O(win) stack dedup (win <= 64 typical) instead of 1 MiB calloc! */
     const float repeat_pen = params->repeat_penalty;
     const float freq_pen   = params->frequency_penalty;
     const float pres_pen   = params->presence_penalty;
@@ -207,26 +208,49 @@ int chonk_sampler_probs(const float *logits, int32_t vocab,
                             : 0;
     if (win > 0 && (repeat_pen != 1.0f || freq_pen != 0.0f
                     || pres_pen != 0.0f)) {
-        cnt = (int32_t *)calloc((size_t)vocab, sizeof(int32_t));
-        if (!cnt) goto cleanup;
         const int32_t start = n_hist - win;
-        for (int32_t i = 0; i < win; i++) {
-            const int32_t t = hist[start + i];
-            if (t >= 0 && t < vocab) cnt[t]++;
-        }
-        for (int32_t t = 0; t < vocab; t++) {
-            if (cnt[t] == 0) continue;
-            /* repeat_penalty: divide positives, multiply negatives */
-            if (repeat_pen > 0.0f && repeat_pen != 1.0f) {
-                work[t] = work[t] > 0.0f ? work[t] / repeat_pen
-                                         : work[t] * repeat_pen;
+        if (win <= 128) {
+            int32_t utok[128];
+            int32_t ucnt[128];
+            int32_t nu = 0;
+            for (int32_t i = 0; i < win; i++) {
+                const int32_t t = hist[start + i];
+                if (t < 0 || t >= vocab) continue;
+                int32_t found = -1;
+                for (int32_t j = 0; j < nu; j++) {
+                    if (utok[j] == t) { found = j; break; }
+                }
+                if (found >= 0) ucnt[found]++;
+                else { utok[nu] = t; ucnt[nu] = 1; nu++; }
             }
-            if (freq_pen != 0.0f) work[t] -= (float)cnt[t] * freq_pen;
-            if (pres_pen != 0.0f) work[t] -= pres_pen;
+            for (int32_t j = 0; j < nu; j++) {
+                const int32_t t = utok[j];
+                if (repeat_pen > 0.0f && repeat_pen != 1.0f) {
+                    work[t] = work[t] > 0.0f ? work[t] / repeat_pen
+                                             : work[t] * repeat_pen;
+                }
+                if (freq_pen != 0.0f) work[t] -= (float)ucnt[j] * freq_pen;
+                if (pres_pen != 0.0f) work[t] -= pres_pen;
+                if (!isfinite(work[t])) work[t] = -INFINITY;
+            }
+        } else {
+            cnt = (int32_t *)calloc((size_t)vocab, sizeof(int32_t));
+            if (!cnt) goto cleanup;
+            for (int32_t i = 0; i < win; i++) {
+                const int32_t t = hist[start + i];
+                if (t >= 0 && t < vocab) cnt[t]++;
+            }
+            for (int32_t t = 0; t < vocab; t++) {
+                if (cnt[t] == 0) continue;
+                if (repeat_pen > 0.0f && repeat_pen != 1.0f) {
+                    work[t] = work[t] > 0.0f ? work[t] / repeat_pen
+                                             : work[t] * repeat_pen;
+                }
+                if (freq_pen != 0.0f) work[t] -= (float)cnt[t] * freq_pen;
+                if (pres_pen != 0.0f) work[t] -= pres_pen;
+                if (!isfinite(work[t])) work[t] = -INFINITY;
+            }
         }
-        /* Re-sanitize: pathological penalty values must not leak NaN/Inf. */
-        for (int32_t i = 0; i < vocab; i++)
-            if (!isfinite(work[i])) work[i] = -INFINITY;
     }
 
     /* 3. Greedy shortcut: exact argmax, lowest token ID on tie. */
@@ -287,16 +311,20 @@ int chonk_sampler_probs(const float *logits, int32_t vocab,
         goto cleanup;
     }
 
-    /* 5a. Numerically stable softmax at temp=1 over the candidates. */
+    /* 5a. Numerically stable softmax at temp=1 over the candidates.
+     *     Skip expf() when x - m < -30 (exp(-30) = 9.3e-14 < float eps). */
     float m = -INFINITY;
     for (int32_t i = 0; i < nsurv; i++)
         m = fmaxf(m, work[surv[i]]);
     float z = 0.0f;
     for (int32_t i = 0; i < nsurv; i++) {
-        out_probs[surv[i]] = expf(work[surv[i]] - m);
-        z += out_probs[surv[i]];
+        const float diff = work[surv[i]] - m;
+        const float e = (diff > -30.0f) ? expf(diff) : 0.0f;
+        out_probs[surv[i]] = e;
+        z += e;
     }
-    for (int32_t i = 0; i < nsurv; i++) out_probs[surv[i]] /= z;
+    const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+    for (int32_t i = 0; i < nsurv; i++) out_probs[surv[i]] *= inv_z;
     /* p_max = 1/z exactly (the max candidate contributes exp(0) = 1). */
 
     /* 5b. min_p: keep p >= min_p * p_max (argmax always survives). */
@@ -368,6 +396,46 @@ int32_t chonk_sampler_sample(const float *logits, int32_t vocab,
                              const int32_t *hist, int32_t n_hist,
                              const uint8_t *mask, chonk_rng_t *rng) {
     if (!logits || !params || !rng || vocab <= 0) return -1;
+
+    /* Zero-malloc O(V) greedy fast path (temp <= 0): avoids 2 MiB malloc/free
+     * + memset + full-vocab copy on every greedy token! */
+    if (!(params->temp > 0.0f)) {
+        const float repeat_pen = params->repeat_penalty;
+        const float freq_pen   = params->frequency_penalty;
+        const float pres_pen   = params->presence_penalty;
+        const int has_pen = (hist && n_hist > 0 && params->repeat_last_n > 0 &&
+                             (repeat_pen != 1.0f || freq_pen != 0.0f || pres_pen != 0.0f));
+        if (!has_pen) {
+            if (!mask) {
+                int32_t best = 0;
+                float bv = isfinite(logits[0]) ? logits[0] : -INFINITY;
+                for (int32_t i = 1; i < vocab; i++) {
+                    float v = isfinite(logits[i]) ? logits[i] : -INFINITY;
+                    if (v > bv) { bv = v; best = i; }
+                }
+                return best;
+            }
+            int32_t best = -1;
+            float bv = -INFINITY;
+            int32_t n_allowed = 0;
+            for (int32_t i = 0; i < vocab; i++) {
+                if (!mask[i]) continue;
+                n_allowed++;
+                float v = isfinite(logits[i]) ? logits[i] : -INFINITY;
+                if (best < 0 || v > bv) { bv = v; best = i; }
+            }
+            if (n_allowed > 0) return best;
+            /* All-zero mask fallback: unconstrained argmax */
+            best = 0;
+            bv = isfinite(logits[0]) ? logits[0] : -INFINITY;
+            for (int32_t i = 1; i < vocab; i++) {
+                float v = isfinite(logits[i]) ? logits[i] : -INFINITY;
+                if (v > bv) { bv = v; best = i; }
+            }
+            return best;
+        }
+    }
+
     float *probs = (float *)malloc((size_t)vocab * sizeof(float));
     if (!probs) return -1;
     const int rc = chonk_sampler_probs(logits, vocab, params, hist, n_hist,

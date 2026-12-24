@@ -877,6 +877,34 @@ bool chonk_ops_mqa_attn_slots(chonk_ops_ctx        *ops,
                               uint32_t               D_kv,
                               uint32_t               topk);
 
+/* R3-7: Single-pass online-softmax GPU logits stats (argmax, max_val, exp_sum,
+ * has_nan_inf) over [R, V]. partials_scratch needs R * 32 * 16 B (4 KiB @ R=8). */
+typedef struct chonk_logit_stat {
+    uint32_t argmax;
+    float    max_val;
+    float    exp_sum;
+    uint32_t has_nan_inf;
+} chonk_logit_stat_t;
+_Static_assert(sizeof(chonk_logit_stat_t) == 16, "chonk_logit_stat_t == 16 B");
+
+typedef struct chonk_args_logits_stats {
+    uint32_t R;
+    uint32_t V;
+    uint32_t P;
+    uint32_t _pad;
+} chonk_args_logits_stats_t;
+_Static_assert(sizeof(chonk_args_logits_stats_t) == 16, "chonk_args_logits_stats_t == 16 B");
+
+#define CHONK_LOGIT_STATS_P 32u
+
+bool chonk_ops_logits_stats(chonk_ops_ctx        *ops,
+                            chonk_metal_cmd       *cmd,
+                            chonk_metal_buf_arg_t  logits,
+                            chonk_metal_buf_arg_t  partials_scratch,
+                            chonk_metal_buf_arg_t  out_stats,
+                            uint32_t               R,
+                            uint32_t               V);
+
 #ifdef __cplusplus
 }
 #endif

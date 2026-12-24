@@ -151,6 +151,9 @@ typedef struct chonk_sched_backend {
                          float *out_pending_h);
     int  (*attach_mtp_ckpt)(void *ctx, uint32_t slot, const uint32_t *ppages,
                             uint32_t n_pages, const float *pending_h);
+    /* Optional zero-copy unified-memory logits & GPU argmax accessors (R3-7). */
+    const float *(*logits_ptr)(void *ctx);
+    int32_t      (*logit_argmax)(void *ctx, uint32_t row);
 } chonk_sched_backend_t;
 
 typedef struct chonk_sched_cfg {
