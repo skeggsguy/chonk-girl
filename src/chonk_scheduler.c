@@ -63,7 +63,9 @@ typedef struct sched_req_item {
     int32_t                n_hist;
     int32_t                next_input_tok; /* last sampled token waiting for decode */
     bool                   has_next_tok;
-    bool                   mtp_synced;     /* true if slot 0 MTP Layer 40 KV is live */
+    bool                   mtp_synced;     /* true if slot MTP Layer 40 KV is live */
+    double                 mtp_accept_ema; /* per-request EMA (never globally kills MTP!) */
+    uint32_t               mtp_cooldown;   /* steps to skip MTP before re-probing */
     bool                   cancelled;
     chonk_sched_mask_fn    mask_fn;
     chonk_sched_token_cb   on_token;
@@ -747,10 +749,12 @@ int chonk_sched_submit(chonk_sched_t *s, const chonk_sched_req_t *req,
             if (nb && sp->embds) memcpy(item->image_spans[i].embds, sp->embds, nb);
         }
     }
-    item->max_tokens    = req->max_tokens ? req->max_tokens : 512u;
-    item->sampler       = req->sampler;
-    item->rng           = chonk_rng_init(req->sampler.seed ? req->sampler.seed : (42u + item->req_id));
-    item->mtp_rng       = (req->sampler.seed ? req->sampler.seed : 42u) ^ (item->req_id * 0x9E3779B97F4A7C15ULL);
+    item->max_tokens     = req->max_tokens ? req->max_tokens : 512u;
+    item->sampler        = req->sampler;
+    item->rng            = chonk_rng_init(req->sampler.seed ? req->sampler.seed : (42u + item->req_id));
+    item->mtp_rng        = (req->sampler.seed ? req->sampler.seed : 42u) ^ (item->req_id * 0x9E3779B97F4A7C15ULL);
+    item->mtp_accept_ema = 0.70;
+    item->mtp_cooldown   = 0u;
     item->n_stop_tokens = req->n_stop_tokens > 8u ? 8u : req->n_stop_tokens;
     for (uint32_t i = 0; i < item->n_stop_tokens; i++) item->stop_tokens[i] = req->stop_tokens[i];
     item->mask_fn  = req->mask_fn;
@@ -1004,6 +1008,27 @@ static bool emit_sampled_token(chonk_sched_t *s, sched_slot_t *sl, int32_t tok) 
     return false;
 }
 
+static inline bool req_mtp_ready(const sched_req_item_t *r) {
+    return r && r->mtp_cooldown == 0u && r->mtp_accept_ema >= 0.30;
+}
+
+static inline void req_mtp_on_round(sched_req_item_t *r, uint32_t nd, uint32_t n_acc) {
+    if (!r || nd == 0u) return;
+    double rate = (double)n_acc / (double)nd;
+    r->mtp_accept_ema = 0.85 * r->mtp_accept_ema + 0.15 * rate;
+    if (r->mtp_accept_ema < 0.30) {
+        r->mtp_cooldown = 12u;
+    }
+}
+
+static inline void req_mtp_on_skip(sched_req_item_t *r) {
+    if (!r || r->mtp_cooldown == 0u) return;
+    r->mtp_cooldown--;
+    if (r->mtp_cooldown == 0u) {
+        r->mtp_accept_ema = 0.40;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Step: Decode Priority + Batch-Adaptive MTP + Chunked Prefill        */
 /* ------------------------------------------------------------------ */
@@ -1043,28 +1068,27 @@ int chonk_sched_step(chonk_sched_t *s) {
     if (n_dec > 0) {
         double t_dec0 = sched_now_ms();
         /* Batch-adaptive MTP: active when B == 1 on ANY main slot (all slots 0..3
-         * carry per-slot Layer-40 KV & pending_h!), unconstrained, EMA >= 0.30. */
+         * carry per-slot Layer-40 KV & pending_h!), unconstrained, per-request EMA ready. */
         sched_slot_t *sl0 = &s->slots[dec_slots[0]];
         bool try_mtp = (n_dec == 1u &&
                         sl0->lane == CHONK_LANE_MAIN &&
                         s->cfg.enable_mtp && s->be.has_mtp &&
                         sl0->req->mtp_synced && !sl0->req->mask_fn &&
                         s->be.mtp_draft && s->be.mtp_verify && s->be.mtp_commit &&
-                        s->stats.mtp_accept_ema >= 0.30);
+                        req_mtp_ready(sl0->req));
 
         bool try_mtp_batch = false;
         uint32_t batch_k_req[CHONK_MAX_SLOTS] = {0};
         if (!try_mtp && n_dec >= 2u && n_dec < CHONK_MTP_BATCH_MAX_T &&
             s->cfg.enable_mtp && s->be.has_mtp &&
-            s->be.mtp_draft_batch && s->be.mtp_verify_batch && s->be.mtp_commit_batch &&
-            s->stats.mtp_accept_ema >= 0.30) {
+            s->be.mtp_draft_batch && s->be.mtp_verify_batch && s->be.mtp_commit_batch) {
             uint32_t elig[CHONK_MAX_SLOTS];
             uint32_t n_elig = 0;
             for (uint32_t b = 0; b < n_dec; b++) {
                 sched_slot_t *sl = &s->slots[dec_slots[b]];
                 uint32_t rem = sl->req->max_tokens - sl->req->generated;
                 if (sl->lane == CHONK_LANE_MAIN && sl->req->mtp_synced &&
-                    !sl->req->mask_fn && rem > 1u) {
+                    !sl->req->mask_fn && rem > 1u && req_mtp_ready(sl->req)) {
                     elig[n_elig++] = b;
                 }
             }
@@ -1152,6 +1176,7 @@ int chonk_sched_step(chonk_sched_t *s) {
             if (nd > 0) {
                 double rate = (double)n_acc / (double)nd;
                 s->stats.mtp_accept_ema = 0.85 * s->stats.mtp_accept_ema + 0.15 * rate;
+                req_mtp_on_round(r, (uint32_t)nd, n_acc);
             }
             bool done = false;
             for (uint32_t j = 0; j < n_acc && !done; j++) {
@@ -1269,6 +1294,11 @@ int chonk_sched_step(chonk_sched_t *s) {
                 double rate = (double)sum_acc / (double)sum_nd;
                 s->stats.mtp_accept_ema = 0.85 * s->stats.mtp_accept_ema + 0.15 * rate;
             }
+            for (uint32_t b = 0; b < n_dec; b++) {
+                sched_req_item_t *rb = s->slots[dec_slots[b]].req;
+                if (n_draft[b] > 0u) req_mtp_on_round(rb, n_draft[b], n_acc[b]);
+                else if (batch_k_req[b] == 0u) req_mtp_on_skip(rb);
+            }
 
             for (uint32_t b = 0; b < n_dec; b++) {
                 sched_slot_t  *sl = &s->slots[dec_slots[b]];
@@ -1324,6 +1354,7 @@ int chonk_sched_step(chonk_sched_t *s) {
             const float *lg_base = zc_lg ? s->be.logits_ptr(s->be.ctx) : s->logits_buf;
             for (uint32_t b = 0; b < n_dec; b++) {
                 sched_slot_t *sl = &s->slots[dec_slots[b]];
+                req_mtp_on_skip(sl->req);
                 int32_t tok = sample_for_req_row(s, sl->req, lg_base, b, zc_lg);
                 (void)emit_sampled_token(s, sl, tok);
             }

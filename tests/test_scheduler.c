@@ -212,6 +212,15 @@ static int mb_mtp_draft(void *ctx, uint32_t slot, int32_t id_last, uint32_t K, f
     }
     return (int)K;
 }
+static bool g_force_bad_draft = false;
+static int mb_mtp_draft_toggle(void *ctx, uint32_t slot, int32_t id_last, uint32_t K, float temp,
+                               float p_min, uint64_t *rng, int32_t *out_ids, float *out_p) {
+    int nd = mb_mtp_draft(ctx, slot, id_last, K, temp, p_min, rng, out_ids, out_p);
+    if (g_force_bad_draft) {
+        for (int k = 0; k < nd; k++) out_ids[k] = 1; /* guaranteed mismatch (target in 10..49) */
+    }
+    return nd;
+}
 static int mb_mtp_verify(void *ctx, uint32_t slot, int32_t id_last, const int32_t *d, uint32_t nd, float *out_lg) {
     mock_be_t *m = (mock_be_t *)ctx;
     m->mtp_verify_pos0 = m->seq_pos[slot];
@@ -757,6 +766,67 @@ int main(void) {
                g_batch_pf_calls, g_batch_pf_max_b);
     }
 
-    printf("test_scheduler: ALL 9 SCENARIOS PASSED\n");
+    /* ---- S10: Per-request MTP EMA isolation & cooldown recovery ---- */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 5u, true);
+        be.mtp_draft = mb_mtp_draft_toggle;
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .prefill_chunk_active = 128u, .prefill_chunk_idle = 256u,
+            .enable_mtp = true, .mtp_k = 2u,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        int32_t p1[16]; for (int i = 0; i < 16; i++) p1[i] = 100 + i;
+        int32_t p2[16]; for (int i = 0; i < 16; i++) p2[i] = 200 + i;
+
+        /* Request 1: 100% rejected drafts for 25 tokens -> pauses after EMA < 0.30,
+         * skips 12 steps, then re-probes at least once! */
+        g_force_bad_draft = true;
+        rec_t r1 = {0};
+        chonk_sched_req_t rq1 = {
+            .prompt_tokens = p1, .n_prompt = 16u, .max_tokens = 25u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r1,
+        };
+        rq1.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq1, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r1.done && r1.n_toks == 25u);
+        chonk_sched_stats_t st1;
+        chonk_sched_get_stats(sc, &st1);
+        /* Must have paused (decode_batches >= 12) AND re-probed (mtp_rounds >= 7) */
+        assert(st1.mtp_accept_ema < 0.30);
+        assert(st1.decode_batches >= 12u);
+        assert(st1.mtp_rounds >= 7u);
+
+        /* Request 2: 100% matching drafts -> MUST get full MTP immediately despite
+         * global EMA < 0.30 from Request 1! */
+        g_force_bad_draft = false;
+        rec_t r2 = {0};
+        chonk_sched_req_t rq2 = {
+            .prompt_tokens = p2, .n_prompt = 16u, .max_tokens = 15u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r2,
+        };
+        rq2.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq2, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r2.done && r2.n_toks == 15u);
+        chonk_sched_stats_t st2;
+        chonk_sched_get_stats(sc, &st2);
+        assert(st2.mtp_rounds > st1.mtp_rounds);
+        assert(st2.mtp_accepted >= st1.mtp_accepted + 8u);
+
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+        printf("  [PASS] S10: per-request MTP EMA isolation + cooldown recovery (r1_skips=%llu r2_acc=+%llu)\n",
+               (unsigned long long)st1.decode_batches,
+               (unsigned long long)(st2.mtp_accepted - st1.mtp_accepted));
+    }
+
+    printf("test_scheduler: ALL 10 SCENARIOS PASSED\n");
     return 0;
 }

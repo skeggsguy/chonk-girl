@@ -1154,6 +1154,10 @@ static void handle_health(chonk_server_t *srv, int idx) {
     json_object_object_add(root, "l1_ram_hits", json_object_new_int64((int64_t)st.l1_ram_hits));
     json_object_object_add(root, "l2_shelf_hits", json_object_new_int64((int64_t)st.l2_shelf_hits));
     json_object_object_add(root, "shelf_spills", json_object_new_int64((int64_t)st.shelf_spills));
+    json_object_object_add(root, "mtp_rounds", json_object_new_int64((int64_t)st.mtp_rounds));
+    json_object_object_add(root, "mtp_drafted", json_object_new_int64((int64_t)st.mtp_drafted));
+    json_object_object_add(root, "mtp_accepted", json_object_new_int64((int64_t)st.mtp_accepted));
+    json_object_object_add(root, "mtp_accept_ema", json_object_new_double(st.mtp_accept_ema));
     json_object_object_add(root, "vision_loaded", json_object_new_boolean(chonk_vision_is_loaded(srv->vision)));
     json_object_object_add(root, "vision_gpu_mib",
                            json_object_new_double((double)chonk_vision_gpu_bytes(srv->vision) / (1024.0 * 1024.0)));
