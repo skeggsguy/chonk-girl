@@ -288,12 +288,12 @@ bool chonk_ops_linear_f32(chonk_ops_ctx       *ops,
                           uint32_t T, uint32_t N, uint32_t K) {
     chonk_args_linear_t args = { T, N, K, 0.0f };
     const chonk_metal_buf_arg_t bufs[3] = { x, w_f32, y };
-    if (T >= 2u) {
+    if (T <= 4u) {
         return dispatch(ops, K_LINEAR_F32_BATCH, cmd, bufs, 3, &args,
-                        sizeof(args), (N + 3u) / 4u, (T + 7u) / 8u);
+                        sizeof(args), (N + 7u) / 8u, 1u);
     }
-    return dispatch(ops, K_LINEAR_F32, cmd, bufs, 3, &args, sizeof(args),
-                    (N + 3u) / 4u, T);
+    return dispatch(ops, K_LINEAR_F32_BATCH, cmd, bufs, 3, &args,
+                    sizeof(args), (N + 3u) / 4u, (T + 7u) / 8u);
 }
 
 bool chonk_ops_relu_sqr_clamp(chonk_ops_ctx       *ops,
@@ -573,7 +573,7 @@ bool chonk_ops_moe_mxfp4_up_grouped(chonk_ops_ctx        *ops,
         grp_exp_id, grp_start, grp_count, grp_pairs, out_mid
     };
     return dispatch(ops, K_MOE_MXFP4_UP_GRP, cmd, bufs, 8, &args, sizeof(args),
-                    (D_ff + 3u) / 4u, n_active);
+                    (D_ff + 7u) / 8u, n_active);
 }
 
 bool chonk_ops_moe_mxfp4_down_grouped(chonk_ops_ctx        *ops,
@@ -598,7 +598,7 @@ bool chonk_ops_moe_mxfp4_down_grouped(chonk_ops_ctx        *ops,
         grp_exp_id, grp_start, grp_count, grp_pairs, out_pair_lat
     };
     return dispatch(ops, K_MOE_MXFP4_DOWN_GRP, cmd, bufs, 8, &args, sizeof(args),
-                    (D_lat + 3u) / 4u, n_active);
+                    (D_lat + 7u) / 8u, n_active);
 }
 
 bool chonk_ops_moe_mxfp4_up_gemm(chonk_ops_ctx        *ops,
