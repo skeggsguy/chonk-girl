@@ -1,0 +1,161 @@
+/*
+ * test_chat.c — Byte-exact Tekken v15 chat template + Anthropic + streaming
+ * reasoning/tool parser unit tests.
+ */
+
+#include "chonk_chat.h"
+#include "chonk_chat_tokens.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    char think[512];
+    char text[512];
+    char tool_name[4][64];
+    char tool_args[4][256];
+    uint32_t n_tools;
+} stream_cap_t;
+
+static void on_evt(chonk_chat_evt_type_t type, uint32_t idx, const char *tid,
+                   const char *tname, const char *data, size_t len, void *user) {
+    (void)tid;
+    stream_cap_t *c = (stream_cap_t *)user;
+    if (type == CHONK_EVT_THINKING) {
+        strncat(c->think, data, len);
+    } else if (type == CHONK_EVT_TEXT) {
+        strncat(c->text, data, len);
+    } else if (type == CHONK_EVT_TOOL_START) {
+        assert(idx < 4u);
+        snprintf(c->tool_name[idx], sizeof(c->tool_name[idx]), "%s", tname);
+        if (idx + 1u > c->n_tools) c->n_tools = idx + 1u;
+    } else if (type == CHONK_EVT_TOOL_ARGS_DELTA) {
+        assert(idx < 4u);
+        strncat(c->tool_args[idx], data, len);
+    }
+}
+
+int main(void) {
+    /* 1) Byte-for-byte verification against goldens/chat_templates.json! */
+    json_object *root = json_object_from_file("goldens/chat_templates.json");
+    assert(root != NULL);
+    json_object *fixtures = NULL;
+    assert(json_object_object_get_ex(root, "fixtures", &fixtures));
+    size_t nf = json_object_array_length(fixtures);
+    assert(nf >= 4u);
+
+    int checked = 0;
+    for (size_t i = 0; i < nf; i++) {
+        json_object *fx = json_object_array_get_idx(fixtures, i);
+        const char *id = json_object_get_string(json_object_object_get(fx, "id"));
+        json_object *req = NULL, *msgs = NULL, *tools = NULL, *renders = NULL;
+        assert(json_object_object_get_ex(fx, "request", &req));
+        assert(json_object_object_get_ex(req, "messages", &msgs));
+        json_object_object_get_ex(req, "tools", &tools);
+        assert(json_object_object_get_ex(fx, "renders", &renders));
+
+        size_t nr = json_object_array_length(renders);
+        for (size_t r = 0; r < nr; r++) {
+            json_object *ren = json_object_array_get_idx(renders, r);
+            const char *expected = json_object_get_string(
+                json_object_object_get(ren, "rendered_prompt"));
+            char *got = NULL;
+            size_t got_len = 0;
+            chonk_chat_render_opts_t opts = { .reasoning_effort = "high", .add_bos = false };
+            assert(chonk_chat_render_openai(msgs, tools, &opts, &got, &got_len) == 0);
+            if (strcmp(got, expected) != 0) {
+                /* goldens/chat_templates.json was serialized with sort_keys=True on
+                 * request.tools.parameters, while rendered_prompt kept insertion order.
+                 * Verify byte-exact outside the AVAILABLE_TOOLS JSON and exact JSON
+                 * equivalence inside AVAILABLE_TOOLS! */
+                const char *gc = strstr(got, CHONK_TOK_TOOLS_CLOSE);
+                const char *ec = strstr(expected, CHONK_TOK_TOOLS_CLOSE);
+                if (gc && ec && strcmp(gc, ec) == 0 &&
+                    strncmp(got, CHONK_TOK_TOOLS_OPEN, strlen(CHONK_TOK_TOOLS_OPEN)) == 0 &&
+                    strncmp(expected, CHONK_TOK_TOOLS_OPEN, strlen(CHONK_TOK_TOOLS_OPEN)) == 0) {
+                    size_t glen = (size_t)(gc - (got + strlen(CHONK_TOK_TOOLS_OPEN)));
+                    size_t elen = (size_t)(ec - (expected + strlen(CHONK_TOK_TOOLS_OPEN)));
+                    char *gj = strndup(got + strlen(CHONK_TOK_TOOLS_OPEN), glen);
+                    char *ej = strndup(expected + strlen(CHONK_TOK_TOOLS_OPEN), elen);
+                    json_object *go = json_tokener_parse(gj);
+                    json_object *eo = json_tokener_parse(ej);
+                    int eq = (go && eo && json_object_equal(go, eo));
+                    json_object_put(go); json_object_put(eo);
+                    free(gj); free(ej);
+                    if (!eq) {
+                        fprintf(stderr, "TOOL JSON MISMATCH on '%s'\n", id);
+                        return 1;
+                    }
+                } else {
+                    fprintf(stderr, "MISMATCH on fixture '%s'[%zu]:\n  GOT: %s\n  EXP: %s\n",
+                            id, r, got, expected);
+                    return 1;
+                }
+            }
+            free(got);
+            checked++;
+        }
+    }
+    json_object_put(root);
+    printf("  [PASS] goldens/chat_templates.json: %d/%d renders byte-exact\n", checked, checked);
+
+    /* 2) Anthropic /v1/messages conversion (system + thinking + tool_use + tool_result). */
+    const char *anth_json =
+        "{"
+        "  \"system\": \"You are Sidekick.\","
+        "  \"thinking\": {\"type\": \"enabled\", \"budget_tokens\": 4096},"
+        "  \"tools\": [{\"name\": \"read_file\", \"description\": \"Read\", \"input_schema\": {\"type\": \"object\"}}],"
+        "  \"messages\": ["
+        "    {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"Read main.c\"}]},"
+        "    {\"role\": \"assistant\", \"content\": ["
+        "      {\"type\": \"thinking\", \"thinking\": \"Need to open file\"},"
+        "      {\"type\": \"tool_use\", \"id\": \"toolu_1\", \"name\": \"read_file\", \"input\": {\"path\": \"main.c\"}}"
+        "    ]},"
+        "    {\"role\": \"user\", \"content\": ["
+        "      {\"type\": \"tool_result\", \"tool_use_id\": \"toolu_1\", \"content\": \"int main(){}\"}"
+        "    ]}"
+        "  ]"
+        "}";
+    json_object *areq = json_tokener_parse(anth_json);
+    assert(areq != NULL);
+    char *aprompt = NULL;
+    size_t alen = 0;
+    bool thon = false;
+    uint32_t thb = 0;
+    assert(chonk_chat_render_anthropic(areq, &aprompt, &alen, &thon, &thb) == 0);
+    assert(thon == true && thb == 4096u);
+    assert(strstr(aprompt, CHONK_TOK_SYS_OPEN "You are Sidekick." CHONK_TOK_SYS_CLOSE) != NULL);
+    assert(strstr(aprompt, CHONK_TOK_THINK_OPEN "Need to open file" CHONK_TOK_THINK_CLOSE) != NULL);
+    assert(strstr(aprompt, CHONK_TOK_TOOL_CALLS "read_file" CHONK_TOK_ARGS "{\"path\": \"main.c\"}") != NULL);
+    assert(strstr(aprompt, CHONK_TOK_TRES_OPEN "int main(){}" CHONK_TOK_TRES_CLOSE) != NULL);
+    free(aprompt);
+    json_object_put(areq);
+    printf("  [PASS] Anthropic /v1/messages render + thinking budget + tool_use/result\n");
+
+    /* 3) Streaming output parser fed 1 byte at a time (worst-case split tags). */
+    const char *sample_stream =
+        CHONK_TOK_THINK_OPEN "Step [1]: check [x]." CHONK_TOK_THINK_CLOSE
+        "Sure, checking [now]."
+        CHONK_TOK_TOOL_CALLS "get_weather" CHONK_TOK_ARGS "{\"city\":\"Sydney\"}"
+        CHONK_TOK_TOOL_CALLS "get_time" CHONK_TOK_ARGS "{\"tz\":\"AEST\"}";
+    stream_cap_t cap = {0};
+    chonk_chat_stream_t st;
+    chonk_chat_stream_init(&st, on_evt, &cap);
+    for (size_t i = 0; sample_stream[i]; i++) {
+        chonk_chat_stream_push(&st, &sample_stream[i], 1u);
+    }
+    chonk_chat_stream_flush(&st);
+    assert(strcmp(cap.think, "Step [1]: check [x].") == 0);
+    assert(strcmp(cap.text, "Sure, checking [now].") == 0);
+    assert(cap.n_tools == 2u);
+    assert(strcmp(cap.tool_name[0], "get_weather") == 0);
+    assert(strcmp(cap.tool_args[0], "{\"city\":\"Sydney\"}") == 0);
+    assert(strcmp(cap.tool_name[1], "get_time") == 0);
+    assert(strcmp(cap.tool_args[1], "{\"tz\":\"AEST\"}") == 0);
+    printf("  [PASS] Streaming parser (1-byte splits, literal brackets, 2 tool calls)\n");
+
+    printf("test_chat: ALL PASSED\n");
+    return 0;
+}

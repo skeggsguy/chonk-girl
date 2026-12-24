@@ -52,6 +52,10 @@ SAMPLER_OBJ := $(BUILD)/obj/chonk_sampler.o
 SHELF_OBJ   := $(BUILD)/obj/chonk_shelf.o
 SCHED_OBJ   := $(BUILD)/obj/chonk_scheduler.o
 SCHED_BIN   := $(BUILD)/bin/test_scheduler
+CHAT_OBJ    := $(BUILD)/obj/chonk_chat.o
+CHAT_BIN    := $(BUILD)/bin/test_chat
+GRAM_OBJ    := $(BUILD)/obj/chonk_grammar.o
+GRAM_BIN    := $(BUILD)/bin/test_grammar
 CLI_BIN     := $(BUILD)/bin/chonky-cli
 
 .PHONY: all test
@@ -60,7 +64,7 @@ all: $(LIB_OBJ) $(CLI_BIN)
 
 # Tier 1 tests: build then run (must stay < 256 MiB RAM and exit 0).
 # hw-bench and chonky-cli are BUILT here; only Tier 1 tests run here.
-test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CLI_BIN)
+test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CHAT_BIN) $(GRAM_BIN) $(CLI_BIN)
 	./$(TEST_BIN)
 	./$(TEST_METAL_BIN)
 	./$(SHELF_BIN)
@@ -70,6 +74,8 @@ test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) 
 	./$(TOK_BIN)
 	./$(OPS_BIN)
 	./$(SCHED_BIN)
+	./$(CHAT_BIN)
+	./$(GRAM_BIN)
 	bash tests/test_gate.sh
 
 $(LIB_OBJ): $(LIB_SRC) $(HEADERS) | $(BUILD)/obj
@@ -139,6 +145,18 @@ $(SCHED_OBJ): src/chonk_scheduler.c src/chonk_scheduler.h src/chonk_model.h src/
 
 $(SCHED_BIN): $(SCHED_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) tests/test_scheduler.c | $(BUILD)/bin
 	$(CC) $(CFLAGS) $(SCHED_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) tests/test_scheduler.c -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
+
+$(CHAT_OBJ): src/chonk_chat.c src/chonk_chat.h src/chonk_chat_tokens.h | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(CHAT_BIN): $(CHAT_OBJ) tests/test_chat.c | $(BUILD)/bin
+	$(CC) $(CFLAGS) $(CHAT_OBJ) tests/test_chat.c -L/opt/homebrew/opt/json-c/lib -ljson-c -o $@
+
+$(GRAM_OBJ): src/chonk_grammar.c src/chonk_grammar.h | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(GRAM_BIN): $(GRAM_OBJ) tests/test_grammar.c | $(BUILD)/bin
+	$(CC) $(CFLAGS) $(GRAM_OBJ) tests/test_grammar.c -L/opt/homebrew/opt/json-c/lib -ljson-c -o $@
 
 $(MODEL_OBJ): src/chonk_model.c src/chonk_model.h src/chonk_ops.h src/chonk_metal.h src/chonk_desk.h src/chonk_gguf.h src/chonk_kv_pool.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
