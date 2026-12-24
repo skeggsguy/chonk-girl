@@ -57,7 +57,7 @@ typedef struct chonk_args_linear {
     uint32_t T;
     uint32_t N;
     uint32_t K;
-    uint32_t _pad;
+    float    relu_clamp; /* 0.0f = none; >0 = fused relu_sqr_clamp(y, limit) */
 } chonk_args_linear_t;
 
 _Static_assert(sizeof(chonk_args_linear_t) == 16,
@@ -171,6 +171,17 @@ bool chonk_ops_hc_write_mix(chonk_ops_ctx        *ops,
                             uint32_t               T,
                             uint32_t               D);
 
+/* Fused upd = a + b + hc_write_mix into streams [T, 3, D]. */
+bool chonk_ops_add_hc_write_mix(chonk_ops_ctx        *ops,
+                                chonk_metal_cmd       *cmd,
+                                chonk_metal_buf_arg_t  streams,
+                                chonk_metal_buf_arg_t  mix,
+                                chonk_metal_buf_arg_t  w_write,
+                                chonk_metal_buf_arg_t  a,
+                                chonk_metal_buf_arg_t  b,
+                                uint32_t               T,
+                                uint32_t               D);
+
 /* y[t, n] = dot(x[t, :], dequant(w_q8 row n)); each row is (K / 32)
  * consecutive 34-byte Q8_0 blocks. */
 bool chonk_ops_linear_q8_0(chonk_ops_ctx        *ops,
@@ -181,6 +192,17 @@ bool chonk_ops_linear_q8_0(chonk_ops_ctx        *ops,
                            uint32_t               T,
                            uint32_t               N,
                            uint32_t               K);
+
+/* Same as linear_q8_0 with fused relu_sqr_clamp(y, relu_clamp) when > 0. */
+bool chonk_ops_linear_q8_0_act(chonk_ops_ctx        *ops,
+                               chonk_metal_cmd       *cmd,
+                               chonk_metal_buf_arg_t  x,
+                               chonk_metal_buf_arg_t  w_q8,
+                               chonk_metal_buf_arg_t  y,
+                               uint32_t               T,
+                               uint32_t               N,
+                               uint32_t               K,
+                               float                  relu_clamp);
 
 /* y[t, n] = dot(x[t, :], w_f32[n, :]); w_f32 is [N, K] row-major fp32. */
 bool chonk_ops_linear_f32(chonk_ops_ctx        *ops,

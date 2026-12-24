@@ -21,9 +21,12 @@ enum {
     K_HC_INIT,
     K_HC_READ_RMSNORM,
     K_HC_WRITE_MIX,
+    K_ADD_HC_WRITE_MIX,
     K_LINEAR_Q8_0,
+    K_LINEAR_Q8_0_BATCH,
     K_LINEAR_Q8_0_GEMM,
     K_LINEAR_F32,
+    K_LINEAR_F32_BATCH,
     K_RELU_SQR_CLAMP,
     K_ADD,
     K_CONCAT2,
@@ -52,9 +55,12 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_hc_init",
     "chonk_ops_hc_read_rmsnorm",
     "chonk_ops_hc_write_mix",
+    "chonk_ops_add_hc_write_mix",
     "chonk_ops_linear_q8_0",
+    "chonk_ops_linear_q8_0_batch",
     "chonk_ops_linear_q8_0_gemm",
     "chonk_ops_linear_f32",
+    "chonk_ops_linear_f32_batch",
     "chonk_ops_relu_sqr_clamp",
     "chonk_ops_add",
     "chonk_ops_concat2",
@@ -200,20 +206,48 @@ bool chonk_ops_hc_write_mix(chonk_ops_ctx       *ops,
                     GRID_DIV((uint32_t)T * D), 1);
 }
 
+bool chonk_ops_add_hc_write_mix(chonk_ops_ctx       *ops,
+                                chonk_metal_cmd      *cmd,
+                                chonk_metal_buf_arg_t streams,
+                                chonk_metal_buf_arg_t mix,
+                                chonk_metal_buf_arg_t w_write,
+                                chonk_metal_buf_arg_t a,
+                                chonk_metal_buf_arg_t b,
+                                uint32_t T, uint32_t D) {
+    chonk_args_td_t args = { T, D, 0, 0 };
+    const chonk_metal_buf_arg_t bufs[5] = { streams, mix, w_write, a, b };
+    return dispatch(ops, K_ADD_HC_WRITE_MIX, cmd, bufs, 5, &args, sizeof(args),
+                    GRID_DIV((uint32_t)T * D), 1);
+}
+
+bool chonk_ops_linear_q8_0_act(chonk_ops_ctx       *ops,
+                               chonk_metal_cmd      *cmd,
+                               chonk_metal_buf_arg_t x,
+                               chonk_metal_buf_arg_t w_q8,
+                               chonk_metal_buf_arg_t y,
+                               uint32_t T, uint32_t N, uint32_t K,
+                               float relu_clamp) {
+    chonk_args_linear_t args = { T, N, K, relu_clamp };
+    const chonk_metal_buf_arg_t bufs[3] = { x, w_q8, y };
+    if (T == 1u) {
+        return dispatch(ops, K_LINEAR_Q8_0, cmd, bufs, 3, &args, sizeof(args),
+                        (N + 3u) / 4u, 1u);
+    }
+    if (T <= 8u) {
+        return dispatch(ops, K_LINEAR_Q8_0_BATCH, cmd, bufs, 3, &args,
+                        sizeof(args), (N + 3u) / 4u, 1u);
+    }
+    return dispatch(ops, K_LINEAR_Q8_0_GEMM, cmd, bufs, 3, &args,
+                    sizeof(args), (N + 63u) / 64u, (T + 31u) / 32u);
+}
+
 bool chonk_ops_linear_q8_0(chonk_ops_ctx       *ops,
                            chonk_metal_cmd      *cmd,
                            chonk_metal_buf_arg_t x,
                            chonk_metal_buf_arg_t w_q8,
                            chonk_metal_buf_arg_t y,
                            uint32_t T, uint32_t N, uint32_t K) {
-    chonk_args_linear_t args = { T, N, K, 0 };
-    const chonk_metal_buf_arg_t bufs[3] = { x, w_q8, y };
-    if (T > 16u) {
-        return dispatch(ops, K_LINEAR_Q8_0_GEMM, cmd, bufs, 3, &args,
-                        sizeof(args), (N + 63u) / 64u, (T + 31u) / 32u);
-    }
-    return dispatch(ops, K_LINEAR_Q8_0, cmd, bufs, 3, &args, sizeof(args),
-                    (N + 3u) / 4u, T);
+    return chonk_ops_linear_q8_0_act(ops, cmd, x, w_q8, y, T, N, K, 0.0f);
 }
 
 bool chonk_ops_linear_f32(chonk_ops_ctx       *ops,
@@ -222,8 +256,12 @@ bool chonk_ops_linear_f32(chonk_ops_ctx       *ops,
                           chonk_metal_buf_arg_t w_f32,
                           chonk_metal_buf_arg_t y,
                           uint32_t T, uint32_t N, uint32_t K) {
-    chonk_args_linear_t args = { T, N, K, 0 };
+    chonk_args_linear_t args = { T, N, K, 0.0f };
     const chonk_metal_buf_arg_t bufs[3] = { x, w_f32, y };
+    if (T >= 2u && T <= 8u) {
+        return dispatch(ops, K_LINEAR_F32_BATCH, cmd, bufs, 3, &args,
+                        sizeof(args), (N + 3u) / 4u, 1u);
+    }
     return dispatch(ops, K_LINEAR_F32, cmd, bufs, 3, &args, sizeof(args),
                     (N + 3u) / 4u, T);
 }

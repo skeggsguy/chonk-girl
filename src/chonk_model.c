@@ -262,6 +262,19 @@ static bool linear_auto(chonk_ops_ctx *ops, chonk_metal_cmd *cmd,
     return false;
 }
 
+static bool linear_auto_relu_sqr(chonk_ops_ctx *ops, chonk_metal_cmd *cmd,
+                                 chonk_metal_buf_arg_t x, const chonk_weight_t *w,
+                                 chonk_metal_buf_arg_t y,
+                                 uint32_t T, uint32_t N, uint32_t K,
+                                 float relu_clamp) {
+    if (w->type == CHONK_TYPE_Q8_0) {
+        return chonk_ops_linear_q8_0_act(ops, cmd, x, w->arg, y, T, N, K, relu_clamp);
+    }
+    if (!linear_auto(ops, cmd, x, w, y, T, N, K)) return false;
+    chonk_metal_cmd_barrier(cmd);
+    return chonk_ops_relu_sqr_clamp(ops, cmd, y, y, T * N, relu_clamp);
+}
+
 static void *arg_host_ptr(chonk_metal_buf_arg_t a) {
     return (uint8_t *)chonk_buf_ptr(a.buf) + a.offset;
 }
@@ -1219,12 +1232,8 @@ static int forward_chunk(chonk_model_t         *m,
 
             if (!l->is_moe) {
                 const uint32_t d_ff = hp->ffn_length[il];
-                if (!linear_auto(m->ops, cmd, m->sc.cur, &l->ffn_up,
-                                 m->sc.dense_mid, T, d_ff, D))
-                    goto fail;
-                chonk_metal_cmd_barrier(cmd);
-                if (!chonk_ops_relu_sqr_clamp(m->ops, cmd, m->sc.dense_mid,
-                                              m->sc.dense_mid, T * d_ff, 16.0f))
+                if (!linear_auto_relu_sqr(m->ops, cmd, m->sc.cur, &l->ffn_up,
+                                          m->sc.dense_mid, T, d_ff, D, 16.0f))
                     goto fail;
                 chonk_metal_cmd_barrier(cmd);
                 if (!linear_auto(m->ops, cmd, m->sc.dense_mid, &l->ffn_down,
@@ -1306,7 +1315,7 @@ static int forward_chunk(chonk_model_t         *m,
                     exp_cnt[e]++;
                 }
 
-                const bool use_grouped = (T > 16u);
+                const bool use_grouped = (T > 1u);
                 if (use_grouped) {
                     uint32_t *g_exp   = (uint32_t *)arg_host_ptr(m->sc.grp_exp);
                     uint32_t *g_start = (uint32_t *)arg_host_ptr(m->sc.grp_start);
@@ -1371,11 +1380,8 @@ static int forward_chunk(chonk_model_t         *m,
 
                     /* Shared expert MUST complete before down_grouped writes pair_lat
                      * (sh_mid aliases pair_lat). */
-                    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->ffn_up_shexp,
-                                     m->sc.sh_mid, T, d_ff_exp, D))
-                        { chonk_desk_unpin(m->desk, &dplan); goto fail; }
-                    if (!chonk_ops_relu_sqr_clamp(m->ops, cmd, m->sc.sh_mid,
-                                                  m->sc.sh_mid, T * d_ff_exp, 16.0f))
+                    if (!linear_auto_relu_sqr(m->ops, cmd, m->sc.cur, &l->ffn_up_shexp,
+                                              m->sc.sh_mid, T, d_ff_exp, D, 16.0f))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
                     if (!linear_auto(m->ops, cmd, m->sc.sh_mid, &l->ffn_down_shexp,
                                      m->sc.sh_out, T, D, d_ff_exp))
@@ -1418,12 +1424,9 @@ static int forward_chunk(chonk_model_t         *m,
                     if (!linear_auto(m->ops, cmd, m->sc.lat_out, &l->ffn_latent_up,
                                      m->sc.routed_out, T, D, D_lat))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
-                    if (!chonk_ops_add(m->ops, cmd, m->sc.sh_out, m->sc.routed_out,
-                                       m->sc.routed_out, T * D))
-                        { chonk_desk_unpin(m->desk, &dplan); goto fail; }
-                    if (!chonk_ops_hc_write_mix(m->ops, cmd, m->sc.streams,
-                                                l->hc_ffn_mix.arg, l->hc_ffn_write.arg,
-                                                m->sc.routed_out, T, D))
+                    if (!chonk_ops_add_hc_write_mix(m->ops, cmd, m->sc.streams,
+                                                    l->hc_ffn_mix.arg, l->hc_ffn_write.arg,
+                                                    m->sc.sh_out, m->sc.routed_out, T, D))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
 
                     prev_plan = dplan;
@@ -1434,11 +1437,8 @@ static int forward_chunk(chonk_model_t         *m,
                     chonk_metal_cmd *hit_cmd = chonk_metal_cmd_begin(m->metal, false);
                     if (!hit_cmd) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
 
-                    if (!linear_auto(m->ops, hit_cmd, m->sc.cur, &l->ffn_up_shexp,
-                                     m->sc.sh_mid, T, d_ff_exp, D))
-                        { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
-                    if (!chonk_ops_relu_sqr_clamp(m->ops, hit_cmd, m->sc.sh_mid,
-                                                  m->sc.sh_mid, T * d_ff_exp, 16.0f))
+                    if (!linear_auto_relu_sqr(m->ops, hit_cmd, m->sc.cur, &l->ffn_up_shexp,
+                                              m->sc.sh_mid, T, d_ff_exp, D, 16.0f))
                         { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
                     if (!linear_auto(m->ops, hit_cmd, m->sc.sh_mid, &l->ffn_down_shexp,
                                      m->sc.sh_out, T, D, d_ff_exp))
@@ -1514,12 +1514,9 @@ static int forward_chunk(chonk_model_t         *m,
                     if (!linear_auto(m->ops, cmd, m->sc.lat_out, &l->ffn_latent_up,
                                      m->sc.routed_out, T, D, D_lat))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
-                    if (!chonk_ops_add(m->ops, cmd, m->sc.sh_out, m->sc.routed_out,
-                                       m->sc.routed_out, T * D))
-                        { chonk_desk_unpin(m->desk, &dplan); goto fail; }
-                    if (!chonk_ops_hc_write_mix(m->ops, cmd, m->sc.streams,
-                                                l->hc_ffn_mix.arg, l->hc_ffn_write.arg,
-                                                m->sc.routed_out, T, D))
+                    if (!chonk_ops_add_hc_write_mix(m->ops, cmd, m->sc.streams,
+                                                    l->hc_ffn_mix.arg, l->hc_ffn_write.arg,
+                                                    m->sc.sh_out, m->sc.routed_out, T, D))
                         { chonk_desk_unpin(m->desk, &dplan); goto fail; }
 
                     prev_plan = dplan;

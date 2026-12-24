@@ -34,7 +34,7 @@ struct chonk_args_norm {
 
 struct chonk_args_linear {
     uint32_t T, N, K;
-    uint32_t _pad;
+    float    relu_clamp; // 0.0f = none; >0 = fused relu_sqr_clamp(y, limit)
 };
 
 struct chonk_args_act {
@@ -419,14 +419,106 @@ kernel void chonk_ops_hc_write_mix(
 }
 
 // ---------------------------------------------------------------------------
-// 7) chonk_ops_linear_q8_0 — SIMD-cooperative Q8_0 GEMV for decode/small T.
-//    4 simdgroups per TG (128 threads), 1 output row per simdgroup.
-//    Each of 32 lanes strides over K/32 Q8_0 blocks, explicit fma + simd_sum.
-//    Grid (ceil(N/4), T, 1), TG (128, 1, 1). Tier-A M=1 vs M=4 bit-identical.
+// 6b) chonk_ops_add_hc_write_mix — fused upd = a + b + hc_write_mix.
+//     Eliminates separate add kernel & DRAM round-trip on all 28 MoE layers.
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_add_hc_write_mix(
+        device float        *streams [[buffer(0)]], // [T, 3, D]
+        device const float  *mix     [[buffer(1)]], // [3, 3]
+        device const float  *w_write [[buffer(2)]], // [3]
+        device const float  *a       [[buffer(3)]], // [T, D]
+        device const float  *b       [[buffer(4)]], // [T, D]
+        constant chonk_args_td &args [[buffer(5)]],
+        uint gid [[thread_position_in_grid]]) {
+    const uint total = args.T * args.D;
+    if (gid >= total) return;
+    const uint t = gid / args.D;
+    const uint d = gid % args.D;
+    const uint base = t * 3u * args.D + d;
+
+    const float s0 = streams[base];
+    const float s1 = streams[base + args.D];
+    const float s2 = streams[base + 2u * args.D];
+    const float u  = a[gid] + b[gid];
+
+    float n0 = mix[0] * s0;
+    n0 = fma(mix[1], s1, n0);
+    n0 = fma(mix[2], s2, n0);
+    n0 = fma(w_write[0], u, n0);
+
+    float n1 = mix[3] * s0;
+    n1 = fma(mix[4], s1, n1);
+    n1 = fma(mix[5], s2, n1);
+    n1 = fma(w_write[1], u, n1);
+
+    float n2 = mix[6] * s0;
+    n2 = fma(mix[7], s1, n2);
+    n2 = fma(mix[8], s2, n2);
+    n2 = fma(w_write[2], u, n2);
+
+    streams[base]               = n0;
+    streams[base + args.D]      = n1;
+    streams[base + 2u * args.D] = n2;
+}
+
+// ---------------------------------------------------------------------------
+// 7) chonk_ops_linear_q8_0 — SIMD-cooperative Q8_0 GEMV for T == 1 decode.
+//    4 simdgroups/TG (128 threads), 1 output row per simdgroup, vectorized
+//    packed_char4 + float4 loads, optional fused relu_sqr_clamp.
+//    Grid (ceil(N/4), 1, 1). Exact same fma + simd_sum sequence as
+//    linear_q8_0_batch => Tier-A M=1 vs M=4 bit-identical.
 // ---------------------------------------------------------------------------
 
 kernel void chonk_ops_linear_q8_0(
-        device const float         *x    [[buffer(0)]], // [T, K] fp32
+        device const float         *x    [[buffer(0)]], // [1, K] fp32
+        device const uint8_t       *W    [[buffer(1)]], // N rows of Q8_0 blocks
+        device float               *y    [[buffer(2)]], // [1, N] fp32
+        constant chonk_args_linear &args [[buffer(3)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint n = tgid.x * 4u + sg;
+    if (n >= args.N) return;
+
+    const uint lane = tid & 31u;
+    const uint nblk = args.K / 32u;
+    device const chonk_block_q8_0 *wrow =
+        (device const chonk_block_q8_0 *)(W + uint64_t(n) * nblk * 34u);
+
+    float acc = 0.0f;
+    for (uint b = lane; b < nblk; b += 32u) {
+        device const float4       *xb4 = (device const float4 *)(x + b * 32u);
+        const float d = float(as_type<half>(wrow[b].d));
+        device const packed_char4 *q4  = (device const packed_char4 *)wrow[b].qs;
+        float bsum = 0.0f;
+        for (uint g = 0u; g < 8u; g++) {
+            const float4 xv = xb4[g];
+            const packed_char4 qv = q4[g];
+            bsum = fma(xv.x, (float)qv.x, bsum);
+            bsum = fma(xv.y, (float)qv.y, bsum);
+            bsum = fma(xv.z, (float)qv.z, bsum);
+            bsum = fma(xv.w, (float)qv.w, bsum);
+        }
+        acc = fma(bsum, d, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        y[n] = (args.relu_clamp > 0.0f)
+                   ? chonk_relu_sqr_clamp_val(acc, args.relu_clamp)
+                   : acc;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7a) chonk_ops_linear_q8_0_batch — Weight-reuse Q8_0 GEMV for 2 <= T <= 8
+//     (MTP verification & B=2..4 multi-session decode). Reads W[n] ONCE from
+//     DRAM (via packed_char4) and dots against all T tokens in registers!
+//     Grid (ceil(N/4), 1, 1). Exact same fma + simd_sum sequence => memcmp==0.
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_linear_q8_0_batch(
+        device const float         *x    [[buffer(0)]], // [T, K] fp32 (T <= 8)
         device const uint8_t       *W    [[buffer(1)]], // N rows of Q8_0 blocks
         device float               *y    [[buffer(2)]], // [T, N] fp32
         constant chonk_args_linear &args [[buffer(3)]],
@@ -434,32 +526,45 @@ kernel void chonk_ops_linear_q8_0(
         uint  tid  [[thread_index_in_threadgroup]],
         uint  sg   [[simdgroup_index_in_threadgroup]]) {
     const uint n = tgid.x * 4u + sg;
-    const uint t = tgid.y;
-    if (n >= args.N || t >= args.T) return;
+    if (n >= args.N) return;
+    const uint T = args.T; // <= 8
 
     const uint lane = tid & 31u;
     const uint nblk = args.K / 32u;
     device const chonk_block_q8_0 *wrow =
         (device const chonk_block_q8_0 *)(W + uint64_t(n) * nblk * 34u);
-    device const float *xrow = x + uint64_t(t) * args.K;
 
-    float acc = 0.0f;
+    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     for (uint b = lane; b < nblk; b += 32u) {
         const float d = float(as_type<half>(wrow[b].d));
-        device const float *xb = xrow + b * 32u;
-        device const int8_t *qs = wrow[b].qs;
-        float bsum = 0.0f;
-        for (uint j = 0u; j < 32u; j += 4u) {
-            bsum = fma(xb[j + 0u], (float)qs[j + 0u], bsum);
-            bsum = fma(xb[j + 1u], (float)qs[j + 1u], bsum);
-            bsum = fma(xb[j + 2u], (float)qs[j + 2u], bsum);
-            bsum = fma(xb[j + 3u], (float)qs[j + 3u], bsum);
+        device const packed_char4 *q4 = (device const packed_char4 *)wrow[b].qs;
+        float4 wq[8];
+        for (uint g = 0u; g < 8u; g++) {
+            const packed_char4 qv = q4[g];
+            wq[g] = float4((float)qv.x, (float)qv.y, (float)qv.z, (float)qv.w);
         }
-        acc = fma(bsum, d, acc);
+        for (uint t = 0u; t < T; t++) {
+            device const float4 *xb4 = (device const float4 *)(x + uint64_t(t) * args.K + b * 32u);
+            float bsum = 0.0f;
+            for (uint g = 0u; g < 8u; g++) {
+                const float4 xv = xb4[g];
+                const float4 wv = wq[g];
+                bsum = fma(xv.x, wv.x, bsum);
+                bsum = fma(xv.y, wv.y, bsum);
+                bsum = fma(xv.z, wv.z, bsum);
+                bsum = fma(xv.w, wv.w, bsum);
+            }
+            acc[t] = fma(bsum, d, acc[t]);
+        }
     }
-    acc = simd_sum(acc);
-    if (lane == 0u) {
-        y[uint64_t(t) * args.N + n] = acc;
+    for (uint t = 0u; t < T; t++) {
+        float s = simd_sum(acc[t]);
+        if (lane == 0u) {
+            y[uint64_t(t) * args.N + n] =
+                (args.relu_clamp > 0.0f)
+                    ? chonk_relu_sqr_clamp_val(s, args.relu_clamp)
+                    : s;
+        }
     }
 }
 
@@ -523,10 +628,15 @@ kernel void chonk_ops_linear_q8_0_gemm(
         if (gn < args.N) {
             device const chonk_block_q8_0 *blk =
                 (device const chonk_block_q8_0 *)(W + (uint64_t(gn) * nblk + b) * 34u);
-            const half dh = as_type<half>(blk->d);
-            device const int8_t *qs = blk->qs + hhalf;
-            for (uint j = 0u; j < 16u; j++) {
-                sB[(hhalf + j) * BN + rn] = half((float)qs[j] * float(dh));
+            const float df = float(as_type<half>(blk->d));
+            device const packed_char4 *q4 = (device const packed_char4 *)(blk->qs + hhalf);
+            for (uint g = 0u; g < 4u; g++) {
+                const packed_char4 qv = q4[g];
+                const uint base_k = hhalf + g * 4u;
+                sB[(base_k + 0u) * BN + rn] = half((float)qv.x * df);
+                sB[(base_k + 1u) * BN + rn] = half((float)qv.y * df);
+                sB[(base_k + 2u) * BN + rn] = half((float)qv.z * df);
+                sB[(base_k + 3u) * BN + rn] = half((float)qv.w * df);
             }
         } else {
             for (uint j = 0u; j < 16u; j++) {
@@ -553,13 +663,17 @@ kernel void chonk_ops_linear_q8_0_gemm(
         const uint gm = m0 + r;
         const uint gn = n0 + c;
         if (gm < args.T && gn < args.N) {
-            y[uint64_t(gm) * args.N + gn] = sC[i];
+            float v = sC[i];
+            y[uint64_t(gm) * args.N + gn] =
+                (args.relu_clamp > 0.0f)
+                    ? chonk_relu_sqr_clamp_val(v, args.relu_clamp)
+                    : v;
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// 8) chonk_ops_linear_f32 — SIMD-cooperative FP32 GEMV.
+// 8) chonk_ops_linear_f32 — SIMD-cooperative FP32 GEMV (T==1 or T>8).
 //    4 simdgroups per TG, 1 output row per simdgroup. Grid (ceil(N/4), T, 1).
 // ---------------------------------------------------------------------------
 
@@ -586,6 +700,42 @@ kernel void chonk_ops_linear_f32(
     acc = simd_sum(acc);
     if (lane == 0u) {
         y[uint64_t(t) * args.N + n] = acc;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8b) chonk_ops_linear_f32_batch — Weight-reuse FP32 GEMV for 2 <= T <= 8
+//     (ffn_gate_inp & idx_proj in MTP verify / B=2..4 decode).
+//     Exact same k=lane; k+=32 fma order => bit-identical to linear_f32.
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_linear_f32_batch(
+        device const float         *x    [[buffer(0)]], // [T, K] fp32
+        device const float         *W    [[buffer(1)]], // [N, K] fp32
+        device float               *y    [[buffer(2)]], // [T, N] fp32
+        constant chonk_args_linear &args [[buffer(3)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint n = tgid.x * 4u + sg;
+    if (n >= args.N) return;
+    const uint T = args.T; // <= 8
+
+    const uint lane = tid & 31u;
+    device const float *wrow = W + uint64_t(n) * args.K;
+
+    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    for (uint k = lane; k < args.K; k += 32u) {
+        const float wv = wrow[k];
+        for (uint t = 0u; t < T; t++) {
+            acc[t] = fma(x[uint64_t(t) * args.K + k], wv, acc[t]);
+        }
+    }
+    for (uint t = 0u; t < T; t++) {
+        float s = simd_sum(acc[t]);
+        if (lane == 0u) {
+            y[uint64_t(t) * args.N + n] = s;
+        }
     }
 }
 
@@ -747,13 +897,21 @@ kernel void chonk_ops_moe_mxfp4_up(
     float acc = 0.0f;
     for (uint b = lane; b < nblk; b += 32u) {
         const float d = chonk_e8m0_to_f32_half(wrow[b].e);
-        device const float *xb = xrow + b * 32u;
-        device const uint8_t *qs = wrow[b].qs;
+        device const float4       *xb4 = (device const float4 *)(xrow + b * 32u);
+        device const packed_uchar4 *q4 = (device const packed_uchar4 *)wrow[b].qs;
         float bsum = 0.0f;
-        for (uint jj = 0u; jj < 16u; jj++) {
-            const uint8_t q = qs[jj];
-            bsum = fma(xb[jj],       (float)kvalues_fp4[q & 0x0Fu], bsum);
-            bsum = fma(xb[jj + 16u], (float)kvalues_fp4[q >> 4],    bsum);
+        for (uint g = 0u; g < 4u; g++) {
+            const packed_uchar4 qv = q4[g];
+            const float4 xlo = xb4[g];
+            const float4 xhi = xb4[g + 4u];
+            bsum = fma(xlo.x, (float)kvalues_fp4[qv.x & 0x0Fu], bsum);
+            bsum = fma(xhi.x, (float)kvalues_fp4[qv.x >> 4],    bsum);
+            bsum = fma(xlo.y, (float)kvalues_fp4[qv.y & 0x0Fu], bsum);
+            bsum = fma(xhi.y, (float)kvalues_fp4[qv.y >> 4],    bsum);
+            bsum = fma(xlo.z, (float)kvalues_fp4[qv.z & 0x0Fu], bsum);
+            bsum = fma(xhi.z, (float)kvalues_fp4[qv.z >> 4],    bsum);
+            bsum = fma(xlo.w, (float)kvalues_fp4[qv.w & 0x0Fu], bsum);
+            bsum = fma(xhi.w, (float)kvalues_fp4[qv.w >> 4],    bsum);
         }
         acc = fma(bsum, d, acc);
     }
@@ -799,13 +957,21 @@ kernel void chonk_ops_moe_mxfp4_down_acc(
         float dot = 0.0f;
         for (uint b = lane; b < nblk; b += 32u) {
             const float sc = chonk_e8m0_to_f32_half(wrow[b].e);
-            device const float *mb = mrow + b * 32u;
-            device const uint8_t *qs = wrow[b].qs;
+            device const float4       *mb4 = (device const float4 *)(mrow + b * 32u);
+            device const packed_uchar4 *q4 = (device const packed_uchar4 *)wrow[b].qs;
             float bsum = 0.0f;
-            for (uint jj = 0u; jj < 16u; jj++) {
-                const uint8_t q = qs[jj];
-                bsum = fma(mb[jj],       (float)kvalues_fp4[q & 0x0Fu], bsum);
-                bsum = fma(mb[jj + 16u], (float)kvalues_fp4[q >> 4],    bsum);
+            for (uint g = 0u; g < 4u; g++) {
+                const packed_uchar4 qv = q4[g];
+                const float4 mlo = mb4[g];
+                const float4 mhi = mb4[g + 4u];
+                bsum = fma(mlo.x, (float)kvalues_fp4[qv.x & 0x0Fu], bsum);
+                bsum = fma(mhi.x, (float)kvalues_fp4[qv.x >> 4],    bsum);
+                bsum = fma(mlo.y, (float)kvalues_fp4[qv.y & 0x0Fu], bsum);
+                bsum = fma(mhi.y, (float)kvalues_fp4[qv.y >> 4],    bsum);
+                bsum = fma(mlo.z, (float)kvalues_fp4[qv.z & 0x0Fu], bsum);
+                bsum = fma(mhi.z, (float)kvalues_fp4[qv.z >> 4],    bsum);
+                bsum = fma(mlo.w, (float)kvalues_fp4[qv.w & 0x0Fu], bsum);
+                bsum = fma(mhi.w, (float)kvalues_fp4[qv.w >> 4],    bsum);
             }
             dot = fma(bsum, sc, dot);
         }
@@ -1397,19 +1563,33 @@ kernel void chonk_ops_moe_mxfp4_up_grouped(
         }
         for (uint b = lane; b < nblk; b += 32u) {
             const float d = chonk_e8m0_to_f32_half(wrow[b].e);
-            device const uint8_t *qs = wrow[b].qs;
-            float wlo[16], whi[16];
-            for (uint jj = 0u; jj < 16u; jj++) {
-                const uint8_t q = qs[jj];
-                wlo[jj] = (float)kvalues_fp4[q & 0x0Fu];
-                whi[jj] = (float)kvalues_fp4[q >> 4];
+            device const packed_uchar4 *q4 = (device const packed_uchar4 *)wrow[b].qs;
+            float4 wlo[4], whi[4];
+            for (uint g = 0u; g < 4u; g++) {
+                const packed_uchar4 qv = q4[g];
+                wlo[g] = float4((float)kvalues_fp4[qv.x & 0x0Fu],
+                                (float)kvalues_fp4[qv.y & 0x0Fu],
+                                (float)kvalues_fp4[qv.z & 0x0Fu],
+                                (float)kvalues_fp4[qv.w & 0x0Fu]);
+                whi[g] = float4((float)kvalues_fp4[qv.x >> 4],
+                                (float)kvalues_fp4[qv.y >> 4],
+                                (float)kvalues_fp4[qv.z >> 4],
+                                (float)kvalues_fp4[qv.w >> 4]);
             }
             for (uint c = 0u; c < nb; c++) {
-                device const float *xb = x_lat + uint64_t(ts[c]) * args.D_lat + b * 32u;
+                device const float4 *xb4 = (device const float4 *)(x_lat + uint64_t(ts[c]) * args.D_lat + b * 32u);
                 float bsum = 0.0f;
-                for (uint jj = 0u; jj < 16u; jj++) {
-                    bsum = fma(xb[jj],       wlo[jj], bsum);
-                    bsum = fma(xb[jj + 16u], whi[jj], bsum);
+                for (uint g = 0u; g < 4u; g++) {
+                    const float4 xlo = xb4[g];
+                    const float4 xhi = xb4[g + 4u];
+                    bsum = fma(xlo.x, wlo[g].x, bsum);
+                    bsum = fma(xhi.x, whi[g].x, bsum);
+                    bsum = fma(xlo.y, wlo[g].y, bsum);
+                    bsum = fma(xhi.y, whi[g].y, bsum);
+                    bsum = fma(xlo.z, wlo[g].z, bsum);
+                    bsum = fma(xhi.z, whi[g].z, bsum);
+                    bsum = fma(xlo.w, wlo[g].w, bsum);
+                    bsum = fma(xhi.w, whi[g].w, bsum);
                 }
                 acc[c] = fma(bsum, d, acc[c]);
             }
@@ -1466,19 +1646,33 @@ kernel void chonk_ops_moe_mxfp4_down_grouped(
         }
         for (uint b = lane; b < nblk; b += 32u) {
             const float sc = chonk_e8m0_to_f32_half(wrow[b].e);
-            device const uint8_t *qs = wrow[b].qs;
-            float wlo[16], whi[16];
-            for (uint jj = 0u; jj < 16u; jj++) {
-                const uint8_t q = qs[jj];
-                wlo[jj] = (float)kvalues_fp4[q & 0x0Fu];
-                whi[jj] = (float)kvalues_fp4[q >> 4];
+            device const packed_uchar4 *q4 = (device const packed_uchar4 *)wrow[b].qs;
+            float4 wlo[4], whi[4];
+            for (uint g = 0u; g < 4u; g++) {
+                const packed_uchar4 qv = q4[g];
+                wlo[g] = float4((float)kvalues_fp4[qv.x & 0x0Fu],
+                                (float)kvalues_fp4[qv.y & 0x0Fu],
+                                (float)kvalues_fp4[qv.z & 0x0Fu],
+                                (float)kvalues_fp4[qv.w & 0x0Fu]);
+                whi[g] = float4((float)kvalues_fp4[qv.x >> 4],
+                                (float)kvalues_fp4[qv.y >> 4],
+                                (float)kvalues_fp4[qv.z >> 4],
+                                (float)kvalues_fp4[qv.w >> 4]);
             }
             for (uint c = 0u; c < nb; c++) {
-                device const float *mb = mid + uint64_t(tjs[c]) * args.D_ff + b * 32u;
+                device const float4 *mb4 = (device const float4 *)(mid + uint64_t(tjs[c]) * args.D_ff + b * 32u);
                 float bsum = 0.0f;
-                for (uint jj = 0u; jj < 16u; jj++) {
-                    bsum = fma(mb[jj],       wlo[jj], bsum);
-                    bsum = fma(mb[jj + 16u], whi[jj], bsum);
+                for (uint g = 0u; g < 4u; g++) {
+                    const float4 mlo = mb4[g];
+                    const float4 mhi = mb4[g + 4u];
+                    bsum = fma(mlo.x, wlo[g].x, bsum);
+                    bsum = fma(mhi.x, whi[g].x, bsum);
+                    bsum = fma(mlo.y, wlo[g].y, bsum);
+                    bsum = fma(mhi.y, whi[g].y, bsum);
+                    bsum = fma(mlo.z, wlo[g].z, bsum);
+                    bsum = fma(mhi.z, whi[g].z, bsum);
+                    bsum = fma(mlo.w, wlo[g].w, bsum);
+                    bsum = fma(mhi.w, whi[g].w, bsum);
                 }
                 acc[c] = fma(bsum, sc, acc[c]);
             }

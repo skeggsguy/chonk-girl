@@ -446,6 +446,7 @@ bool chonk_metal_dispatch_sync(chonk_metal_ctx           *ctx,
 struct chonk_metal_cmd {
     id<MTLCommandBuffer>         cb;
     id<MTLComputeCommandEncoder> enc;
+    bool                         concurrent;
     bool                         committed;
     bool                         error;
 };
@@ -467,6 +468,7 @@ chonk_metal_cmd *chonk_metal_cmd_begin(chonk_metal_ctx *ctx, bool concurrent) {
         }
         out->cb = cb;
         out->enc = enc;
+        out->concurrent = concurrent;
         return out;
     }
 }
@@ -498,7 +500,7 @@ bool chonk_metal_cmd_dispatch(chonk_metal_cmd           *cmd,
 }
 
 void chonk_metal_cmd_barrier(chonk_metal_cmd *cmd) {
-    if (!cmd || !cmd->enc || cmd->committed) return;
+    if (!cmd || !cmd->enc || cmd->committed || !cmd->concurrent) return;
     [cmd->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
