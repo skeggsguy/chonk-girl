@@ -36,6 +36,12 @@ enum {
     K_INDEXER_SCORE,
     K_INDEXER_TOPK,
     K_MQA_ATTN,
+    K_MOE_MXFP4_UP_GRP,
+    K_MOE_MXFP4_DOWN_GRP,
+    K_MOE_WEIGHTED_RED,
+    K_KV_STORE_Q8_PAGED,
+    K_INDEXER_SCORE_PAGED,
+    K_MQA_ATTN_PAGED,
     K_COUNT
 };
 
@@ -61,6 +67,12 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_indexer_score",
     "chonk_ops_indexer_topk",
     "chonk_ops_mqa_attn",
+    "chonk_ops_moe_mxfp4_up_grouped",
+    "chonk_ops_moe_mxfp4_down_grouped",
+    "chonk_ops_moe_weighted_reduce",
+    "chonk_ops_kv_store_q8_paged",
+    "chonk_ops_indexer_score_paged",
+    "chonk_ops_mqa_attn_paged",
 };
 
 struct chonk_ops_ctx {
@@ -408,4 +420,141 @@ bool chonk_ops_mqa_attn(chonk_ops_ctx       *ops,
     };
     const chonk_metal_buf_arg_t bufs[5] = { q, k_q8, v_q8, topk_ids, out };
     return dispatch(ops, K_MQA_ATTN, cmd, bufs, 5, &args, sizeof(args), H_q, T);
+}
+
+/* ------------------------------------------------------------------ */
+/* Step 3 Wave 3B: Grouped prefill MXFP4 MoE + Paged Lazy-Slab KV.     */
+/* ------------------------------------------------------------------ */
+
+#include <string.h>
+
+bool chonk_ops_moe_mxfp4_up_grouped(chonk_ops_ctx        *ops,
+                                    chonk_metal_cmd       *cmd,
+                                    chonk_metal_buf_arg_t  x_lat,
+                                    chonk_metal_buf_arg_t  pool_buf,
+                                    chonk_metal_buf_arg_t  expert_byte_offsets,
+                                    chonk_metal_buf_arg_t  grp_exp_id,
+                                    chonk_metal_buf_arg_t  grp_start,
+                                    chonk_metal_buf_arg_t  grp_count,
+                                    chonk_metal_buf_arg_t  grp_pairs,
+                                    chonk_metal_buf_arg_t  out_mid,
+                                    uint32_t n_active, uint32_t k,
+                                    uint32_t D_lat, uint32_t D_ff,
+                                    float relu_clamp) {
+    if (n_active == 0) return true;
+    chonk_args_moe_grp_t args = { k, D_lat, D_ff, relu_clamp };
+    const chonk_metal_buf_arg_t bufs[8] = {
+        x_lat, pool_buf, expert_byte_offsets,
+        grp_exp_id, grp_start, grp_count, grp_pairs, out_mid
+    };
+    return dispatch(ops, K_MOE_MXFP4_UP_GRP, cmd, bufs, 8, &args, sizeof(args),
+                    (D_ff + 3u) / 4u, n_active);
+}
+
+bool chonk_ops_moe_mxfp4_down_grouped(chonk_ops_ctx        *ops,
+                                      chonk_metal_cmd       *cmd,
+                                      chonk_metal_buf_arg_t  mid,
+                                      chonk_metal_buf_arg_t  pool_buf,
+                                      chonk_metal_buf_arg_t  expert_byte_offsets,
+                                      chonk_metal_buf_arg_t  grp_exp_id,
+                                      chonk_metal_buf_arg_t  grp_start,
+                                      chonk_metal_buf_arg_t  grp_count,
+                                      chonk_metal_buf_arg_t  grp_pairs,
+                                      chonk_metal_buf_arg_t  out_pair_lat,
+                                      uint32_t n_active, uint32_t k,
+                                      uint32_t D_lat, uint32_t D_ff,
+                                      uint32_t up_bytes) {
+    if (n_active == 0) return true;
+    float up_bits = 0.0f;
+    memcpy(&up_bits, &up_bytes, sizeof(up_bits));
+    chonk_args_moe_grp_t args = { k, D_lat, D_ff, up_bits };
+    const chonk_metal_buf_arg_t bufs[8] = {
+        mid, pool_buf, expert_byte_offsets,
+        grp_exp_id, grp_start, grp_count, grp_pairs, out_pair_lat
+    };
+    return dispatch(ops, K_MOE_MXFP4_DOWN_GRP, cmd, bufs, 8, &args, sizeof(args),
+                    (D_lat + 3u) / 4u, n_active);
+}
+
+bool chonk_ops_moe_weighted_reduce(chonk_ops_ctx        *ops,
+                                   chonk_metal_cmd       *cmd,
+                                   chonk_metal_buf_arg_t  pair_lat,
+                                   chonk_metal_buf_arg_t  topk_w,
+                                   chonk_metal_buf_arg_t  out_lat,
+                                   uint32_t T, uint32_t k, uint32_t D_lat) {
+    chonk_args_moe_red_t args = { T, k, D_lat, 0 };
+    const chonk_metal_buf_arg_t bufs[3] = { pair_lat, topk_w, out_lat };
+    return dispatch(ops, K_MOE_WEIGHTED_RED, cmd, bufs, 3, &args, sizeof(args),
+                    GRID_DIV(D_lat), T);
+}
+
+bool chonk_ops_kv_store_q8_paged(chonk_ops_ctx        *ops,
+                                 chonk_metal_cmd       *cmd,
+                                 chonk_metal_buf_arg_t  k,
+                                 chonk_metal_buf_arg_t  v,
+                                 chonk_metal_buf_arg_t  k_idx,
+                                 chonk_metal_buf_arg_t  slab_ptrs,
+                                 chonk_metal_buf_arg_t  page_table,
+                                 uint64_t k_layer_off, uint64_t v_layer_off,
+                                 uint64_t idx_layer_off,
+                                 uint32_t pos0, uint32_t T,
+                                 uint32_t D_kv, uint32_t D_idx) {
+    chonk_args_kv_paged_t args = {
+        k_layer_off, v_layer_off, idx_layer_off, pos0, T, D_kv, D_idx
+    };
+    const chonk_metal_buf_arg_t bufs[5] = { k, v, k_idx, slab_ptrs, page_table };
+    const uint32_t total_blocks = (D_kv / 32u) * 2u + (D_idx / 32u);
+    return dispatch(ops, K_KV_STORE_Q8_PAGED, cmd, bufs, 5, &args, sizeof(args),
+                    GRID_DIV(total_blocks), T);
+}
+
+bool chonk_ops_lightning_indexer_paged(chonk_ops_ctx        *ops,
+                                       chonk_metal_cmd       *cmd,
+                                       chonk_metal_buf_arg_t  q_idx,
+                                       chonk_metal_buf_arg_t  slab_ptrs,
+                                       chonk_metal_buf_arg_t  page_table,
+                                       chonk_metal_buf_arg_t  w_idx,
+                                       chonk_metal_buf_arg_t  scores_scratch,
+                                       chonk_metal_buf_arg_t  out_topk,
+                                       uint64_t idx_layer_off,
+                                       uint32_t pos0, uint32_t T, uint32_t n_kv,
+                                       uint32_t H_idx, uint32_t D_idx,
+                                       uint32_t topk) {
+    chonk_args_idx_paged_t sargs = {
+        idx_layer_off, pos0, T, n_kv, H_idx, D_idx, topk,
+        1.0f / sqrtf((float)(H_idx * D_idx)), 0u
+    };
+    const chonk_metal_buf_arg_t sbufs[5] = {
+        q_idx, slab_ptrs, page_table, w_idx, scores_scratch
+    };
+    if (!dispatch(ops, K_INDEXER_SCORE_PAGED, cmd, sbufs, 5, &sargs, sizeof(sargs),
+                  GRID_DIV(n_kv), T)) {
+        return false;
+    }
+    chonk_metal_cmd_barrier(cmd);
+    chonk_args_indexer_t targs = {
+        pos0, T, n_kv, H_idx, D_idx, topk,
+        1.0f / sqrtf((float)(H_idx * D_idx)), 0u
+    };
+    const chonk_metal_buf_arg_t tbufs[2] = { scores_scratch, out_topk };
+    return dispatch(ops, K_INDEXER_TOPK, cmd, tbufs, 2, &targs, sizeof(targs), T, 1);
+}
+
+bool chonk_ops_mqa_attn_paged(chonk_ops_ctx        *ops,
+                              chonk_metal_cmd       *cmd,
+                              chonk_metal_buf_arg_t  q,
+                              chonk_metal_buf_arg_t  slab_ptrs,
+                              chonk_metal_buf_arg_t  page_table,
+                              chonk_metal_buf_arg_t  topk_ids,
+                              chonk_metal_buf_arg_t  out,
+                              uint64_t k_layer_off, uint64_t v_layer_off,
+                              uint32_t pos0, uint32_t T, uint32_t n_kv,
+                              uint32_t H_q, uint32_t D_kv,
+                              uint32_t topk, uint32_t use_topk) {
+    chonk_args_mqa_paged_t args = {
+        k_layer_off, v_layer_off, pos0, T, n_kv, H_q, D_kv, topk, use_topk,
+        1.0f / sqrtf((float)D_kv)
+    };
+    const chonk_metal_buf_arg_t bufs[5] = { q, slab_ptrs, page_table, topk_ids, out };
+    return dispatch(ops, K_MQA_ATTN_PAGED, cmd, bufs, 5, &args, sizeof(args), H_q, T);
 }

@@ -460,6 +460,162 @@ bool chonk_ops_mqa_attn(chonk_ops_ctx        *ops,
                         uint32_t               topk,
                         uint32_t               use_topk);
 
+/* Grouped prefill MXFP4 MoE (T > 16): reads each active expert ONCE per
+ * micro-batch of up to 8 tokens instead of once per (token, slot). */
+typedef struct chonk_args_moe_grp {
+    uint32_t k;
+    uint32_t D_lat;
+    uint32_t D_ff;
+    float    relu_clamp; /* up_grouped: relu_clamp; down_grouped: as_uint up_bytes */
+} chonk_args_moe_grp_t;
+
+_Static_assert(sizeof(chonk_args_moe_grp_t) == 16,
+               "chonk_args_moe_grp_t must be 16 bytes (host/MSL layout lock)");
+
+typedef struct chonk_args_moe_red {
+    uint32_t T;
+    uint32_t k;
+    uint32_t D_lat;
+    uint32_t _pad;
+} chonk_args_moe_red_t;
+
+_Static_assert(sizeof(chonk_args_moe_red_t) == 16,
+               "chonk_args_moe_red_t must be 16 bytes (host/MSL layout lock)");
+
+/* Paged lazy-slab KV geometry (CHONK_KV_PAGE_TOKENS=64, SLAB_PAGES=1024). */
+typedef struct chonk_args_kv_paged {
+    uint64_t k_layer_off;
+    uint64_t v_layer_off;
+    uint64_t idx_layer_off;
+    uint32_t pos0;
+    uint32_t T;
+    uint32_t D_kv;
+    uint32_t D_idx;
+} chonk_args_kv_paged_t;
+
+_Static_assert(sizeof(chonk_args_kv_paged_t) == 40,
+               "chonk_args_kv_paged_t must be 40 bytes (host/MSL layout lock)");
+
+typedef struct chonk_args_idx_paged {
+    uint64_t idx_layer_off;
+    uint32_t pos0;
+    uint32_t T;
+    uint32_t n_kv;
+    uint32_t H_idx;
+    uint32_t D_idx;
+    uint32_t topk;
+    float    w_scale;
+    uint32_t _pad;
+} chonk_args_idx_paged_t;
+
+_Static_assert(sizeof(chonk_args_idx_paged_t) == 40,
+               "chonk_args_idx_paged_t must be 40 bytes (host/MSL layout lock)");
+
+typedef struct chonk_args_mqa_paged {
+    uint64_t k_layer_off;
+    uint64_t v_layer_off;
+    uint32_t pos0;
+    uint32_t T;
+    uint32_t n_kv;
+    uint32_t H_q;
+    uint32_t D_kv;
+    uint32_t topk;
+    uint32_t use_topk;
+    float    scale;
+} chonk_args_mqa_paged_t;
+
+_Static_assert(sizeof(chonk_args_mqa_paged_t) == 48,
+               "chonk_args_mqa_paged_t must be 48 bytes (host/MSL layout lock)");
+
+bool chonk_ops_moe_mxfp4_up_grouped(chonk_ops_ctx        *ops,
+                                    chonk_metal_cmd       *cmd,
+                                    chonk_metal_buf_arg_t  x_lat,
+                                    chonk_metal_buf_arg_t  pool_buf,
+                                    chonk_metal_buf_arg_t  expert_byte_offsets,
+                                    chonk_metal_buf_arg_t  grp_exp_id,
+                                    chonk_metal_buf_arg_t  grp_start,
+                                    chonk_metal_buf_arg_t  grp_count,
+                                    chonk_metal_buf_arg_t  grp_pairs,
+                                    chonk_metal_buf_arg_t  out_mid,
+                                    uint32_t               n_active,
+                                    uint32_t               k,
+                                    uint32_t               D_lat,
+                                    uint32_t               D_ff,
+                                    float                  relu_clamp);
+
+bool chonk_ops_moe_mxfp4_down_grouped(chonk_ops_ctx        *ops,
+                                      chonk_metal_cmd       *cmd,
+                                      chonk_metal_buf_arg_t  mid,
+                                      chonk_metal_buf_arg_t  pool_buf,
+                                      chonk_metal_buf_arg_t  expert_byte_offsets,
+                                      chonk_metal_buf_arg_t  grp_exp_id,
+                                      chonk_metal_buf_arg_t  grp_start,
+                                      chonk_metal_buf_arg_t  grp_count,
+                                      chonk_metal_buf_arg_t  grp_pairs,
+                                      chonk_metal_buf_arg_t  out_pair_lat,
+                                      uint32_t               n_active,
+                                      uint32_t               k,
+                                      uint32_t               D_lat,
+                                      uint32_t               D_ff,
+                                      uint32_t               up_bytes);
+
+bool chonk_ops_moe_weighted_reduce(chonk_ops_ctx        *ops,
+                                   chonk_metal_cmd       *cmd,
+                                   chonk_metal_buf_arg_t  pair_lat,
+                                   chonk_metal_buf_arg_t  topk_w,
+                                   chonk_metal_buf_arg_t  out_lat,
+                                   uint32_t               T,
+                                   uint32_t               k,
+                                   uint32_t               D_lat);
+
+bool chonk_ops_kv_store_q8_paged(chonk_ops_ctx        *ops,
+                                 chonk_metal_cmd       *cmd,
+                                 chonk_metal_buf_arg_t  k,
+                                 chonk_metal_buf_arg_t  v,
+                                 chonk_metal_buf_arg_t  k_idx,
+                                 chonk_metal_buf_arg_t  slab_ptrs,
+                                 chonk_metal_buf_arg_t  page_table,
+                                 uint64_t               k_layer_off,
+                                 uint64_t               v_layer_off,
+                                 uint64_t               idx_layer_off,
+                                 uint32_t               pos0,
+                                 uint32_t               T,
+                                 uint32_t               D_kv,
+                                 uint32_t               D_idx);
+
+bool chonk_ops_lightning_indexer_paged(chonk_ops_ctx        *ops,
+                                       chonk_metal_cmd       *cmd,
+                                       chonk_metal_buf_arg_t  q_idx,
+                                       chonk_metal_buf_arg_t  slab_ptrs,
+                                       chonk_metal_buf_arg_t  page_table,
+                                       chonk_metal_buf_arg_t  w_idx,
+                                       chonk_metal_buf_arg_t  scores_scratch,
+                                       chonk_metal_buf_arg_t  out_topk,
+                                       uint64_t               idx_layer_off,
+                                       uint32_t               pos0,
+                                       uint32_t               T,
+                                       uint32_t               n_kv,
+                                       uint32_t               H_idx,
+                                       uint32_t               D_idx,
+                                       uint32_t               topk);
+
+bool chonk_ops_mqa_attn_paged(chonk_ops_ctx        *ops,
+                              chonk_metal_cmd       *cmd,
+                              chonk_metal_buf_arg_t  q,
+                              chonk_metal_buf_arg_t  slab_ptrs,
+                              chonk_metal_buf_arg_t  page_table,
+                              chonk_metal_buf_arg_t  topk_ids,
+                              chonk_metal_buf_arg_t  out,
+                              uint64_t               k_layer_off,
+                              uint64_t               v_layer_off,
+                              uint32_t               pos0,
+                              uint32_t               T,
+                              uint32_t               n_kv,
+                              uint32_t               H_q,
+                              uint32_t               D_kv,
+                              uint32_t               topk,
+                              uint32_t               use_topk);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1316,3 +1316,362 @@ kernel void chonk_ops_mqa_attn(
         orow[d] = oreg[ri++] * inv_l;
     }
 }
+
+// ===========================================================================
+// Step 3 Wave 3B: Grouped Prefill MXFP4 MoE + Paged Lazy-Slab KV Kernels
+// ===========================================================================
+
+struct chonk_args_moe_grp {
+    uint32_t k, D_lat, D_ff;
+    float    relu_clamp;
+};
+static_assert(sizeof(chonk_args_moe_grp) == 16, "chonk_args_moe_grp == 16 B");
+
+struct chonk_args_moe_red {
+    uint32_t T, k, D_lat, _pad;
+};
+static_assert(sizeof(chonk_args_moe_red) == 16, "chonk_args_moe_red == 16 B");
+
+struct chonk_args_kv_paged {
+    uint64_t k_layer_off;
+    uint64_t v_layer_off;
+    uint64_t idx_layer_off;
+    uint32_t pos0, T, D_kv, D_idx;
+};
+static_assert(sizeof(chonk_args_kv_paged) == 40, "chonk_args_kv_paged == 40 B");
+
+struct chonk_args_idx_paged {
+    uint64_t idx_layer_off;
+    uint32_t pos0, T, n_kv, H_idx, D_idx, topk;
+    float    w_scale;
+    uint32_t _pad;
+};
+static_assert(sizeof(chonk_args_idx_paged) == 40, "chonk_args_idx_paged == 40 B");
+
+struct chonk_args_mqa_paged {
+    uint64_t k_layer_off;
+    uint64_t v_layer_off;
+    uint32_t pos0, T, n_kv, H_q, D_kv, topk, use_topk;
+    float    scale;
+};
+static_assert(sizeof(chonk_args_mqa_paged) == 48, "chonk_args_mqa_paged == 48 B");
+
+// 20) chonk_ops_moe_mxfp4_up_grouped — reads each active expert's MXFP4 W_up
+//     ONCE per micro-batch of up to 8 tokens that routed to it.
+//     Grid (ceil(D_ff/4), n_active, 1), TG (128, 1, 1).
+kernel void chonk_ops_moe_mxfp4_up_grouped(
+        device const float          *x_lat     [[buffer(0)]],
+        device const uint8_t        *pool      [[buffer(1)]],
+        device const uint64_t       *offs      [[buffer(2)]],
+        device const uint32_t       *grp_exp   [[buffer(3)]],
+        device const uint32_t       *grp_start [[buffer(4)]],
+        device const uint32_t       *grp_count [[buffer(5)]],
+        device const uint32_t       *grp_pairs [[buffer(6)]], // (t << 4) | j
+        device float                *out_mid   [[buffer(7)]], // [T, k, D_ff]
+        constant chonk_args_moe_grp &args      [[buffer(8)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint f = tgid.x * 4u + sg;
+    if (f >= args.D_ff) return;
+    const uint a = tgid.y;
+    const uint e = grp_exp[a];
+    const uint64_t base = offs[e];
+    if (base == ~uint64_t(0)) return;
+
+    const uint start = grp_start[a];
+    const uint count = grp_count[a];
+    const uint lane  = tid & 31u;
+    const uint nblk  = args.D_lat / 32u;
+    device const chonk_block_mxfp4 *wrow =
+        (device const chonk_block_mxfp4 *)(pool + base + uint64_t(f) * nblk * 17u);
+
+    for (uint off = 0u; off < count; off += 8u) {
+        const uint nb = min(8u, count - off);
+        uint32_t ts[8], js[8];
+        float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        for (uint c = 0u; c < nb; c++) {
+            uint32_t p = grp_pairs[start + off + c];
+            ts[c] = p >> 4;
+            js[c] = p & 15u;
+        }
+        for (uint b = lane; b < nblk; b += 32u) {
+            const float d = chonk_e8m0_to_f32_half(wrow[b].e);
+            device const uint8_t *qs = wrow[b].qs;
+            float wlo[16], whi[16];
+            for (uint jj = 0u; jj < 16u; jj++) {
+                const uint8_t q = qs[jj];
+                wlo[jj] = (float)kvalues_fp4[q & 0x0Fu];
+                whi[jj] = (float)kvalues_fp4[q >> 4];
+            }
+            for (uint c = 0u; c < nb; c++) {
+                device const float *xb = x_lat + uint64_t(ts[c]) * args.D_lat + b * 32u;
+                float bsum = 0.0f;
+                for (uint jj = 0u; jj < 16u; jj++) {
+                    bsum = fma(xb[jj],       wlo[jj], bsum);
+                    bsum = fma(xb[jj + 16u], whi[jj], bsum);
+                }
+                acc[c] = fma(bsum, d, acc[c]);
+            }
+        }
+        for (uint c = 0u; c < nb; c++) {
+            float s = simd_sum(acc[c]);
+            if (lane == 0u) {
+                out_mid[(uint64_t(ts[c]) * args.k + js[c]) * args.D_ff + f] =
+                    chonk_relu_sqr_clamp_val(s, args.relu_clamp);
+            }
+        }
+    }
+}
+
+// 21) chonk_ops_moe_mxfp4_down_grouped — reads each active expert's MXFP4
+//     W_down ONCE per micro-batch of up to 8 tokens, writing pair_lat[t, j, d].
+//     Grid (ceil(D_lat/4), n_active, 1), TG (128, 1, 1).
+kernel void chonk_ops_moe_mxfp4_down_grouped(
+        device const float          *mid       [[buffer(0)]], // [T, k, D_ff]
+        device const uint8_t        *pool      [[buffer(1)]],
+        device const uint64_t       *offs      [[buffer(2)]],
+        device const uint32_t       *grp_exp   [[buffer(3)]],
+        device const uint32_t       *grp_start [[buffer(4)]],
+        device const uint32_t       *grp_count [[buffer(5)]],
+        device const uint32_t       *grp_pairs [[buffer(6)]], // (t << 4) | j
+        device float                *pair_lat  [[buffer(7)]], // [T, k, D_lat]
+        constant chonk_args_moe_grp &args      [[buffer(8)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint d = tgid.x * 4u + sg;
+    if (d >= args.D_lat) return;
+    const uint a = tgid.y;
+    const uint e = grp_exp[a];
+    const uint64_t base0 = offs[e];
+    if (base0 == ~uint64_t(0)) return;
+    const uint32_t up_bytes = as_type<uint32_t>(args.relu_clamp);
+    const uint64_t base = base0 + uint64_t(up_bytes);
+
+    const uint start = grp_start[a];
+    const uint count = grp_count[a];
+    const uint lane  = tid & 31u;
+    const uint nblk  = args.D_ff / 32u;
+    device const chonk_block_mxfp4 *wrow =
+        (device const chonk_block_mxfp4 *)(pool + base + uint64_t(d) * nblk * 17u);
+
+    for (uint off = 0u; off < count; off += 8u) {
+        const uint nb = min(8u, count - off);
+        uint32_t tjs[8];
+        float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        for (uint c = 0u; c < nb; c++) {
+            uint32_t p = grp_pairs[start + off + c];
+            tjs[c] = (p >> 4) * args.k + (p & 15u);
+        }
+        for (uint b = lane; b < nblk; b += 32u) {
+            const float sc = chonk_e8m0_to_f32_half(wrow[b].e);
+            device const uint8_t *qs = wrow[b].qs;
+            float wlo[16], whi[16];
+            for (uint jj = 0u; jj < 16u; jj++) {
+                const uint8_t q = qs[jj];
+                wlo[jj] = (float)kvalues_fp4[q & 0x0Fu];
+                whi[jj] = (float)kvalues_fp4[q >> 4];
+            }
+            for (uint c = 0u; c < nb; c++) {
+                device const float *mb = mid + uint64_t(tjs[c]) * args.D_ff + b * 32u;
+                float bsum = 0.0f;
+                for (uint jj = 0u; jj < 16u; jj++) {
+                    bsum = fma(mb[jj],       wlo[jj], bsum);
+                    bsum = fma(mb[jj + 16u], whi[jj], bsum);
+                }
+                acc[c] = fma(bsum, sc, acc[c]);
+            }
+        }
+        for (uint c = 0u; c < nb; c++) {
+            float s = simd_sum(acc[c]);
+            if (lane == 0u) {
+                pair_lat[uint64_t(tjs[c]) * args.D_lat + d] = s;
+            }
+        }
+    }
+}
+
+// 22) chonk_ops_moe_weighted_reduce — fixed j=0..k-1 deterministic sum.
+//     Grid (ceil(D_lat/128), T, 1).
+kernel void chonk_ops_moe_weighted_reduce(
+        device const float          *pair_lat [[buffer(0)]], // [T, k, D_lat]
+        device const float          *wk       [[buffer(1)]], // [T, k]
+        device float                *out_lat  [[buffer(2)]], // [T, D_lat]
+        constant chonk_args_moe_red &args     [[buffer(3)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (d >= args.D_lat || t >= args.T) return;
+    float acc = 0.0f;
+    for (uint j = 0u; j < args.k; j++) {
+        acc = fma(wk[uint64_t(t) * args.k + j],
+                  pair_lat[(uint64_t(t) * args.k + j) * args.D_lat + d], acc);
+    }
+    out_lat[uint64_t(t) * args.D_lat + d] = acc;
+}
+
+// Helper: resolve logical token position -> Q8_0 row pointer inside lazy slab.
+// CHONK_KV_PAGE_TOKENS = 64 (shift 6), CHONK_KV_SLAB_PAGES = 1024 (shift 10).
+static inline device chonk_block_q8_0 *kv_paged_row(
+        device const uint64_t *slab_ptrs,
+        device const uint32_t *page_table,
+        uint64_t layer_off, uint32_t pos, uint32_t row_bytes) {
+    const uint32_t ppage = page_table[pos >> 6];
+    const uint32_t slab  = ppage >> 10;
+    const uint32_t row   = ((ppage & 1023u) << 6) | (pos & 63u);
+    const uint64_t addr  = slab_ptrs[slab] + layer_off + uint64_t(row) * row_bytes;
+    return (device chonk_block_q8_0 *)addr;
+}
+
+// 23) chonk_ops_kv_store_q8_paged — lazy-slab paged Q8_0 K/V/Indexer store.
+kernel void chonk_ops_kv_store_q8_paged(
+        device const float           *k          [[buffer(0)]],
+        device const float           *v          [[buffer(1)]],
+        device const float           *k_idx      [[buffer(2)]],
+        device const uint64_t        *slab_ptrs  [[buffer(3)]],
+        device const uint32_t        *page_table [[buffer(4)]],
+        constant chonk_args_kv_paged &args       [[buffer(5)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint t = gid.y;
+    const uint b = gid.x;
+    const uint nb_kv  = args.D_kv / 32u;
+    const uint nb_idx = args.D_idx / 32u;
+    const uint pos = args.pos0 + t;
+    if (b < nb_kv) {
+        device chonk_block_q8_0 *dst =
+            kv_paged_row(slab_ptrs, page_table, args.k_layer_off, pos, nb_kv * 34u);
+        quant_block_q8_0(k + uint64_t(t) * args.D_kv + b * 32u, dst + b);
+    } else if (b < 2u * nb_kv) {
+        const uint bi = b - nb_kv;
+        device chonk_block_q8_0 *dst =
+            kv_paged_row(slab_ptrs, page_table, args.v_layer_off, pos, nb_kv * 34u);
+        quant_block_q8_0(v + uint64_t(t) * args.D_kv + bi * 32u, dst + bi);
+    } else if (b < 2u * nb_kv + nb_idx) {
+        const uint bi = b - 2u * nb_kv;
+        device chonk_block_q8_0 *dst =
+            kv_paged_row(slab_ptrs, page_table, args.idx_layer_off, pos, nb_idx * 34u);
+        quant_block_q8_0(k_idx + uint64_t(t) * args.D_idx + bi * 32u, dst + bi);
+    }
+}
+
+// 24) chonk_ops_indexer_score_paged — lazy-slab paged lightning indexer score.
+kernel void chonk_ops_indexer_score_paged(
+        device const float            *q_idx      [[buffer(0)]],
+        device const uint64_t         *slab_ptrs  [[buffer(1)]],
+        device const uint32_t         *page_table [[buffer(2)]],
+        device const float            *w_idx      [[buffer(3)]],
+        device float                  *scores     [[buffer(4)]],
+        constant chonk_args_idx_paged &args       [[buffer(5)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint t  = gid.y;
+    const uint ik = gid.x;
+    if (ik >= args.n_kv) return;
+    if (ik > args.pos0 + t) {
+        scores[uint64_t(t) * args.n_kv + ik] = -INFINITY;
+        return;
+    }
+    const uint nb = args.D_idx / 32u;
+    device const chonk_block_q8_0 *krow =
+        kv_paged_row(slab_ptrs, page_table, args.idx_layer_off, ik, nb * 34u);
+    float total = 0.0f;
+    for (uint h = 0; h < args.H_idx; h++) {
+        device const float *qrow =
+            q_idx + (uint64_t(t) * args.H_idx + h) * args.D_idx;
+        float dot = 0.0f;
+        for (uint b = 0; b < nb; b++) {
+            const float d = float(as_type<half>(krow[b].d));
+            float bsum = 0.0f;
+            for (uint j = 0; j < 32u; j++) {
+                bsum = fma(qrow[b * 32u + j], (float)krow[b].qs[j], bsum);
+            }
+            dot = fma(bsum, d, dot);
+        }
+        const float w = w_idx[uint64_t(t) * args.H_idx + h] * args.w_scale;
+        total = fma(max(dot, 0.0f), w, total);
+    }
+    scores[uint64_t(t) * args.n_kv + ik] = total;
+}
+
+// 25) chonk_ops_mqa_attn_paged — lazy-slab paged NoPE Sparse MQA.
+kernel void chonk_ops_mqa_attn_paged(
+        device const float            *q          [[buffer(0)]],
+        device const uint64_t         *slab_ptrs  [[buffer(1)]],
+        device const uint32_t         *page_table [[buffer(2)]],
+        device const int              *topk_ids   [[buffer(3)]],
+        device float                  *out        [[buffer(4)]],
+        constant chonk_args_mqa_paged &args       [[buffer(5)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint h = tgid.x;
+    const uint t = tgid.y;
+    const uint D = args.D_kv;
+    const uint nb = D / 32u;
+    const uint row_bytes = nb * 34u;
+    const uint max_pos = min(args.pos0 + t, args.n_kv - 1u);
+
+    device const float *qrow = q + (uint64_t(t) * args.H_q + h) * D;
+    float qreg[4];
+    float oreg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    uint  nreg = 0u;
+    for (uint d = tid; d < D; d += 128u) {
+        qreg[nreg++] = qrow[d];
+    }
+
+    threadgroup float partial[4];
+    threadgroup float bcast_dot;
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    const uint n_steps = args.use_topk ? args.topk : (max_pos + 1u);
+    device const int *trow = topk_ids + uint64_t(t) * args.topk;
+
+    for (uint step = 0u; step < n_steps; step++) {
+        int ik_i = args.use_topk ? trow[step] : (int)step;
+        if (ik_i < 0 || (uint)ik_i > max_pos) continue;
+        const uint ik = (uint)ik_i;
+
+        device const chonk_block_q8_0 *krow =
+            kv_paged_row(slab_ptrs, page_table, args.k_layer_off, ik, row_bytes);
+        device const chonk_block_q8_0 *vrow =
+            kv_paged_row(slab_ptrs, page_table, args.v_layer_off, ik, row_bytes);
+
+        float dot = 0.0f;
+        uint ri = 0u;
+        for (uint d = tid; d < D; d += 128u) {
+            const uint b = d >> 5;
+            const float kd = float(as_type<half>(krow[b].d));
+            const float kv = (float)krow[b].qs[d & 31u] * kd;
+            dot = fma(qreg[ri++], kv, dot);
+        }
+        dot = simd_sum(dot);
+        if ((tid & 31u) == 0u) partial[sg] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) bcast_dot = (partial[0] + partial[1] + partial[2] + partial[3]) * args.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float score = bcast_dot;
+        const float m_new = max(m, score);
+        const float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+        const float beta  = exp(score - m_new);
+        l = fma(l, alpha, beta);
+        m = m_new;
+
+        ri = 0u;
+        for (uint d = tid; d < D; d += 128u) {
+            const uint b = d >> 5;
+            const float vd = float(as_type<half>(vrow[b].d));
+            const float vv = (float)vrow[b].qs[d & 31u] * vd;
+            oreg[ri] = fma(oreg[ri], alpha, beta * vv);
+            ri++;
+        }
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    device float *orow = out + (uint64_t(t) * args.H_q + h) * D;
+    uint ri = 0u;
+    for (uint d = tid; d < D; d += 128u) {
+        orow[d] = oreg[ri++] * inv_l;
+    }
+}
