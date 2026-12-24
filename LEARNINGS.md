@@ -66,3 +66,22 @@
   1. **OpenCode** (`/v1/chat/completions`, concurrent coding sessions, strict Zod JSON tool schemas, incremental tool-argument streaming, long coding contexts 32K–400K).
   2. **Sidekick** (Anthropic `/v1/messages` API with SSE streaming, `thinking` + `thinking.budget_tokens`, `tool_use`/`tool_result`, prior-turn thinking preservation, `X-Lane: utility`, vision images, accurate `cache_read_input_tokens`).
 
+## Step 2–4 Engineering Log & Empirical Findings
+- **Step 2 (Exact Unfused Parity, `b03d7bf`):** 7/7 Tekken v15 probes exact; 15/15 surgical checkpoints PASS; 65/65 (100%) teacher-forced top-1 exact; 64/64 free-running greedy exact; 0.00 MB swap. Baseline: `48.03 tok/s` warm prefill, `7.31 tok/s` warm decode.
+- **Step 3 (Metal 4 `matmul2d` + Lazy-Slab Paged KV + Aliased Scratch, `d574d1f`):**
+  - `chonk_kv_pool` lazy slabs (340 MiB/slab, 19 slabs = 1.24M tok, `0 slabs` at load) with dynamic KV↔desk RAM lending (`chonk_desk_set_active_slots`).
+  - Aliased scratch arena: `283.2 MiB` @ `ub=1024`, `142.1 MiB` @ `ub=512` (fixed 16 MiB `idx_scores` cap + sub-chunked indexer for 1.2M context).
+  - 1-layer pipelined deferred desk unpin (`57 → 29` host syncs/tok).
+  - Warm base decode: **`26.61 tok/s`** (`3.50× llama.cpp`), warm prefill: **`123.97 tok/s`** (`38.7× llama.cpp`), 0.00 MB swap.
+- **Step 4 (Decode Tuning, Native MTP Layer 40, 1× vs 2× SSD Benchmark, `ffb64ef` + `1d8caef`):**
+  - **Vectorized loads + decode fusions (`ffb64ef`):** `packed_char4`/`packed_uchar4` + `float4`, skip redundant `memoryBarrierWithScope` on `MTLDispatchTypeSerial` encoders, fused `linear_q8_0_act` (`relu_sqr_clamp`) + `add_hc_write_mix`. Base warm decode → **`28.70 tok/s`** (**3.78× `llama.cpp` base `7.6 tok/s`**), warm prefill → **`132.5 tok/s`**.
+  - **MSL register-spill trap (critical A/B lesson):** Dynamic-index local arrays (`float bsum[8]` indexed by runtime `t`) spill to thread-local DRAM on Apple GPU (`-29%` regression: `33.5 → 26.6 tok/s`). Replacing with `template <uint NT>` / `template <uint NB>` (`#pragma unroll`) eliminated spills completely (`verify` dropped `4366 → 2972 ms`).
+  - **Native MTP Layer 40 (`1d8caef`):** Pinned all 512 MXFP4 experts + dense staff (`1.82 GiB` total, reusing trunk `token_embd`/`output.weight` to save `1.60 GiB`) → single command buffer, 0 SSD I/O, **`4.13 ms/draft`**! Zero-replay FP32 GDP snapshot/rollback (`121 MiB` for `K<=4`, `~0.4 ms` rollback).
+    - **128/128 (100%) exact greedy parity** across `K = 1, 2, 3, 4` vs non-MTP base decode (`0.00 MB` swap, `39.45 GiB` total wired = `24.5 GiB` free!).
+    - `K=2, p_min=0.4`: **`35.86 tok/s`** (**`1.25×` base**, **`4.54× llama.cpp` MTP `7.9 tok/s`**), `73.0%` acceptance (`2.05 tok/round`), `132.5 tok/s` warm prefill (**`30.1× llama.cpp` MTP `4.4 tok/s`**).
+  - **1× SSD vs 2× SSD Striping Benchmark (F_NOCACHE, 3,929 cold expert misses = 12.23 GiB):**
+    - 1× TB5 external SSD: `desk_io = 1322.5–1393.6 ms` (`25.55–26.54 tok/s` cold prefill).
+    - 2× (TB5 external + internal NVMe via `--mirror`): `desk_io = 858.7–864.4 ms` (`36.13–36.43 tok/s` cold prefill) → **`1.54×–1.61×` faster SSD streaming (+42.6% cold prefill)**!
+    - Warm steady-state decode (32 GiB desk, 97.7% hit rate): 1× SSD adds only ~3.3 ms/tok, so 1× SSD is completely fine for everyday use, while `--mirror` provides a real `1.6×` streaming boost when desired.
+
+
