@@ -49,6 +49,9 @@ DESK_OBJ    := $(BUILD)/obj/chonk_desk.o
 KV_OBJ      := $(BUILD)/obj/chonk_kv_pool.o
 TOK_OBJ     := $(BUILD)/obj/chonk_tokenizer.o
 SAMPLER_OBJ := $(BUILD)/obj/chonk_sampler.o
+SHELF_OBJ   := $(BUILD)/obj/chonk_shelf.o
+SCHED_OBJ   := $(BUILD)/obj/chonk_scheduler.o
+SCHED_BIN   := $(BUILD)/bin/test_scheduler
 CLI_BIN     := $(BUILD)/bin/chonky-cli
 
 .PHONY: all test
@@ -57,7 +60,7 @@ all: $(LIB_OBJ) $(CLI_BIN)
 
 # Tier 1 tests: build then run (must stay < 256 MiB RAM and exit 0).
 # hw-bench and chonky-cli are BUILT here; only Tier 1 tests run here.
-test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(CLI_BIN)
+test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CLI_BIN)
 	./$(TEST_BIN)
 	./$(TEST_METAL_BIN)
 	./$(SHELF_BIN)
@@ -66,6 +69,7 @@ test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) 
 	./$(KV_BIN)
 	./$(TOK_BIN)
 	./$(OPS_BIN)
+	./$(SCHED_BIN)
 	bash tests/test_gate.sh
 
 $(LIB_OBJ): $(LIB_SRC) $(HEADERS) | $(BUILD)/obj
@@ -126,6 +130,15 @@ $(TOK_OBJ): src/chonk_tokenizer.c src/chonk_tokenizer.h | $(BUILD)/obj
 
 $(SAMPLER_OBJ): src/chonk_sampler.c src/chonk_sampler.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(SHELF_OBJ): src/chonk_shelf.c src/chonk_shelf.h | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(SCHED_OBJ): src/chonk_scheduler.c src/chonk_scheduler.h src/chonk_model.h src/chonk_kv_pool.h src/chonk_shelf.h src/chonk_sampler.h | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(SCHED_BIN): $(SCHED_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) tests/test_scheduler.c | $(BUILD)/bin
+	$(CC) $(CFLAGS) $(SCHED_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) tests/test_scheduler.c -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
 
 $(MODEL_OBJ): src/chonk_model.c src/chonk_model.h src/chonk_ops.h src/chonk_metal.h src/chonk_desk.h src/chonk_gguf.h src/chonk_kv_pool.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@

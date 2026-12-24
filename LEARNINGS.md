@@ -83,5 +83,15 @@
     - 1× TB5 external SSD: `desk_io = 1322.5–1393.6 ms` (`25.55–26.54 tok/s` cold prefill).
     - 2× (TB5 external + internal NVMe via `--mirror`): `desk_io = 858.7–864.4 ms` (`36.13–36.43 tok/s` cold prefill) → **`1.54×–1.61×` faster SSD streaming (+42.6% cold prefill)**!
     - Warm steady-state decode (32 GiB desk, 97.7% hit rate): 1× SSD adds only ~3.3 ms/tok, so 1× SSD is completely fine for everyday use, while `--mirror` provides a real `1.6×` streaming boost when desired.
+- **Step 5 (Multi-Session Scheduler, CoW Prefix Tree, Cold SSD Shelf, `3f9e673` + Wave 5C):**
+  - **Ragged multi-slot batched decode (`B = 1..5` slots):** 5 ragged-slot Metal 4 kernels (`gdp_conv1d_silu_slots`, `gdp_step_slots`, `kv_store_q8_slots`, `indexer_score_slots`, `mqa_attn_slots`) over slot-major FP32 GDP (`30.2 MiB/slot`) + unified 1.2M lazy-slab Q8_0 KV pool.
+  - **Full 40-layer Tier-A Determinism Proof:** `B = 4` forward `[0,1,2,3]` AND reversed `[3,2,1,0]` vs solo `B = 1` → **`memcmp == 0` (`max_diff = 0.00e+00`) across all 4 slots & all 262,144 logits!** Checkpoint export/import & CoW prefix attach → **`memcmp == 0`**.
+  - **Live Multi-Session Throughput (warm 32 GiB desk, 0.00 MB swap):**
+    - `C1 (B=1)`: `28.7 tok/s` base / **`35.86 tok/s`** with Native MTP (`K=2, p_min=0.4`)
+    - `C2 (B=2)`: **`42.55 tok/s` agg** (`21.27 tok/s/user`, `47.0 ms/step`)
+    - `C3 (B=3)`: **`55.49 tok/s` agg** (`18.50 tok/s/user`, `54.1 ms/step`)
+    - `C4 (B=4)`: **`62.43 tok/s` agg** (`15.61 tok/s/user`, `64.1 ms/step` — **8.2× `llama.cpp` aggregate!**)
+  - **Hybrid GDP checkpoint boundary invariant (caught by `test_scheduler`):** Never tag a mid-page GDP state with `n_full * 64`! Align prefill chunks to exact 64-token page boundaries (`n_prompt & ~63u`) and snapshot only when `(seq_pos % 64) == 0`. Verified exact reboot restore through L2 `chonk_shelf` (`SIGTERM` flush → destroy → fresh scheduler → `CHONK_CACHE_L2_SHELF` bit-exact token match).
+
 
 

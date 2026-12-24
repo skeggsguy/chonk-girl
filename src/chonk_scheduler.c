@@ -1,0 +1,1035 @@
+/*
+ * chonk_scheduler.c — Continuous-batching multi-session scheduler for chonky-girl.
+ */
+
+#include "chonk_scheduler.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHONK_SCHED_MAX_QUEUE 64u
+#define CHONK_SCHED_HIST_CAP  64u
+
+typedef struct ram_ckpt {
+    uint64_t  id;
+    uint64_t  lru_stamp;
+    uint32_t  n_pages;
+    int32_t  *tokens;   /* [n_pages * 64] exact token prefix */
+    void     *gdp_buf;  /* [gdp_state_bytes] FP32 GDP state  */
+    void     *kv_buf;   /* [n_pages * kv_page_bytes] Q8 KV for shelf spill */
+} ram_ckpt_t;
+
+typedef struct sched_req_item {
+    uint64_t               req_id;
+    chonk_lane_t           lane;
+    int32_t               *tokens;         /* dynamic: prompt + generated */
+    uint32_t               tokens_cap;
+    uint32_t               n_prompt;
+    uint32_t               n_tokens;       /* total prompt + generated so far */
+    uint8_t               *has_image_mask; /* optional [n_prompt] */
+    uint32_t               max_tokens;
+    uint32_t               generated;
+    uint32_t               prefill_done;   /* prompt tokens already in KV/GDP */
+    uint32_t               align_target;   /* optional mid-prefill ckpt boundary */
+    uint32_t               cache_read_tokens;
+    chonk_cache_source_t   cache_source;
+    chonk_sampler_params_t sampler;
+    chonk_rng_t            rng;
+    uint64_t               mtp_rng;
+    int32_t                stop_tokens[8];
+    uint32_t               n_stop_tokens;
+    int32_t                hist[CHONK_SCHED_HIST_CAP];
+    int32_t                n_hist;
+    int32_t                next_input_tok; /* last sampled token waiting for decode */
+    bool                   has_next_tok;
+    bool                   mtp_synced;     /* true if slot 0 MTP Layer 40 KV is live */
+    bool                   cancelled;
+    chonk_sched_mask_fn    mask_fn;
+    chonk_sched_token_cb   on_token;
+    void                  *user;
+} sched_req_item_t;
+
+typedef struct sched_slot {
+    uint32_t          slot_id;
+    chonk_lane_t      lane;
+    uint32_t          max_ctx;
+    sched_req_item_t *req; /* NULL when free */
+} sched_slot_t;
+
+struct chonk_sched {
+    chonk_sched_backend_t  be;
+    chonk_sched_cfg_t      cfg;
+    chonk_prefix_tree_t   *ptree;
+    pthread_mutex_t        mu;
+
+    uint32_t               n_slots;
+    sched_slot_t           slots[CHONK_MAX_SLOTS];
+
+    /* Per-lane FIFO queues of waiting requests. */
+    sched_req_item_t      *q_main[CHONK_SCHED_MAX_QUEUE];
+    uint32_t               q_main_len;
+    sched_req_item_t      *q_util[CHONK_SCHED_MAX_QUEUE];
+    uint32_t               q_util_len;
+
+    /* L1 RAM FP32 GDP checkpoint pool (bounded LRU, spills to L2 shelf). */
+    ram_ckpt_t            *ckpts;
+    uint32_t               ckpt_count;
+    uint32_t               ckpt_cap;
+    uint64_t               next_ckpt_id;
+    uint64_t               lru_clock;
+    uint64_t               next_req_id;
+
+    /* Scratch buffers for decoding/sampling (reused across steps). */
+    float                 *logits_buf;      /* [max(n_slots, MTP_K+1) * vocab] */
+    float                 *draft_probs_buf; /* [MTP_MAX_K * vocab]             */
+    float                 *tgt_probs_buf;   /* [vocab]                         */
+    uint8_t               *mask_buf;        /* [vocab]                         */
+    void                  *tmp_gdp;         /* [gdp_state_bytes]               */
+
+    /* Round-robin prefill cursor & stats. */
+    uint32_t               prefill_rr;
+    chonk_sched_stats_t    stats;
+};
+
+/* ------------------------------------------------------------------ */
+/* Live chonk_model_t backend adapter                                  */
+/* ------------------------------------------------------------------ */
+
+static chonk_kv_pool_t *mbe_kv_pool(void *ctx) {
+    return chonk_model_kv_pool((chonk_model_t *)ctx);
+}
+static void mbe_slot_reset(void *ctx, uint32_t slot) {
+    chonk_model_slot_reset((chonk_model_t *)ctx, slot);
+}
+static uint32_t mbe_slot_seq_pos(void *ctx, uint32_t slot) {
+    return chonk_model_slot_seq_pos((const chonk_model_t *)ctx, slot);
+}
+static int mbe_slot_prefill(void *ctx, uint32_t slot, const int32_t *tokens,
+                            uint32_t n_tokens, bool compute_logits,
+                            float *out_logits_last) {
+    return chonk_model_slot_forward_prefill((chonk_model_t *)ctx, slot, tokens,
+                                            n_tokens, compute_logits,
+                                            out_logits_last, NULL);
+}
+static int mbe_decode_batch(void *ctx, const uint32_t *slot_ids,
+                            const int32_t *tokens, uint32_t B,
+                            float *out_logits_flat) {
+    return chonk_model_decode_batch((chonk_model_t *)ctx, slot_ids, tokens, B,
+                                    out_logits_flat, NULL);
+}
+static int mbe_export_gdp(void *ctx, uint32_t slot, void *out_gdp) {
+    return chonk_model_slot_export_gdp((const chonk_model_t *)ctx, slot, out_gdp);
+}
+static int mbe_import_gdp(void *ctx, uint32_t slot, const void *gdp_buf) {
+    return chonk_model_slot_import_gdp((chonk_model_t *)ctx, slot, gdp_buf);
+}
+static int mbe_get_pages(void *ctx, uint32_t slot, uint32_t *out_ppages,
+                         uint32_t max_pages, uint32_t *out_n_full) {
+    return chonk_model_slot_get_pages((const chonk_model_t *)ctx, slot,
+                                      out_ppages, max_pages, out_n_full);
+}
+static int mbe_attach_pages(void *ctx, uint32_t slot, const uint32_t *ppages,
+                            uint32_t n_pages, const void *gdp_ckpt) {
+    return chonk_model_slot_attach_pages((chonk_model_t *)ctx, slot,
+                                         ppages, n_pages, gdp_ckpt);
+}
+static int mbe_export_kv(void *ctx, uint32_t slot, uint32_t n_pages, void *out_kv) {
+    return chonk_model_slot_export_kv((const chonk_model_t *)ctx, slot, n_pages, out_kv);
+}
+static int mbe_import_kv(void *ctx, uint32_t slot, uint32_t n_pages, const void *kv_buf) {
+    return chonk_model_slot_import_kv((chonk_model_t *)ctx, slot, n_pages, kv_buf);
+}
+static int mbe_mtp_prefill(void *ctx, const int32_t *tokens, uint32_t n_tokens,
+                           float *out_logits_last) {
+    return chonk_model_forward_mtp_prefill((chonk_model_t *)ctx, tokens,
+                                           n_tokens, out_logits_last, NULL);
+}
+static int mbe_mtp_draft(void *ctx, int32_t id_last, uint32_t K, float temp,
+                         float p_min, uint64_t *rng_state, int32_t *out_draft_ids,
+                         float *out_draft_probs_flat) {
+    return chonk_model_mtp_draft((chonk_model_t *)ctx, id_last, K, temp, p_min,
+                                 rng_state, out_draft_ids, out_draft_probs_flat, NULL);
+}
+static int mbe_mtp_verify(void *ctx, int32_t id_last, const int32_t *draft_ids,
+                          uint32_t n_draft, float *out_logits_all) {
+    return chonk_model_mtp_verify((chonk_model_t *)ctx, id_last, draft_ids,
+                                  n_draft, out_logits_all, NULL);
+}
+static int mbe_mtp_commit(void *ctx, uint32_t n_acc, const int32_t *draft_ids) {
+    return chonk_model_mtp_commit((chonk_model_t *)ctx, n_acc, draft_ids, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers: request item, L1 checkpoints, L2 shelf spill               */
+/* ------------------------------------------------------------------ */
+
+static void req_item_free(sched_req_item_t *r) {
+    if (!r) return;
+    free(r->tokens);
+    free(r->has_image_mask);
+    free(r);
+}
+
+static bool req_push_token(sched_req_item_t *r, int32_t tok) {
+    if (r->n_tokens >= r->tokens_cap) {
+        uint32_t ncap = r->tokens_cap ? r->tokens_cap * 2u : 256u;
+        int32_t *nt = (int32_t *)realloc(r->tokens, (size_t)ncap * sizeof(int32_t));
+        if (!nt) return false;
+        r->tokens = nt;
+        r->tokens_cap = ncap;
+    }
+    r->tokens[r->n_tokens++] = tok;
+    if (r->n_hist < (int32_t)CHONK_SCHED_HIST_CAP) {
+        r->hist[r->n_hist++] = tok;
+    } else {
+        memmove(r->hist, r->hist + 1, (CHONK_SCHED_HIST_CAP - 1u) * sizeof(int32_t));
+        r->hist[CHONK_SCHED_HIST_CAP - 1u] = tok;
+    }
+    return true;
+}
+
+static bool req_is_stop_token(const sched_req_item_t *r, int32_t tok, int32_t eos) {
+    if (tok == eos) return true;
+    for (uint32_t i = 0; i < r->n_stop_tokens; i++) {
+        if (r->stop_tokens[i] == tok) return true;
+    }
+    return false;
+}
+
+static void ckpt_free_entry(ram_ckpt_t *c) {
+    free(c->tokens);
+    free(c->gdp_buf);
+    free(c->kv_buf);
+    memset(c, 0, sizeof(*c));
+}
+
+static void ckpt_spill_to_shelf(chonk_sched_t *s, const ram_ckpt_t *c) {
+    if (!s->cfg.shelf || !c || !c->tokens || !c->gdp_buf || c->n_pages == 0) return;
+    uint32_t n_tok = c->n_pages * CHONK_KV_PAGE_TOKENS;
+    uint64_t kv_sz = (uint64_t)c->n_pages * (uint64_t)s->be.kv_page_bytes;
+    if (c->kv_buf && kv_sz > 0) {
+        if (chonk_shelf_put(s->cfg.shelf, c->tokens, n_tok,
+                            c->gdp_buf, (uint64_t)s->be.gdp_state_bytes,
+                            c->kv_buf, kv_sz, NULL, 0) == CHONK_SHELF_OK) {
+            s->stats.shelf_spills++;
+        }
+    }
+}
+
+static ram_ckpt_t *ckpt_find(chonk_sched_t *s, uint64_t id) {
+    for (uint32_t i = 0; i < s->ckpt_count; i++) {
+        if (s->ckpts[i].id == id) {
+            s->ckpts[i].lru_stamp = ++s->lru_clock;
+            return &s->ckpts[i];
+        }
+    }
+    return NULL;
+}
+
+static void ckpt_evict_by_id(chonk_sched_t *s, uint64_t id, bool spill) {
+    for (uint32_t i = 0; i < s->ckpt_count; i++) {
+        if (s->ckpts[i].id == id) {
+            if (spill) ckpt_spill_to_shelf(s, &s->ckpts[i]);
+            ckpt_free_entry(&s->ckpts[i]);
+            if (i + 1u < s->ckpt_count) {
+                s->ckpts[i] = s->ckpts[s->ckpt_count - 1u];
+            }
+            s->ckpt_count--;
+            return;
+        }
+    }
+}
+
+static void on_ptree_evict_ckpt(uint64_t ckpt_id, void *ctx) {
+    chonk_sched_t *s = (chonk_sched_t *)ctx;
+    ckpt_evict_by_id(s, ckpt_id, true /* spill to L2 shelf */);
+}
+
+/* Save a slot's full 64-token pages + FP32 GDP checkpoint into L1 prefix tree.
+ * HYBRID INVARIANT: GDP recurrent state is only valid at an EXACT multiple of
+ * CHONK_KV_PAGE_TOKENS (64); never tag a mid-page GDP state with n_full*64! */
+static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_spill_now) {
+    if (!sl || !sl->req || !s->ptree) return;
+    sched_req_item_t *r = sl->req;
+    uint32_t cur_pos = s->be.slot_seq_pos(s->be.ctx, sl->slot_id);
+    if (cur_pos == 0 || (cur_pos % CHONK_KV_PAGE_TOKENS) != 0) {
+        return;
+    }
+    uint32_t n_full = cur_pos / CHONK_KV_PAGE_TOKENS;
+    uint32_t n_tok  = cur_pos;
+    if (n_tok > r->n_tokens) return;
+
+    /* Never cache pages spanning image-pad tokens (multimodal CoW rule). */
+    uint8_t *img_pages = NULL;
+    if (r->has_image_mask) {
+        img_pages = (uint8_t *)calloc(n_full, 1);
+        if (!img_pages) return;
+        for (uint32_t p = 0; p < n_full; p++) {
+            uint32_t start = p * CHONK_KV_PAGE_TOKENS;
+            for (uint32_t t = 0; t < CHONK_KV_PAGE_TOKENS && start + t < r->n_prompt; t++) {
+                if (r->has_image_mask[start + t]) { img_pages[p] = 1; break; }
+            }
+        }
+        /* Truncate checkpoint before first image page. */
+        uint32_t clean_pages = 0;
+        while (clean_pages < n_full && !img_pages[clean_pages]) clean_pages++;
+        if (clean_pages == 0) { free(img_pages); return; }
+        n_full = clean_pages;
+        n_tok  = n_full * CHONK_KV_PAGE_TOKENS;
+    }
+
+    uint32_t *ppages = (uint32_t *)malloc((size_t)n_full * sizeof(uint32_t));
+    if (!ppages) { free(img_pages); return; }
+    uint32_t got = 0;
+    if (s->be.get_pages(s->be.ctx, sl->slot_id, ppages, n_full, &got) != 0 || got < n_full) {
+        free(ppages); free(img_pages); return;
+    }
+
+    /* Enforce L1 RAM checkpoint cap by spilling oldest entry to L2 shelf. */
+    if (s->ckpt_count >= s->ckpt_cap && s->ckpt_count > 0) {
+        uint32_t oldest = 0;
+        for (uint32_t i = 1; i < s->ckpt_count; i++) {
+            if (s->ckpts[i].lru_stamp < s->ckpts[oldest].lru_stamp) oldest = i;
+        }
+        ckpt_spill_to_shelf(s, &s->ckpts[oldest]);
+        ckpt_free_entry(&s->ckpts[oldest]);
+        if (oldest + 1u < s->ckpt_count) {
+            s->ckpts[oldest] = s->ckpts[s->ckpt_count - 1u];
+        }
+        s->ckpt_count--;
+    }
+
+    ram_ckpt_t entry = {0};
+    entry.id        = ++s->next_ckpt_id;
+    entry.lru_stamp = ++s->lru_clock;
+    entry.n_pages   = n_full;
+    entry.tokens    = (int32_t *)malloc((size_t)n_tok * sizeof(int32_t));
+    entry.gdp_buf   = malloc(s->be.gdp_state_bytes);
+    size_t kv_sz    = (size_t)n_full * s->be.kv_page_bytes;
+    entry.kv_buf    = (s->cfg.shelf && kv_sz > 0) ? malloc(kv_sz) : NULL;
+
+    if (!entry.tokens || !entry.gdp_buf ||
+        s->be.export_gdp(s->be.ctx, sl->slot_id, entry.gdp_buf) != 0) {
+        ckpt_free_entry(&entry);
+        free(ppages); free(img_pages);
+        return;
+    }
+    memcpy(entry.tokens, r->tokens, (size_t)n_tok * sizeof(int32_t));
+    if (entry.kv_buf) {
+        if (s->be.export_kv(s->be.ctx, sl->slot_id, n_full, entry.kv_buf) != 0) {
+            free(entry.kv_buf);
+            entry.kv_buf = NULL;
+        }
+    }
+
+    if (also_spill_now && s->cfg.shelf) {
+        ckpt_spill_to_shelf(s, &entry);
+    }
+
+    if (chonk_prefix_insert(s->ptree, r->tokens, n_full, ppages, img_pages,
+                            true, entry.id) == CHONK_KV_OK &&
+        s->ckpt_count < s->ckpt_cap) {
+        s->ckpts[s->ckpt_count++] = entry;
+    } else {
+        ckpt_free_entry(&entry);
+    }
+
+    free(ppages);
+    free(img_pages);
+}
+
+static void finish_slot(chonk_sched_t *s, sched_slot_t *sl, chonk_finish_reason_t reason) {
+    if (!sl || !sl->req) return;
+    sched_req_item_t *r = sl->req;
+
+    /* Save completed session state into L1 RAM prefix tree (and spill on eviction). */
+    if (reason != CHONK_FINISH_ERROR && r->prefill_done >= CHONK_KV_PAGE_TOKENS) {
+        save_slot_checkpoint(s, sl, false);
+    }
+
+    chonk_sched_token_cb cb = r->on_token;
+    void *user = r->user;
+    uint64_t req_id = r->req_id;
+    uint32_t n_prompt = r->n_prompt;
+    uint32_t cache_rd = r->cache_read_tokens;
+    chonk_cache_source_t csrc = r->cache_source;
+
+    s->be.slot_reset(s->be.ctx, sl->slot_id);
+    sl->req = NULL;
+    req_item_free(r);
+
+    if (cb) {
+        cb(req_id, -1, true, reason, n_prompt, cache_rd, csrc, user);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Lifecycle                                                           */
+/* ------------------------------------------------------------------ */
+
+chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *backend,
+                                               const chonk_sched_cfg_t     *cfg) {
+    if (!backend || !backend->kv_pool || !backend->slot_reset ||
+        !backend->slot_prefill || !backend->decode_batch || backend->vocab_size == 0) {
+        return NULL;
+    }
+
+    chonk_sched_t *s = (chonk_sched_t *)calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->be = *backend;
+
+    if (cfg) s->cfg = *cfg;
+    if (s->cfg.n_main_slots == 0) s->cfg.n_main_slots = 4u;
+    if (s->cfg.main_max_ctx == 0) s->cfg.main_max_ctx = 409600u;
+    if (s->cfg.utility_max_ctx == 0) s->cfg.utility_max_ctx = 61440u;
+    if (s->cfg.max_queue_main == 0) s->cfg.max_queue_main = 16u;
+    if (s->cfg.max_queue_utility == 0) s->cfg.max_queue_utility = 8u;
+    if (s->cfg.max_queue_main > CHONK_SCHED_MAX_QUEUE) s->cfg.max_queue_main = CHONK_SCHED_MAX_QUEUE;
+    if (s->cfg.max_queue_utility > CHONK_SCHED_MAX_QUEUE) s->cfg.max_queue_utility = CHONK_SCHED_MAX_QUEUE;
+    if (s->cfg.prefill_chunk_active == 0) s->cfg.prefill_chunk_active = 256u;
+    if (s->cfg.prefill_chunk_idle == 0) s->cfg.prefill_chunk_idle = 512u;
+    if (s->cfg.max_ram_ckpts == 0) s->cfg.max_ram_ckpts = 8u;
+    if (s->cfg.mtp_k == 0) s->cfg.mtp_k = 2u;
+    if (s->cfg.mtp_k > CHONK_MTP_MAX_K) s->cfg.mtp_k = CHONK_MTP_MAX_K;
+    if (!cfg) {
+        s->cfg.enable_utility_lane = true;
+        s->cfg.enable_mtp = backend->has_mtp;
+        s->cfg.mtp_p_min = 0.4f;
+    }
+
+    uint32_t want_slots = s->cfg.n_main_slots + (s->cfg.enable_utility_lane ? 1u : 0u);
+    if (want_slots > backend->n_slots) {
+        if (s->cfg.enable_utility_lane && backend->n_slots >= 2u) {
+            s->cfg.n_main_slots = backend->n_slots - 1u;
+            want_slots = backend->n_slots;
+        } else {
+            s->cfg.n_main_slots = backend->n_slots;
+            s->cfg.enable_utility_lane = false;
+            want_slots = backend->n_slots;
+        }
+    }
+    s->n_slots = want_slots;
+    for (uint32_t i = 0; i < s->n_slots; i++) {
+        s->slots[i].slot_id = i;
+        bool is_util = s->cfg.enable_utility_lane && (i == s->cfg.n_main_slots);
+        s->slots[i].lane    = is_util ? CHONK_LANE_UTILITY : CHONK_LANE_MAIN;
+        s->slots[i].max_ctx = is_util ? s->cfg.utility_max_ctx : s->cfg.main_max_ctx;
+    }
+
+    chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
+    s->ptree = kvp ? chonk_prefix_tree_create(kvp) : NULL;
+
+    s->ckpt_cap = s->cfg.max_ram_ckpts;
+    s->ckpts = (ram_ckpt_t *)calloc(s->ckpt_cap, sizeof(ram_ckpt_t));
+    uint32_t max_rows = s->n_slots > (CHONK_MTP_MAX_K + 1u) ? s->n_slots : (CHONK_MTP_MAX_K + 1u);
+    s->logits_buf      = (float *)malloc((size_t)max_rows * s->be.vocab_size * sizeof(float));
+    s->draft_probs_buf = (float *)malloc((size_t)CHONK_MTP_MAX_K * s->be.vocab_size * sizeof(float));
+    s->tgt_probs_buf   = (float *)malloc((size_t)s->be.vocab_size * sizeof(float));
+    s->mask_buf        = (uint8_t *)malloc((size_t)s->be.vocab_size);
+    s->tmp_gdp         = s->be.gdp_state_bytes ? malloc(s->be.gdp_state_bytes) : NULL;
+    if (!s->ckpts || !s->logits_buf || !s->draft_probs_buf ||
+        !s->tgt_probs_buf || !s->mask_buf) {
+        chonk_sched_destroy(s);
+        return NULL;
+    }
+
+    s->stats.mtp_accept_ema = 0.70;
+    pthread_mutex_init(&s->mu, NULL);
+    return s;
+}
+
+chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
+                                  const chonk_sched_cfg_t *cfg) {
+    if (!model) return NULL;
+    chonk_sched_backend_t be = {
+        .ctx             = model,
+        .vocab_size      = chonk_model_hparams(model)->vocab_size,
+        .eos_token       = eos_token,
+        .n_slots         = chonk_model_n_slots(model),
+        .has_mtp         = chonk_model_has_mtp(model),
+        .gdp_state_bytes = chonk_model_gdp_state_size(model),
+        .kv_page_bytes   = chonk_model_kv_page_bytes(model),
+        .kv_pool         = mbe_kv_pool,
+        .slot_reset      = mbe_slot_reset,
+        .slot_seq_pos    = mbe_slot_seq_pos,
+        .slot_prefill    = mbe_slot_prefill,
+        .decode_batch    = mbe_decode_batch,
+        .export_gdp      = mbe_export_gdp,
+        .import_gdp      = mbe_import_gdp,
+        .get_pages       = mbe_get_pages,
+        .attach_pages    = mbe_attach_pages,
+        .export_kv       = mbe_export_kv,
+        .import_kv       = mbe_import_kv,
+        .mtp_prefill     = mbe_mtp_prefill,
+        .mtp_draft       = mbe_mtp_draft,
+        .mtp_verify      = mbe_mtp_verify,
+        .mtp_commit      = mbe_mtp_commit,
+    };
+    return chonk_sched_create_with_backend(&be, cfg);
+}
+
+void chonk_sched_destroy(chonk_sched_t *s) {
+    if (!s) return;
+    for (uint32_t i = 0; i < s->n_slots; i++) {
+        if (s->slots[i].req) {
+            s->be.slot_reset(s->be.ctx, s->slots[i].slot_id);
+            req_item_free(s->slots[i].req);
+            s->slots[i].req = NULL;
+        }
+    }
+    for (uint32_t i = 0; i < s->q_main_len; i++) req_item_free(s->q_main[i]);
+    for (uint32_t i = 0; i < s->q_util_len; i++) req_item_free(s->q_util[i]);
+    if (s->ckpts) {
+        for (uint32_t i = 0; i < s->ckpt_count; i++) ckpt_free_entry(&s->ckpts[i]);
+        free(s->ckpts);
+    }
+    if (s->ptree) chonk_prefix_tree_destroy(s->ptree);
+    free(s->logits_buf);
+    free(s->draft_probs_buf);
+    free(s->tgt_probs_buf);
+    free(s->mask_buf);
+    free(s->tmp_gdp);
+    pthread_mutex_destroy(&s->mu);
+    free(s);
+}
+
+/* ------------------------------------------------------------------ */
+/* Submit & Cancel (thread-safe)                                       */
+/* ------------------------------------------------------------------ */
+
+int chonk_sched_submit(chonk_sched_t *s, const chonk_sched_req_t *req,
+                       uint64_t *out_req_id) {
+    if (!s || !req || !req->prompt_tokens || req->n_prompt == 0 || !req->on_token) {
+        return CHONK_SCHED_EINVAL;
+    }
+    chonk_lane_t lane = req->lane;
+    if (lane == CHONK_LANE_UTILITY && !s->cfg.enable_utility_lane) {
+        lane = CHONK_LANE_MAIN;
+    }
+    uint32_t max_ctx = (lane == CHONK_LANE_UTILITY) ? s->cfg.utility_max_ctx : s->cfg.main_max_ctx;
+    if (req->n_prompt >= max_ctx) {
+        return CHONK_SCHED_EINVAL;
+    }
+
+    pthread_mutex_lock(&s->mu);
+    if (lane == CHONK_LANE_UTILITY) {
+        if (s->q_util_len >= s->cfg.max_queue_utility) {
+            pthread_mutex_unlock(&s->mu);
+            return CHONK_SCHED_EBUSY;
+        }
+    } else {
+        if (s->q_main_len >= s->cfg.max_queue_main) {
+            pthread_mutex_unlock(&s->mu);
+            return CHONK_SCHED_EBUSY;
+        }
+    }
+
+    sched_req_item_t *item = (sched_req_item_t *)calloc(1, sizeof(*item));
+    if (!item) { pthread_mutex_unlock(&s->mu); return CHONK_SCHED_ENOMEM; }
+    item->req_id     = ++s->next_req_id;
+    item->lane       = lane;
+    item->n_prompt   = req->n_prompt;
+    item->n_tokens   = req->n_prompt;
+    item->tokens_cap = req->n_prompt + (req->max_tokens ? req->max_tokens : 512u) + 8u;
+    item->tokens     = (int32_t *)malloc((size_t)item->tokens_cap * sizeof(int32_t));
+    if (!item->tokens) {
+        req_item_free(item);
+        pthread_mutex_unlock(&s->mu);
+        return CHONK_SCHED_ENOMEM;
+    }
+    memcpy(item->tokens, req->prompt_tokens, (size_t)req->n_prompt * sizeof(int32_t));
+    if (req->has_image_mask) {
+        item->has_image_mask = (uint8_t *)malloc(req->n_prompt);
+        if (!item->has_image_mask) {
+            req_item_free(item);
+            pthread_mutex_unlock(&s->mu);
+            return CHONK_SCHED_ENOMEM;
+        }
+        memcpy(item->has_image_mask, req->has_image_mask, req->n_prompt);
+    }
+    item->max_tokens    = req->max_tokens ? req->max_tokens : 512u;
+    item->sampler       = req->sampler;
+    item->rng           = chonk_rng_init(req->sampler.seed ? req->sampler.seed : (42u + item->req_id));
+    item->mtp_rng       = (req->sampler.seed ? req->sampler.seed : 42u) ^ (item->req_id * 0x9E3779B97F4A7C15ULL);
+    item->n_stop_tokens = req->n_stop_tokens > 8u ? 8u : req->n_stop_tokens;
+    for (uint32_t i = 0; i < item->n_stop_tokens; i++) item->stop_tokens[i] = req->stop_tokens[i];
+    item->mask_fn  = req->mask_fn;
+    item->on_token = req->on_token;
+    item->user     = req->user;
+
+    if (lane == CHONK_LANE_UTILITY) s->q_util[s->q_util_len++] = item;
+    else                            s->q_main[s->q_main_len++] = item;
+
+    if (out_req_id) *out_req_id = item->req_id;
+    pthread_mutex_unlock(&s->mu);
+    return CHONK_SCHED_OK;
+}
+
+int chonk_sched_cancel(chonk_sched_t *s, uint64_t req_id) {
+    if (!s || req_id == 0) return CHONK_SCHED_EINVAL;
+    pthread_mutex_lock(&s->mu);
+    for (uint32_t i = 0; i < s->n_slots; i++) {
+        if (s->slots[i].req && s->slots[i].req->req_id == req_id) {
+            s->slots[i].req->cancelled = true;
+            pthread_mutex_unlock(&s->mu);
+            return CHONK_SCHED_OK;
+        }
+    }
+    for (uint32_t i = 0; i < s->q_main_len; i++) {
+        if (s->q_main[i]->req_id == req_id) {
+            s->q_main[i]->cancelled = true;
+            pthread_mutex_unlock(&s->mu);
+            return CHONK_SCHED_OK;
+        }
+    }
+    for (uint32_t i = 0; i < s->q_util_len; i++) {
+        if (s->q_util[i]->req_id == req_id) {
+            s->q_util[i]->cancelled = true;
+            pthread_mutex_unlock(&s->mu);
+            return CHONK_SCHED_OK;
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
+    return CHONK_SCHED_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Admission: L1 CoW Prefix Match -> L2 Cold SSD Shelf -> Fresh Slot   */
+/* ------------------------------------------------------------------ */
+
+static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t *r) {
+    s->be.slot_reset(s->be.ctx, sl->slot_id);
+    sl->req = r;
+    r->prefill_done = 0;
+    r->align_target = 0;
+    r->cache_read_tokens = 0;
+    r->cache_source = CHONK_CACHE_MISS;
+
+    /* 1) Try L1 RAM CoW prefix tree first (zero-copy!). */
+    bool restored = false;
+    if (s->ptree && r->n_prompt > CHONK_KV_PAGE_TOKENS) {
+        chonk_prefix_match_t pm = {0};
+        if (chonk_prefix_match(s->ptree, r->tokens, r->n_prompt,
+                               r->has_image_mask, &pm) == CHONK_KV_OK) {
+            if (pm.best_ckpt_pages > 0 && pm.best_ckpt_id > 0) {
+                ram_ckpt_t *ck = ckpt_find(s, pm.best_ckpt_id);
+                if (ck && ck->gdp_buf &&
+                    s->be.attach_pages(s->be.ctx, sl->slot_id,
+                                       pm.ppages, pm.best_ckpt_pages,
+                                       ck->gdp_buf) == 0) {
+                    r->prefill_done      = pm.best_ckpt_pages * CHONK_KV_PAGE_TOKENS;
+                    r->align_target      = pm.align_chunk_tokens;
+                    r->cache_read_tokens = r->prefill_done;
+                    r->cache_source      = CHONK_CACHE_L1_RAM;
+                    s->stats.l1_ram_hits++;
+                    restored = true;
+                }
+            }
+            chonk_prefix_match_free(&pm);
+        }
+    }
+
+    /* 2) Try L2 External-SSD Cold Shelf on L1 miss (if no images in prefix). */
+    if (!restored && s->cfg.shelf && !r->has_image_mask &&
+        r->n_prompt > CHONK_KV_PAGE_TOKENS && s->tmp_gdp) {
+        uint32_t max_match_pages = (r->n_prompt - 1u) / CHONK_KV_PAGE_TOKENS;
+        size_t max_kv = (size_t)max_match_pages * s->be.kv_page_bytes;
+        void *tmp_kv = max_kv ? malloc(max_kv) : NULL;
+        uint32_t matched = 0;
+        if (tmp_kv &&
+            chonk_shelf_get(s->cfg.shelf, r->tokens, r->n_prompt - 1u,
+                            s->tmp_gdp, (uint64_t)s->be.gdp_state_bytes,
+                            tmp_kv, (uint64_t)max_kv, NULL, 0, &matched) == CHONK_SHELF_OK &&
+            matched >= CHONK_KV_PAGE_TOKENS && (matched % CHONK_KV_PAGE_TOKENS) == 0) {
+            uint32_t np = matched / CHONK_KV_PAGE_TOKENS;
+            /* Ensure KV pool has room, evicting L1 prefix leaves if needed. */
+            chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
+            if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < np) {
+                chonk_prefix_evict_pages(s->ptree, np, on_ptree_evict_ckpt, s);
+            }
+            if (s->be.import_kv(s->be.ctx, sl->slot_id, np, tmp_kv) == 0 &&
+                s->be.import_gdp(s->be.ctx, sl->slot_id, s->tmp_gdp) == 0) {
+                r->prefill_done      = matched;
+                r->cache_read_tokens = matched;
+                r->cache_source      = CHONK_CACHE_L2_SHELF;
+                s->stats.l2_shelf_hits++;
+                restored = true;
+            }
+        }
+        free(tmp_kv);
+    }
+
+    if (!restored) {
+        s->stats.cache_misses++;
+    }
+}
+
+static void drain_cancellations_and_admit(chonk_sched_t *s) {
+    pthread_mutex_lock(&s->mu);
+
+    /* Drop cancelled queued items immediately. */
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < s->q_main_len; i++) {
+        if (s->q_main[i]->cancelled) {
+            sched_req_item_t *r = s->q_main[i];
+            if (r->on_token) r->on_token(r->req_id, -1, true, CHONK_FINISH_CANCELLED, r->n_prompt, 0, CHONK_CACHE_MISS, r->user);
+            req_item_free(r);
+        } else {
+            s->q_main[w++] = s->q_main[i];
+        }
+    }
+    s->q_main_len = w;
+
+    w = 0;
+    for (uint32_t i = 0; i < s->q_util_len; i++) {
+        if (s->q_util[i]->cancelled) {
+            sched_req_item_t *r = s->q_util[i];
+            if (r->on_token) r->on_token(r->req_id, -1, true, CHONK_FINISH_CANCELLED, r->n_prompt, 0, CHONK_CACHE_MISS, r->user);
+            req_item_free(r);
+        } else {
+            s->q_util[w++] = s->q_util[i];
+        }
+    }
+    s->q_util_len = w;
+
+    /* Finish any cancelled active slots. */
+    for (uint32_t i = 0; i < s->n_slots; i++) {
+        if (s->slots[i].req && s->slots[i].req->cancelled) {
+            finish_slot(s, &s->slots[i], CHONK_FINISH_CANCELLED);
+        }
+    }
+
+    /* Admit utility queue into utility slot FIRST (strict lane isolation!). */
+    if (s->cfg.enable_utility_lane && s->q_util_len > 0) {
+        sched_slot_t *usl = &s->slots[s->cfg.n_main_slots];
+        if (!usl->req) {
+            sched_req_item_t *r = s->q_util[0];
+            memmove(&s->q_util[0], &s->q_util[1], (s->q_util_len - 1u) * sizeof(sched_req_item_t *));
+            s->q_util_len--;
+            admit_into_slot(s, usl, r);
+        }
+    }
+
+    /* Admit main queue into any free main slots (0..n_main_slots-1). */
+    for (uint32_t i = 0; i < s->cfg.n_main_slots && s->q_main_len > 0; i++) {
+        if (!s->slots[i].req) {
+            sched_req_item_t *r = s->q_main[0];
+            memmove(&s->q_main[0], &s->q_main[1], (s->q_main_len - 1u) * sizeof(sched_req_item_t *));
+            s->q_main_len--;
+            admit_into_slot(s, &s->slots[i], r);
+        }
+    }
+
+    pthread_mutex_unlock(&s->mu);
+}
+
+static int32_t sample_for_req(chonk_sched_t *s, sched_req_item_t *r, const float *logits) {
+    const uint8_t *mask = NULL;
+    if (r->mask_fn && r->mask_fn(r->req_id, s->mask_buf, (int32_t)s->be.vocab_size, r->user)) {
+        mask = s->mask_buf;
+    }
+    return chonk_sampler_sample(logits, (int32_t)s->be.vocab_size,
+                                &r->sampler, r->hist, r->n_hist, mask, &r->rng);
+}
+
+static bool emit_sampled_token(chonk_sched_t *s, sched_slot_t *sl, int32_t tok) {
+    sched_req_item_t *r = sl->req;
+    if (req_is_stop_token(r, tok, s->be.eos_token)) {
+        chonk_finish_reason_t reason = (tok == s->be.eos_token) ? CHONK_FINISH_EOS : CHONK_FINISH_STOP;
+        finish_slot(s, sl, reason);
+        return true; /* slot finished */
+    }
+    if (!req_push_token(r, tok)) {
+        finish_slot(s, sl, CHONK_FINISH_ERROR);
+        return true;
+    }
+    r->generated++;
+    r->next_input_tok = tok;
+    r->has_next_tok   = true;
+
+    bool hit_len = (r->generated >= r->max_tokens) ||
+                   (s->be.slot_seq_pos(s->be.ctx, sl->slot_id) + 1u >= sl->max_ctx);
+    if (r->on_token) {
+        r->on_token(r->req_id, tok, hit_len,
+                    hit_len ? CHONK_FINISH_LENGTH : CHONK_FINISH_NONE,
+                    r->n_prompt, r->cache_read_tokens, r->cache_source, r->user);
+    }
+    if (hit_len) {
+        /* Already sent terminal callback above; avoid duplicate callback. */
+        r->on_token = NULL;
+        finish_slot(s, sl, CHONK_FINISH_LENGTH);
+        return true;
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Step: Decode Priority + Batch-Adaptive MTP + Chunked Prefill        */
+/* ------------------------------------------------------------------ */
+
+int chonk_sched_step(chonk_sched_t *s) {
+    if (!s) return CHONK_SCHED_EINVAL;
+    drain_cancellations_and_admit(s);
+
+    /* Collect ready-to-decode slots and prefilling slots. */
+    uint32_t dec_slots[CHONK_MAX_SLOTS];
+    uint32_t n_dec = 0;
+    uint32_t pf_slots[CHONK_MAX_SLOTS];
+    uint32_t n_pf = 0;
+
+    for (uint32_t i = 0; i < s->n_slots; i++) {
+        sched_req_item_t *r = s->slots[i].req;
+        if (!r) continue;
+        if (r->prefill_done < r->n_prompt) {
+            pf_slots[n_pf++] = i;
+        } else if (r->has_next_tok) {
+            dec_slots[n_dec++] = i;
+        }
+    }
+
+    if (n_dec == 0 && n_pf == 0) return 0; /* completely idle */
+    s->stats.steps++;
+
+    /* 1) Decode step FIRST (decode-priority protects p99 ITL!). */
+    if (n_dec > 0) {
+        /* Batch-adaptive MTP: active ONLY when B == 1 on slot 0 (main lane),
+         * MTP is enabled & synced, unconstrained (or grammar step handles below),
+         * and rolling acceptance EMA >= 0.30. */
+        sched_slot_t *sl0 = &s->slots[dec_slots[0]];
+        bool try_mtp = (n_dec == 1u && sl0->slot_id == 0u &&
+                        sl0->lane == CHONK_LANE_MAIN &&
+                        s->cfg.enable_mtp && s->be.has_mtp &&
+                        sl0->req->mtp_synced && !sl0->req->mask_fn &&
+                        s->be.mtp_draft && s->be.mtp_verify && s->be.mtp_commit &&
+                        s->stats.mtp_accept_ema >= 0.30);
+
+        if (try_mtp) {
+            sched_req_item_t *r = sl0->req;
+            uint32_t rem = r->max_tokens - r->generated;
+            uint32_t k_req = s->cfg.mtp_k;
+            if (k_req >= rem) k_req = (rem > 0) ? (rem - 1u) : 0u;
+            int32_t draft[CHONK_MTP_MAX_K];
+            int nd = 0;
+            if (k_req > 0) {
+                nd = s->be.mtp_draft(s->be.ctx, r->next_input_tok, k_req,
+                                     r->sampler.temp, s->cfg.mtp_p_min, &r->mtp_rng,
+                                     draft, r->sampler.temp > 0.0f ? s->draft_probs_buf : NULL);
+                if (nd < 0) { finish_slot(s, sl0, CHONK_FINISH_ERROR); return 1; }
+            }
+            if (s->be.mtp_verify(s->be.ctx, r->next_input_tok, draft, (uint32_t)nd,
+                                 s->logits_buf) != 0) {
+                finish_slot(s, sl0, CHONK_FINISH_ERROR);
+                return 1;
+            }
+            const uint32_t V = s->be.vocab_size;
+            uint32_t n_acc = 0;
+            int32_t bonus = 0;
+            for (int j = 0; j < nd; j++) {
+                const float *row_lg = s->logits_buf + (size_t)j * V;
+                if (r->sampler.temp <= 0.0f) {
+                    int32_t tgt = sample_for_req(s, r, row_lg);
+                    if (tgt == draft[j]) { n_acc++; }
+                    else { bonus = tgt; break; }
+                } else {
+                    chonk_sampler_probs(row_lg, (int32_t)V, &r->sampler,
+                                        r->hist, r->n_hist, NULL, s->tgt_probs_buf);
+                    int32_t corr = 0;
+                    int acc = chonk_sampler_spec_verify(s->tgt_probs_buf,
+                                                        s->draft_probs_buf + (size_t)j * V,
+                                                        (int32_t)V, draft[j], &r->rng, &corr);
+                    if (acc == 1) { n_acc++; }
+                    else { bonus = corr; break; }
+                }
+            }
+            if ((int)n_acc == nd) {
+                bonus = sample_for_req(s, r, s->logits_buf + (size_t)nd * V);
+            }
+            if (s->be.mtp_commit(s->be.ctx, n_acc, draft) != 0) {
+                finish_slot(s, sl0, CHONK_FINISH_ERROR);
+                return 1;
+            }
+            s->stats.mtp_rounds++;
+            s->stats.mtp_drafted  += (uint64_t)nd;
+            s->stats.mtp_accepted += (uint64_t)n_acc;
+            if (nd > 0) {
+                double rate = (double)n_acc / (double)nd;
+                s->stats.mtp_accept_ema = 0.85 * s->stats.mtp_accept_ema + 0.15 * rate;
+            }
+            bool done = false;
+            for (uint32_t j = 0; j < n_acc && !done; j++) {
+                done = emit_sampled_token(s, sl0, draft[j]);
+            }
+            if (!done) {
+                (void)emit_sampled_token(s, sl0, bonus);
+            }
+        } else {
+            /* Clean ragged multi-slot decode_batch (B = 1..5, includes 1-token
+             * non-speculative utility piggyback!). */
+            int32_t in_toks[CHONK_MAX_SLOTS];
+            for (uint32_t b = 0; b < n_dec; b++) {
+                sched_slot_t *sl = &s->slots[dec_slots[b]];
+                in_toks[b] = sl->req->next_input_tok;
+                sl->req->mtp_synced = false; /* MTP KV not updated during B>=2 batch */
+            }
+            /* Ensure KV pool has >= n_dec free pages if any slot crosses page boundary. */
+            chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
+            if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < n_dec) {
+                chonk_prefix_evict_pages(s->ptree, n_dec, on_ptree_evict_ckpt, s);
+            }
+            if (s->be.decode_batch(s->be.ctx, dec_slots, in_toks, n_dec, s->logits_buf) != 0) {
+                for (uint32_t b = 0; b < n_dec; b++) {
+                    finish_slot(s, &s->slots[dec_slots[b]], CHONK_FINISH_ERROR);
+                }
+                return 1;
+            }
+            s->stats.decode_batches++;
+            const uint32_t V = s->be.vocab_size;
+            for (uint32_t b = 0; b < n_dec; b++) {
+                sched_slot_t *sl = &s->slots[dec_slots[b]];
+                int32_t tok = sample_for_req(s, sl->req, s->logits_buf + (size_t)b * V);
+                (void)emit_sampled_token(s, sl, tok);
+            }
+        }
+    }
+
+    /* 2) Run ONE chunked prefill slice (utility lane prioritized for low TTFT!). */
+    if (n_pf > 0) {
+        uint32_t pick_idx = pf_slots[s->prefill_rr % n_pf];
+        s->prefill_rr++;
+        for (uint32_t i = 0; i < n_pf; i++) {
+            if (s->slots[pf_slots[i]].lane == CHONK_LANE_UTILITY) {
+                pick_idx = pf_slots[i];
+                break;
+            }
+        }
+        sched_slot_t *sl = &s->slots[pick_idx];
+        sched_req_item_t *r = sl->req;
+        uint32_t rem = r->n_prompt - r->prefill_done;
+        uint32_t cap = (n_dec > 0) ? s->cfg.prefill_chunk_active : s->cfg.prefill_chunk_idle;
+        uint32_t chunk = rem < cap ? rem : cap;
+
+        /* Respect prefix-tree checkpoint alignment boundary (or prompt's last
+         * full 64-token page boundary) so GDP state is snapshotted at an exact
+         * page boundary for CoW & L2 shelf reuse! */
+        uint32_t full_prompt_end = (r->n_prompt / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS;
+        if (r->align_target > r->prefill_done && r->prefill_done + chunk > r->align_target) {
+            chunk = r->align_target - r->prefill_done;
+        } else if (full_prompt_end > r->prefill_done &&
+                   r->prefill_done + chunk > full_prompt_end) {
+            chunk = full_prompt_end - r->prefill_done;
+        }
+        bool is_last = (r->prefill_done + chunk == r->n_prompt);
+
+        /* Evict L1 prefix leaves if KV pool needs pages for this prefill chunk. */
+        chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
+        uint32_t need_p = (chunk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
+        if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < need_p) {
+            chonk_prefix_evict_pages(s->ptree, need_p, on_ptree_evict_ckpt, s);
+        }
+
+        /* If slot 0 starts from 0 with MTP enabled and no other slots decoding,
+         * sync Layer 40 KV right during prefill! */
+        bool use_mtp_pf = (sl->slot_id == 0u && sl->lane == CHONK_LANE_MAIN &&
+                           s->cfg.enable_mtp && s->be.has_mtp && s->be.mtp_prefill &&
+                           r->prefill_done == 0 && is_last && n_dec == 0);
+        int prc = 0;
+        if (use_mtp_pf) {
+            prc = s->be.mtp_prefill(s->be.ctx, r->tokens, r->n_prompt, s->logits_buf);
+            if (prc == 0) r->mtp_synced = true;
+        } else {
+            prc = s->be.slot_prefill(s->be.ctx, sl->slot_id,
+                                     r->tokens + r->prefill_done, chunk,
+                                     is_last, is_last ? s->logits_buf : NULL);
+        }
+        if (prc != 0) {
+            finish_slot(s, sl, CHONK_FINISH_ERROR);
+            return 1;
+        }
+        r->prefill_done += chunk;
+        s->stats.prefill_chunks++;
+
+        /* Save exact checkpoint whenever prefill lands on a 64-token page boundary! */
+        if ((r->prefill_done % CHONK_KV_PAGE_TOKENS) == 0 && r->prefill_done > 0) {
+            save_slot_checkpoint(s, sl, false);
+            if (r->prefill_done == r->align_target) r->align_target = 0;
+        }
+
+        if (is_last) {
+            int32_t first_tok = sample_for_req(s, r, s->logits_buf);
+            (void)emit_sampled_token(s, sl, first_tok);
+        }
+    }
+
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Clean SIGTERM Shelf Flush & Introspection                           */
+/* ------------------------------------------------------------------ */
+
+uint32_t chonk_sched_flush_shelf(chonk_sched_t *s) {
+    if (!s || !s->cfg.shelf) return 0u;
+    uint64_t before = s->stats.shelf_spills;
+
+    /* 1) Spill all L1 RAM checkpoints not yet on shelf. */
+    for (uint32_t i = 0; i < s->ckpt_count; i++) {
+        ckpt_spill_to_shelf(s, &s->ckpts[i]);
+    }
+    /* 2) Spill all active slots that have >= 1 full 64-token page. */
+    for (uint32_t i = 0; i < s->n_slots; i++) {
+        if (s->slots[i].req && s->slots[i].req->prefill_done >= CHONK_KV_PAGE_TOKENS) {
+            save_slot_checkpoint(s, &s->slots[i], true /* spill now */);
+        }
+    }
+    return (uint32_t)(s->stats.shelf_spills - before);
+}
+
+uint32_t chonk_sched_get_slots(chonk_sched_t *s, chonk_sched_slot_info_t *out,
+                               uint32_t max_out) {
+    if (!s || !out) return 0u;
+    pthread_mutex_lock(&s->mu);
+    uint32_t n = s->n_slots < max_out ? s->n_slots : max_out;
+    for (uint32_t i = 0; i < n; i++) {
+        const sched_slot_t *sl = &s->slots[i];
+        out[i].slot_id = sl->slot_id;
+        out[i].lane    = sl->lane;
+        out[i].max_ctx = sl->max_ctx;
+        out[i].busy    = (sl->req != NULL);
+        if (sl->req) {
+            out[i].prefilling        = (sl->req->prefill_done < sl->req->n_prompt);
+            out[i].req_id            = sl->req->req_id;
+            out[i].seq_pos           = s->be.slot_seq_pos(s->be.ctx, sl->slot_id);
+            out[i].prompt_tokens     = sl->req->n_prompt;
+            out[i].cache_read_tokens = sl->req->cache_read_tokens;
+            out[i].generated_tokens  = sl->req->generated;
+        } else {
+            out[i].prefilling        = false;
+            out[i].req_id            = 0;
+            out[i].seq_pos           = 0;
+            out[i].prompt_tokens     = 0;
+            out[i].cache_read_tokens = 0;
+            out[i].generated_tokens  = 0;
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
+    return n;
+}
+
+void chonk_sched_get_stats(chonk_sched_t *s, chonk_sched_stats_t *out) {
+    if (!s || !out) return;
+    pthread_mutex_lock(&s->mu);
+    *out = s->stats;
+    out->active_main = 0;
+    out->active_utility = 0;
+    for (uint32_t i = 0; i < s->n_slots; i++) {
+        if (!s->slots[i].req) continue;
+        if (s->slots[i].lane == CHONK_LANE_UTILITY) out->active_utility++;
+        else out->active_main++;
+    }
+    out->queued_main    = s->q_main_len;
+    out->queued_utility = s->q_util_len;
+    pthread_mutex_unlock(&s->mu);
+}

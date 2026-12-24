@@ -1,0 +1,457 @@
+/*
+ * test_scheduler.c — Tier 1 unit tests for chonk_scheduler (6 scenarios).
+ */
+
+#include "chonk_scheduler.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define MOCK_VOCAB     64u
+#define MOCK_EOS       2
+#define MOCK_GDP_BYTES 128u
+#define MOCK_KV_BYTES  64u
+#define MOCK_MAX_PAGES 64u
+
+typedef struct {
+    chonk_kv_pool_t *kv_pool;
+    uint32_t         n_slots;
+    bool             has_mtp;
+    uint32_t         seq_pos[CHONK_MAX_SLOTS];
+    uint32_t         pages_alloc[CHONK_MAX_SLOTS];
+    uint32_t         ptab[CHONK_MAX_SLOTS][MOCK_MAX_PAGES];
+    uint32_t         gdp_hash[CHONK_MAX_SLOTS];
+    uint32_t         kv_page_val[CHONK_KV_SLAB_PAGES * 2u];
+    uint32_t         mtp_verify_pos0;
+    uint32_t         mtp_verify_nd;
+    uint32_t         mtp_verify_hashes[CHONK_MTP_MAX_K + 1u];
+    uint32_t         max_batch_seen;
+} mock_be_t;
+
+static int mock_slab_alloc(uint32_t slab_idx, void *ctx) {
+    (void)slab_idx; (void)ctx; return CHONK_KV_OK;
+}
+static void mock_slab_free(uint32_t slab_idx, void *ctx) {
+    (void)slab_idx; (void)ctx;
+}
+
+static uint32_t hash_step(uint32_t h, int32_t tok) {
+    return (h * 16777619u) ^ (uint32_t)(tok + 131);
+}
+
+static void fill_det_logits(uint32_t h, float *out) {
+    for (uint32_t i = 0; i < MOCK_VOCAB; i++) out[i] = -5.0f;
+    uint32_t pick = 10u + (h % 40u); /* never EOS unless explicitly forced */
+    out[pick] = 10.0f;
+}
+
+static chonk_kv_pool_t *mb_kv_pool(void *ctx) { return ((mock_be_t *)ctx)->kv_pool; }
+static uint32_t mb_seq_pos(void *ctx, uint32_t s) { return ((mock_be_t *)ctx)->seq_pos[s]; }
+
+static void mb_reset(void *ctx, uint32_t s) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    for (uint32_t p = 0; p < m->pages_alloc[s]; p++) {
+        chonk_kv_pool_release(m->kv_pool, m->ptab[s][p]);
+    }
+    m->pages_alloc[s] = 0;
+    m->seq_pos[s] = 0;
+    m->gdp_hash[s] = 0x811C9DC5u;
+}
+
+static int mb_ensure_pages(mock_be_t *m, uint32_t s, uint32_t n_kv) {
+    uint32_t need = (n_kv + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS;
+    if (need > MOCK_MAX_PAGES) return -1;
+    if (need > m->pages_alloc[s]) {
+        uint32_t add = need - m->pages_alloc[s];
+        if (chonk_kv_pool_alloc_pages(m->kv_pool, add, &m->ptab[s][m->pages_alloc[s]]) != CHONK_KV_OK) {
+            return -1;
+        }
+        m->pages_alloc[s] = need;
+    }
+    return 0;
+}
+
+static int mb_prefill(void *ctx, uint32_t s, const int32_t *toks, uint32_t n,
+                      bool compute_logits, float *out_lg) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    if (mb_ensure_pages(m, s, m->seq_pos[s] + n) != 0) return -1;
+    for (uint32_t i = 0; i < n; i++) {
+        m->gdp_hash[s] = hash_step(m->gdp_hash[s], toks[i]);
+        uint32_t p = (m->seq_pos[s] + i) / CHONK_KV_PAGE_TOKENS;
+        m->kv_page_val[m->ptab[s][p]] = m->gdp_hash[s];
+    }
+    m->seq_pos[s] += n;
+    if (compute_logits && out_lg) fill_det_logits(m->gdp_hash[s], out_lg);
+    return 0;
+}
+
+static int mb_decode_batch(void *ctx, const uint32_t *sids, const int32_t *toks,
+                           uint32_t B, float *out_lg) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    if (B > m->max_batch_seen) m->max_batch_seen = B;
+    for (uint32_t b = 0; b < B; b++) {
+        uint32_t s = sids[b];
+        if (mb_ensure_pages(m, s, m->seq_pos[s] + 1u) != 0) return -1;
+        m->gdp_hash[s] = hash_step(m->gdp_hash[s], toks[b]);
+        uint32_t p = m->seq_pos[s] / CHONK_KV_PAGE_TOKENS;
+        m->kv_page_val[m->ptab[s][p]] = m->gdp_hash[s];
+        m->seq_pos[s]++;
+        fill_det_logits(m->gdp_hash[s], out_lg + (size_t)b * MOCK_VOCAB);
+    }
+    return 0;
+}
+
+static int mb_export_gdp(void *ctx, uint32_t s, void *out) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    memset(out, 0, MOCK_GDP_BYTES);
+    memcpy(out, &m->gdp_hash[s], sizeof(uint32_t));
+    return 0;
+}
+static int mb_import_gdp(void *ctx, uint32_t s, const void *in) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    memcpy(&m->gdp_hash[s], in, sizeof(uint32_t));
+    return 0;
+}
+static int mb_get_pages(void *ctx, uint32_t s, uint32_t *out, uint32_t maxp, uint32_t *nfull) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    uint32_t nf = m->seq_pos[s] / CHONK_KV_PAGE_TOKENS;
+    *nfull = nf;
+    if (out && nf > 0) {
+        if (nf > maxp) return -1;
+        memcpy(out, m->ptab[s], nf * sizeof(uint32_t));
+    }
+    return 0;
+}
+static int mb_attach_pages(void *ctx, uint32_t s, const uint32_t *pp, uint32_t np, const void *gdp) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    mb_reset(ctx, s);
+    for (uint32_t p = 0; p < np; p++) {
+        chonk_kv_pool_retain(m->kv_pool, pp[p]);
+        m->ptab[s][p] = pp[p];
+    }
+    m->pages_alloc[s] = np;
+    m->seq_pos[s] = np * CHONK_KV_PAGE_TOKENS;
+    return mb_import_gdp(ctx, s, gdp);
+}
+static int mb_export_kv(void *ctx, uint32_t s, uint32_t np, void *out) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    uint8_t *dst = (uint8_t *)out;
+    for (uint32_t p = 0; p < np; p++) {
+        memset(dst, 0, MOCK_KV_BYTES);
+        memcpy(dst, &m->kv_page_val[m->ptab[s][p]], sizeof(uint32_t));
+        dst += MOCK_KV_BYTES;
+    }
+    return 0;
+}
+static int mb_import_kv(void *ctx, uint32_t s, uint32_t np, const void *in) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    mb_reset(ctx, s);
+    if (chonk_kv_pool_alloc_pages(m->kv_pool, np, m->ptab[s]) != CHONK_KV_OK) return -1;
+    m->pages_alloc[s] = np;
+    const uint8_t *src = (const uint8_t *)in;
+    for (uint32_t p = 0; p < np; p++) {
+        memcpy(&m->kv_page_val[m->ptab[s][p]], src, sizeof(uint32_t));
+        src += MOCK_KV_BYTES;
+    }
+    m->seq_pos[s] = np * CHONK_KV_PAGE_TOKENS;
+    return 0;
+}
+
+/* Mock MTP hooks: predicts exact deterministic next token! */
+static int mb_mtp_prefill(void *ctx, const int32_t *toks, uint32_t n, float *out_lg) {
+    return mb_prefill(ctx, 0u, toks, n, true, out_lg);
+}
+static int mb_mtp_draft(void *ctx, int32_t id_last, uint32_t K, float temp,
+                        float p_min, uint64_t *rng, int32_t *out_ids, float *out_p) {
+    (void)temp; (void)p_min; (void)rng; (void)out_p;
+    mock_be_t *m = (mock_be_t *)ctx;
+    uint32_t h = hash_step(m->gdp_hash[0], id_last);
+    for (uint32_t k = 0; k < K; k++) {
+        int32_t pred = (int32_t)(10u + (h % 40u));
+        out_ids[k] = pred;
+        h = hash_step(h, pred);
+    }
+    return (int)K;
+}
+static int mb_mtp_verify(void *ctx, int32_t id_last, const int32_t *d, uint32_t nd, float *out_lg) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    m->mtp_verify_pos0 = m->seq_pos[0];
+    m->mtp_verify_nd   = nd;
+    uint32_t h = m->gdp_hash[0];
+    for (uint32_t i = 0; i <= nd; i++) {
+        int32_t tok = (i == 0) ? id_last : d[i - 1];
+        h = hash_step(h, tok);
+        m->mtp_verify_hashes[i] = h;
+        fill_det_logits(h, out_lg + (size_t)i * MOCK_VOCAB);
+    }
+    return 0;
+}
+static int mb_mtp_commit(void *ctx, uint32_t n_acc, const int32_t *d) {
+    (void)d;
+    mock_be_t *m = (mock_be_t *)ctx;
+    m->gdp_hash[0] = m->mtp_verify_hashes[n_acc];
+    m->seq_pos[0]  = m->mtp_verify_pos0 + n_acc + 1u;
+    return mb_ensure_pages(m, 0u, m->seq_pos[0]);
+}
+
+static void init_mock(mock_be_t *m, chonk_sched_backend_t *be, uint32_t n_slots, bool has_mtp) {
+    memset(m, 0, sizeof(*m));
+    chonk_kv_slab_callbacks_t cbs = { mock_slab_alloc, mock_slab_free, m };
+    m->kv_pool = chonk_kv_pool_create(&cbs, 1u);
+    chonk_kv_pool_set_max_slabs(m->kv_pool, 2u);
+    m->n_slots = n_slots;
+    m->has_mtp = has_mtp;
+    for (uint32_t i = 0; i < n_slots; i++) m->gdp_hash[i] = 0x811C9DC5u;
+
+    *be = (chonk_sched_backend_t){
+        .ctx             = m,
+        .vocab_size      = MOCK_VOCAB,
+        .eos_token       = MOCK_EOS,
+        .n_slots         = n_slots,
+        .has_mtp         = has_mtp,
+        .gdp_state_bytes = MOCK_GDP_BYTES,
+        .kv_page_bytes   = MOCK_KV_BYTES,
+        .kv_pool         = mb_kv_pool,
+        .slot_reset      = mb_reset,
+        .slot_seq_pos    = mb_seq_pos,
+        .slot_prefill    = mb_prefill,
+        .decode_batch    = mb_decode_batch,
+        .export_gdp      = mb_export_gdp,
+        .import_gdp      = mb_import_gdp,
+        .get_pages       = mb_get_pages,
+        .attach_pages    = mb_attach_pages,
+        .export_kv       = mb_export_kv,
+        .import_kv       = mb_import_kv,
+        .mtp_prefill     = has_mtp ? mb_mtp_prefill : NULL,
+        .mtp_draft       = has_mtp ? mb_mtp_draft : NULL,
+        .mtp_verify      = has_mtp ? mb_mtp_verify : NULL,
+        .mtp_commit      = has_mtp ? mb_mtp_commit : NULL,
+    };
+}
+
+typedef struct {
+    int32_t               toks[256];
+    uint32_t              n_toks;
+    bool                  done;
+    chonk_finish_reason_t reason;
+    uint32_t              cache_read;
+    chonk_cache_source_t  cache_src;
+    uint32_t              done_step;
+} rec_t;
+
+static uint32_t g_step_counter = 0;
+
+static void on_tok(uint64_t req_id, int32_t tok_id, bool is_done,
+                   chonk_finish_reason_t reason, uint32_t prompt_tokens,
+                   uint32_t cache_read_tokens, chonk_cache_source_t cache_src,
+                   void *user) {
+    (void)req_id; (void)prompt_tokens;
+    rec_t *r = (rec_t *)user;
+    if (tok_id >= 0 && r->n_toks < 256u) r->toks[r->n_toks++] = tok_id;
+    r->cache_read = cache_read_tokens;
+    r->cache_src  = cache_src;
+    if (is_done) {
+        r->done = true;
+        r->reason = reason;
+        r->done_step = g_step_counter;
+    }
+}
+
+int main(void) {
+    int32_t prompt_a[512];
+    for (int i = 0; i < 512; i++) prompt_a[i] = 100 + i;
+
+    /* 1) 4-slot concurrent continuous batching + utility lane isolation. */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 5u, false);
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .prefill_chunk_active = 128u, .prefill_chunk_idle = 256u,
+            .max_queue_main = 8u, .max_queue_utility = 4u, .max_ram_ckpts = 4u,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        /* Saturate all 4 main slots + 2 queued main requests. */
+        rec_t mrec[6] = {0};
+        uint32_t mlens[6] = { 100, 150, 260, 400, 120, 120 };
+        for (int i = 0; i < 6; i++) {
+            chonk_sched_req_t rq = {
+                .prompt_tokens = prompt_a, .n_prompt = mlens[i],
+                .max_tokens = 12u, .lane = CHONK_LANE_MAIN,
+                .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &mrec[i],
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &rq, NULL) == CHONK_SCHED_OK);
+        }
+        /* Submit a utility request while main lane is completely saturated! */
+        rec_t urec = {0};
+        chonk_sched_req_t urq = {
+            .prompt_tokens = prompt_a, .n_prompt = 40u,
+            .max_tokens = 5u, .lane = CHONK_LANE_UTILITY,
+            .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &urec,
+        };
+        urq.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &urq, NULL) == CHONK_SCHED_OK);
+
+        g_step_counter = 0;
+        while (chonk_sched_step(sc) > 0) g_step_counter++;
+
+        for (int i = 0; i < 6; i++) {
+            assert(mrec[i].done && mrec[i].reason == CHONK_FINISH_LENGTH);
+            assert(mrec[i].n_toks == 12u);
+        }
+        assert(urec.done && urec.reason == CHONK_FINISH_LENGTH && urec.n_toks == 5u);
+        /* Utility completed BEFORE queued main requests 4 and 5! */
+        assert(urec.done_step < mrec[4].done_step);
+        assert(mb.max_batch_seen >= 4u);
+
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+        printf("  [PASS] S1+S2: 4-slot continuous batching (max_B=%u) + utility isolation\n",
+               mb.max_batch_seen);
+    }
+
+    /* 2) L1 RAM CoW prefix sharing + image-page non-sharing + L2 SSD shelf reboot! */
+    {
+        char sdir[] = "/tmp/chonk_test_sched_shelf_XXXXXX";
+        assert(mkdtemp(sdir) != NULL);
+        chonk_shelf *shelf = chonk_shelf_open(sdir, 16u * 1024u * 1024u, 0xCAFEBABEULL, CHONK_SHELF_KV_Q8_0);
+        assert(shelf != NULL);
+
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 5u, false);
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .max_ram_ckpts = 4u, .shelf = shelf,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        /* Run prompt A (192 tok) -> saves L1 checkpoint covering 192 tok (3 pages). */
+        rec_t r1 = {0}, r2 = {0}, r3 = {0};
+        chonk_sched_req_t rq1 = {
+            .prompt_tokens = prompt_a, .n_prompt = 192u, .max_tokens = 8u,
+            .sampler = chonk_sampler_params_default(), .on_token = on_tok, .user = &r1,
+        };
+        rq1.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq1, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r1.done && r1.cache_src == CHONK_CACHE_MISS);
+
+        /* Run prompt B (210 tok sharing first 192 tok) -> L1 RAM hit (192 tok)! */
+        chonk_sched_req_t rq2 = {
+            .prompt_tokens = prompt_a, .n_prompt = 210u, .max_tokens = 8u,
+            .sampler = chonk_sampler_params_default(), .on_token = on_tok, .user = &r2,
+        };
+        rq2.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq2, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r2.done && r2.cache_src == CHONK_CACHE_L1_RAM && r2.cache_read == 192u);
+
+        /* Run prompt C with image token at pos 70 -> stops before page 1 (shares only 64 tok?
+         * Wait: ckpt is at page 3 (192), so page 0 has no ckpt -> miss, never shares image page!). */
+        uint8_t img_mask[210] = {0};
+        img_mask[70] = 1;
+        chonk_sched_req_t rq3 = {
+            .prompt_tokens = prompt_a, .n_prompt = 210u, .has_image_mask = img_mask,
+            .max_tokens = 4u, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r3,
+        };
+        rq3.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq3, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r3.done && r3.cache_read <= 64u);
+
+        /* Clean SIGTERM flush -> destroy scheduler -> fresh reboot scheduler -> L2 shelf hit! */
+        uint32_t flushed = chonk_sched_flush_shelf(sc);
+        assert(flushed >= 1u);
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+
+        mock_be_t mb2; chonk_sched_backend_t be2;
+        init_mock(&mb2, &be2, 5u, false);
+        chonk_sched_t *sc2 = chonk_sched_create_with_backend(&be2, &cfg);
+        assert(sc2 != NULL);
+
+        rec_t r_reboot = {0};
+        chonk_sched_req_t rq_rb = {
+            .prompt_tokens = prompt_a, .n_prompt = 210u, .max_tokens = 8u,
+            .sampler = chonk_sampler_params_default(), .on_token = on_tok, .user = &r_reboot,
+        };
+        rq_rb.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc2, &rq_rb, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc2) > 0) {}
+        assert(r_reboot.done && r_reboot.cache_src == CHONK_CACHE_L2_SHELF);
+        assert(r_reboot.cache_read == 192u);
+        assert(memcmp(r_reboot.toks, r2.toks, 8u * sizeof(int32_t)) == 0);
+
+        chonk_sched_destroy(sc2);
+        chonk_kv_pool_destroy(mb2.kv_pool);
+        chonk_shelf_close(shelf);
+        char rmcmd[256];
+        snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", sdir);
+        (void)system(rmcmd);
+        printf("  [PASS] S3+S4: L1 CoW prefix (192 tok) + image-page rule + SIGTERM L2 SSD shelf reboot exact\n");
+    }
+
+    /* 3) Batch-adaptive MTP (B=1 on, B>=2 off) + Overload EBUSY + Cancellation. */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 5u, true /* has_mtp */);
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .max_queue_main = 2u, .max_queue_utility = 1u,
+            .enable_mtp = true, .mtp_k = 2u, .mtp_p_min = 0.4f,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        /* Solo B=1 with MTP enabled => runs MTP rounds! */
+        rec_t r_mtp = {0};
+        chonk_sched_req_t rqm = {
+            .prompt_tokens = prompt_a, .n_prompt = 32u, .max_tokens = 15u,
+            .sampler = chonk_sampler_params_default(), .on_token = on_tok, .user = &r_mtp,
+        };
+        rqm.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rqm, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        chonk_sched_stats_t st;
+        chonk_sched_get_stats(sc, &st);
+        assert(r_mtp.done && r_mtp.n_toks == 15u);
+        assert(st.mtp_rounds > 0 && st.mtp_accepted > 0);
+
+        /* Overload EBUSY when max_queue_main (2) exceeded + cancel clean teardown. */
+        rec_t r_o[3] = {0};
+        uint64_t ids[2] = {0};
+        chonk_sched_req_t rqo = {
+            .prompt_tokens = prompt_a, .n_prompt = 16u, .max_tokens = 10u,
+            .sampler = chonk_sampler_params_default(), .on_token = on_tok, .user = &r_o[0],
+        };
+        assert(chonk_sched_submit(sc, &rqo, &ids[0]) == CHONK_SCHED_OK);
+        rqo.user = &r_o[1];
+        assert(chonk_sched_submit(sc, &rqo, &ids[1]) == CHONK_SCHED_OK);
+        rqo.user = &r_o[2];
+        assert(chonk_sched_submit(sc, &rqo, NULL) == CHONK_SCHED_EBUSY);
+
+        assert(chonk_sched_cancel(sc, ids[0]) == CHONK_SCHED_OK);
+        assert(chonk_sched_cancel(sc, ids[1]) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r_o[0].done && r_o[0].reason == CHONK_FINISH_CANCELLED);
+        assert(r_o[1].done && r_o[1].reason == CHONK_FINISH_CANCELLED);
+
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+        printf("  [PASS] S5+S6: batch-adaptive MTP (rounds=%llu acc=%llu) + EBUSY + cancel\n",
+               (unsigned long long)st.mtp_rounds, (unsigned long long)st.mtp_accepted);
+    }
+
+    printf("test_scheduler: ALL 6 SCENARIOS PASSED\n");
+    return 0;
+}

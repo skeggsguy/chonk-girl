@@ -1,0 +1,214 @@
+/*
+ * chonk_scheduler.h — Continuous-batching multi-session scheduler for chonky-girl.
+ *
+ * Manages:
+ *   - 4 x 400K main slots (0..3) + optional 1 x 60K utility slot (4, X-Lane: utility)
+ *     sharing the unified 1.2M lazy-slab Q8_0 KV pool (chonk_kv_pool_t).
+ *   - L1 RAM CoW prefix sharing (chonk_prefix_tree_t + bounded FP32 GDP checkpoint pool).
+ *   - L2 External-SSD cold session shelf (chonk_shelf, 20 GiB hard LRU cap, F_NOCACHE):
+ *     spills on RAM eviction/release AND clean SIGTERM flush (chonk_sched_flush_shelf).
+ *   - Decode-priority chunked prefill interleaving (bounds p99 ITL under concurrent load).
+ *   - Batch-adaptive Native MTP (enabled at B=1 main with rolling EMA guard; disabled
+ *     at B>=2 in favor of ragged multi-slot decode_batch + 1-token utility piggyback).
+ *
+ * Threading: scheduler core runs on a single engine thread; request submission /
+ * cancellation / status queries are thread-safe via an internal mutex.
+ */
+#ifndef CHONK_SCHEDULER_H
+#define CHONK_SCHEDULER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "chonk_kv_pool.h"
+#include "chonk_model.h"
+#include "chonk_sampler.h"
+#include "chonk_shelf.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct chonk_sched chonk_sched_t;
+
+typedef enum {
+    CHONK_LANE_MAIN    = 0,
+    CHONK_LANE_UTILITY = 1,
+} chonk_lane_t;
+
+typedef enum {
+    CHONK_FINISH_NONE      = 0,
+    CHONK_FINISH_EOS       = 1,
+    CHONK_FINISH_LENGTH    = 2,
+    CHONK_FINISH_STOP      = 3,
+    CHONK_FINISH_CANCELLED = 4,
+    CHONK_FINISH_ERROR     = 5,
+} chonk_finish_reason_t;
+
+typedef enum {
+    CHONK_CACHE_MISS     = 0,
+    CHONK_CACHE_L1_RAM   = 1,
+    CHONK_CACHE_L2_SHELF = 2,
+} chonk_cache_source_t;
+
+enum {
+    CHONK_SCHED_OK     =  0,
+    CHONK_SCHED_EINVAL = -1,
+    CHONK_SCHED_EBUSY  = -2, /* queue full => HTTP 429/503 */
+    CHONK_SCHED_ENOMEM = -3,
+    CHONK_SCHED_EERR   = -4,
+};
+
+/* Optional grammar/logit-mask callback (Step 6 chonk_grammar integration).
+ * Fills mask[0..vocab-1] (1=allowed, 0=banned); return false to leave unmasked. */
+typedef bool (*chonk_sched_mask_fn)(uint64_t req_id, uint8_t *mask,
+                                    int32_t vocab, void *user);
+
+/* Called for every generated token (tok_id >= 0) and once on terminal event
+ * (is_done = true, tok_id may be -1 if finished without emitting a new token). */
+typedef void (*chonk_sched_token_cb)(uint64_t              req_id,
+                                     int32_t               tok_id,
+                                     bool                  is_done,
+                                     chonk_finish_reason_t reason,
+                                     uint32_t              prompt_tokens,
+                                     uint32_t              cache_read_tokens,
+                                     chonk_cache_source_t  cache_source,
+                                     void                 *user);
+
+/* Backend vtable: default uses live chonk_model_t; Tier-1 tests inject a mock. */
+typedef struct chonk_sched_backend {
+    void     *ctx;
+    uint32_t  vocab_size;
+    int32_t   eos_token;
+    uint32_t  n_slots;
+    bool      has_mtp;
+    size_t    gdp_state_bytes;
+    size_t    kv_page_bytes;
+    chonk_kv_pool_t *(*kv_pool)(void *ctx);
+    void (*slot_reset)(void *ctx, uint32_t slot);
+    uint32_t (*slot_seq_pos)(void *ctx, uint32_t slot);
+    int  (*slot_prefill)(void *ctx, uint32_t slot, const int32_t *tokens,
+                         uint32_t n_tokens, bool compute_logits,
+                         float *out_logits_last);
+    int  (*decode_batch)(void *ctx, const uint32_t *slot_ids,
+                         const int32_t *tokens, uint32_t B,
+                         float *out_logits_flat);
+    int  (*export_gdp)(void *ctx, uint32_t slot, void *out_gdp);
+    int  (*import_gdp)(void *ctx, uint32_t slot, const void *gdp_buf);
+    int  (*get_pages)(void *ctx, uint32_t slot, uint32_t *out_ppages,
+                      uint32_t max_pages, uint32_t *out_n_full);
+    int  (*attach_pages)(void *ctx, uint32_t slot, const uint32_t *ppages,
+                         uint32_t n_pages, const void *gdp_ckpt);
+    int  (*export_kv)(void *ctx, uint32_t slot, uint32_t n_pages, void *out_kv);
+    int  (*import_kv)(void *ctx, uint32_t slot, uint32_t n_pages, const void *kv_buf);
+    /* Optional MTP hooks (slot 0 only). */
+    int  (*mtp_prefill)(void *ctx, const int32_t *tokens, uint32_t n_tokens,
+                        float *out_logits_last);
+    int  (*mtp_draft)(void *ctx, int32_t id_last, uint32_t K, float temp,
+                      float p_min, uint64_t *rng_state, int32_t *out_draft_ids,
+                      float *out_draft_probs_flat);
+    int  (*mtp_verify)(void *ctx, int32_t id_last, const int32_t *draft_ids,
+                       uint32_t n_draft, float *out_logits_all);
+    int  (*mtp_commit)(void *ctx, uint32_t n_acc, const int32_t *draft_ids);
+} chonk_sched_backend_t;
+
+typedef struct chonk_sched_cfg {
+    uint32_t n_main_slots;         /* default: 4 (slots 0..3)                 */
+    bool     enable_utility_lane;  /* default: true (slot 4, 60K cap)         */
+    uint32_t main_max_ctx;         /* default: 409600 (400K)                  */
+    uint32_t utility_max_ctx;      /* default: 61440  (60K)                   */
+    uint32_t max_queue_main;       /* default: 16 (overload => EBUSY / 429)   */
+    uint32_t max_queue_utility;    /* default: 8                              */
+    uint32_t prefill_chunk_active; /* default: 256 (while decoders active)    */
+    uint32_t prefill_chunk_idle;   /* default: 512 (no decoders active)       */
+    uint32_t max_ram_ckpts;        /* default: 8 (~241 MiB FP32 GDP L1 cache) */
+    bool     enable_mtp;           /* default: true if backend has_mtp        */
+    uint32_t mtp_k;                /* default: 2 (1..4)                       */
+    float    mtp_p_min;            /* default: 0.4f                           */
+    chonk_shelf *shelf;            /* optional L2 external-SSD shelf (borrowed)*/
+} chonk_sched_cfg_t;
+
+typedef struct chonk_sched_req {
+    const int32_t         *prompt_tokens;
+    uint32_t               n_prompt;
+    const uint8_t         *has_image_mask; /* optional [n_prompt] (multimodal CoW rule) */
+    uint32_t               max_tokens;     /* max generated tokens (default 512) */
+    chonk_lane_t           lane;
+    chonk_sampler_params_t sampler;
+    int32_t                stop_tokens[8];
+    uint32_t               n_stop_tokens;
+    chonk_sched_mask_fn    mask_fn;        /* optional grammar mask hook */
+    chonk_sched_token_cb   on_token;       /* required callback          */
+    void                  *user;
+} chonk_sched_req_t;
+
+typedef struct chonk_sched_slot_info {
+    uint32_t     slot_id;
+    chonk_lane_t lane;
+    bool         busy;
+    bool         prefilling;
+    uint64_t     req_id;
+    uint32_t     seq_pos;
+    uint32_t     max_ctx;
+    uint32_t     prompt_tokens;
+    uint32_t     cache_read_tokens;
+    uint32_t     generated_tokens;
+} chonk_sched_slot_info_t;
+
+typedef struct chonk_sched_stats {
+    uint64_t steps;
+    uint64_t decode_batches;
+    uint64_t mtp_rounds;
+    uint64_t mtp_drafted;
+    uint64_t mtp_accepted;
+    uint64_t prefill_chunks;
+    uint64_t l1_ram_hits;
+    uint64_t l2_shelf_hits;
+    uint64_t cache_misses;
+    uint64_t shelf_spills;
+    uint32_t active_main;
+    uint32_t active_utility;
+    uint32_t queued_main;
+    uint32_t queued_utility;
+    double   mtp_accept_ema;
+} chonk_sched_stats_t;
+
+/* Create scheduler backed by a live chonk_model_t (eos_token from tokenizer). */
+chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
+                                  const chonk_sched_cfg_t *cfg);
+
+/* Create scheduler with an explicit backend vtable (for Tier-1 unit tests). */
+chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *backend,
+                                               const chonk_sched_cfg_t     *cfg);
+
+/* Destroy scheduler (releases slots, L1 checkpoints, prefix tree). Does NOT
+ * close the borrowed chonk_shelf or free chonk_model_t. */
+void chonk_sched_destroy(chonk_sched_t *s);
+
+/* Submit a request. On success writes assigned req_id (>0) to *out_req_id and
+ * returns CHONK_SCHED_OK. Returns CHONK_SCHED_EBUSY if lane queue is full. */
+int chonk_sched_submit(chonk_sched_t *s, const chonk_sched_req_t *req,
+                       uint64_t *out_req_id);
+
+/* Cancel a queued or active request cleanly (idempotent). */
+int chonk_sched_cancel(chonk_sched_t *s, uint64_t req_id);
+
+/* Run one scheduler iteration (admit -> decode batch / MTP -> 1 prefill chunk).
+ * Returns >0 if work was performed, 0 if completely idle, <0 on fatal error. */
+int chonk_sched_step(chonk_sched_t *s);
+
+/* Flush all active slots and L1-cached checkpoints to L2 chonk_shelf (SIGTERM).
+ * Returns number of sessions flushed to shelf. */
+uint32_t chonk_sched_flush_shelf(chonk_sched_t *s);
+
+/* Thread-safe introspection for /slots and /health endpoints. */
+uint32_t chonk_sched_get_slots(chonk_sched_t *s, chonk_sched_slot_info_t *out,
+                               uint32_t max_out);
+void     chonk_sched_get_stats(chonk_sched_t *s, chonk_sched_stats_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CHONK_SCHEDULER_H */
