@@ -597,9 +597,10 @@ static int alloc_scratch(chonk_model_t *m) {
         m->sc.exp_offsets      = bump_alloc(b, &base, n_exp * sizeof(uint64_t));
         m->sc.exp_offsets_hit  = bump_alloc(b, &base, n_exp * sizeof(uint64_t));
         m->sc.exp_offsets_miss = bump_alloc(b, &base, n_exp * sizeof(uint64_t));
-        m->sc.grp_exp          = bump_alloc(b, &base, n_exp * sizeof(uint32_t));
-        m->sc.grp_start        = bump_alloc(b, &base, n_exp * sizeof(uint32_t));
-        m->sc.grp_count        = bump_alloc(b, &base, n_exp * sizeof(uint32_t));
+        const size_t max_tiles = n_exp + (T * k_exp + 63u) / 64u;
+        m->sc.grp_exp          = bump_alloc(b, &base, max_tiles * sizeof(uint32_t));
+        m->sc.grp_start        = bump_alloc(b, &base, max_tiles * sizeof(uint32_t));
+        m->sc.grp_count        = bump_alloc(b, &base, max_tiles * sizeof(uint32_t));
         m->sc.grp_pairs        = bump_alloc(b, &base, T * k_exp * sizeof(uint32_t));
         m->sc.slot_ids         = bump_alloc(b, &base, CHONK_MAX_SLOTS * sizeof(uint32_t));
         m->sc.slot_pos         = bump_alloc(b, &base, CHONK_MAX_SLOTS * sizeof(uint32_t));
@@ -1858,6 +1859,7 @@ static int forward_chunk(chonk_model_t         *m,
 
                 const bool use_grouped  = (T > 1u);
                 const bool use_moe_gemm = (T >= 16u);
+                uint32_t n_tiles = n_uniq;
                 if (use_grouped) {
                     uint32_t *g_exp   = (uint32_t *)arg_host_ptr(m->sc.grp_exp);
                     uint32_t *g_start = (uint32_t *)arg_host_ptr(m->sc.grp_start);
@@ -1865,13 +1867,26 @@ static int forward_chunk(chonk_model_t         *m,
                     uint32_t *g_pairs = (uint32_t *)arg_host_ptr(m->sc.grp_pairs);
                     uint32_t cur_off[512];
                     uint32_t run = 0;
+                    n_tiles = 0;
                     for (uint32_t a = 0; a < n_uniq; a++) {
                         uint32_t e = uniq[a];
-                        g_exp[a] = e;
-                        g_start[a] = run;
-                        g_count[a] = exp_cnt[e];
+                        uint32_t cnt = exp_cnt[e];
                         cur_off[e] = run;
-                        run += exp_cnt[e];
+                        if (use_moe_gemm) {
+                            for (uint32_t off = 0; off < cnt; off += 64u) {
+                                uint32_t tc = (cnt - off < 64u) ? (cnt - off) : 64u;
+                                g_exp[n_tiles]   = e;
+                                g_start[n_tiles] = run + off;
+                                g_count[n_tiles] = tc;
+                                n_tiles++;
+                            }
+                        } else {
+                            g_exp[n_tiles]   = e;
+                            g_start[n_tiles] = run;
+                            g_count[n_tiles] = cnt;
+                            n_tiles++;
+                        }
+                        run += cnt;
                     }
                     for (uint32_t t = 0; t < T; t++) {
                         for (uint32_t j = 0; j < k_exp; j++) {
@@ -1935,24 +1950,24 @@ static int forward_chunk(chonk_model_t         *m,
                                                           m->sc.exp_offsets, m->sc.grp_exp,
                                                           m->sc.grp_start, m->sc.grp_count,
                                                           m->sc.grp_pairs, m->sc.moe_mid,
-                                                          n_uniq, k_exp, D_lat, d_ff_exp, 16.0f)
+                                                          n_tiles, k_exp, D_lat, d_ff_exp, 16.0f)
                             : chonk_ops_moe_mxfp4_up_grouped(m->ops, cmd, m->sc.x_lat, pool_arg,
                                                              m->sc.exp_offsets, m->sc.grp_exp,
                                                              m->sc.grp_start, m->sc.grp_count,
                                                              m->sc.grp_pairs, m->sc.moe_mid,
-                                                             n_uniq, k_exp, D_lat, d_ff_exp, 16.0f);
+                                                             n_tiles, k_exp, D_lat, d_ff_exp, 16.0f);
                         if (!ok_up) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
                         bool ok_dn = use_moe_gemm
                             ? chonk_ops_moe_mxfp4_down_gemm(m->ops, cmd, m->sc.moe_mid, pool_arg,
                                                             m->sc.exp_offsets, m->sc.grp_exp,
                                                             m->sc.grp_start, m->sc.grp_count,
                                                             m->sc.grp_pairs, m->sc.pair_lat,
-                                                            n_uniq, k_exp, D_lat, d_ff_exp, m->up_bytes)
+                                                            n_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes)
                             : chonk_ops_moe_mxfp4_down_grouped(m->ops, cmd, m->sc.moe_mid, pool_arg,
                                                                m->sc.exp_offsets, m->sc.grp_exp,
                                                                m->sc.grp_start, m->sc.grp_count,
                                                                m->sc.grp_pairs, m->sc.pair_lat,
-                                                               n_uniq, k_exp, D_lat, d_ff_exp, m->up_bytes);
+                                                               n_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes);
                         if (!ok_dn) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
                         if (!chonk_ops_moe_weighted_reduce(m->ops, cmd, m->sc.pair_lat,
                                                            m->sc.topk_w, m->sc.lat_out,
@@ -2005,18 +2020,34 @@ static int forward_chunk(chonk_model_t         *m,
                                                           m->sc.exp_offsets_hit, m->sc.grp_exp,
                                                           m->sc.grp_start, m->sc.grp_count,
                                                           m->sc.grp_pairs, m->sc.moe_mid,
-                                                          n_uniq, k_exp, D_lat, d_ff_exp, 16.0f)
+                                                          n_tiles, k_exp, D_lat, d_ff_exp, 16.0f)
                             : (use_grouped
                                 ? chonk_ops_moe_mxfp4_up_grouped(m->ops, hit_cmd, m->sc.x_lat, pool_arg,
                                                                  m->sc.exp_offsets_hit, m->sc.grp_exp,
                                                                  m->sc.grp_start, m->sc.grp_count,
                                                                  m->sc.grp_pairs, m->sc.moe_mid,
-                                                                 n_uniq, k_exp, D_lat, d_ff_exp, 16.0f)
+                                                                 n_tiles, k_exp, D_lat, d_ff_exp, 16.0f)
                                 : chonk_ops_moe_mxfp4_up(m->ops, hit_cmd, m->sc.x_lat, pool_arg,
                                                          m->sc.exp_offsets_hit, m->sc.topk_ids,
                                                          m->sc.moe_mid, T, k_exp, D_lat,
                                                          d_ff_exp, 16.0f));
                         if (!ok_hit) { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                        /* Also overlap RAM-hit moe_down inside hit_cmd (disjoint (t,j) rows)! */
+                        if (use_grouped) {
+                            chonk_metal_cmd_barrier(hit_cmd);
+                            bool ok_hdn = use_moe_gemm
+                                ? chonk_ops_moe_mxfp4_down_gemm(m->ops, hit_cmd, m->sc.moe_mid, pool_arg,
+                                                                m->sc.exp_offsets_hit, m->sc.grp_exp,
+                                                                m->sc.grp_start, m->sc.grp_count,
+                                                                m->sc.grp_pairs, m->sc.pair_lat,
+                                                                n_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes)
+                                : chonk_ops_moe_mxfp4_down_grouped(m->ops, hit_cmd, m->sc.moe_mid, pool_arg,
+                                                                   m->sc.exp_offsets_hit, m->sc.grp_exp,
+                                                                   m->sc.grp_start, m->sc.grp_count,
+                                                                   m->sc.grp_pairs, m->sc.pair_lat,
+                                                                   n_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes);
+                            if (!ok_hdn) { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                        }
                     }
                     if (!chonk_metal_cmd_commit_async(hit_cmd))
                         { chonk_metal_cmd_free(hit_cmd); chonk_desk_unpin(m->desk, &dplan); goto fail; }
@@ -2036,7 +2067,7 @@ static int forward_chunk(chonk_model_t         *m,
                         goto fail;
                     }
 
-                    /* Phase 2: encode miss moe_up + down + tail and DEFER unpin! */
+                    /* Phase 2: encode miss moe_up + miss moe_down + reduce and DEFER unpin! */
                     cmd = chonk_metal_cmd_begin(m->metal, false);
                     if (!cmd) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
 
@@ -2046,25 +2077,27 @@ static int forward_chunk(chonk_model_t         *m,
                                                           m->sc.exp_offsets_miss, m->sc.grp_exp,
                                                           m->sc.grp_start, m->sc.grp_count,
                                                           m->sc.grp_pairs, m->sc.moe_mid,
-                                                          n_uniq, k_exp, D_lat, d_ff_exp, 16.0f)
+                                                          n_tiles, k_exp, D_lat, d_ff_exp, 16.0f)
                             : chonk_ops_moe_mxfp4_up_grouped(m->ops, cmd, m->sc.x_lat, pool_arg,
                                                              m->sc.exp_offsets_miss, m->sc.grp_exp,
                                                              m->sc.grp_start, m->sc.grp_count,
                                                              m->sc.grp_pairs, m->sc.moe_mid,
-                                                             n_uniq, k_exp, D_lat, d_ff_exp, 16.0f);
+                                                             n_tiles, k_exp, D_lat, d_ff_exp, 16.0f);
                         if (!ok_up) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                        chonk_metal_cmd_barrier(cmd);
                         bool ok_dn = use_moe_gemm
                             ? chonk_ops_moe_mxfp4_down_gemm(m->ops, cmd, m->sc.moe_mid, pool_arg,
-                                                            m->sc.exp_offsets, m->sc.grp_exp,
+                                                            m->sc.exp_offsets_miss, m->sc.grp_exp,
                                                             m->sc.grp_start, m->sc.grp_count,
                                                             m->sc.grp_pairs, m->sc.pair_lat,
-                                                            n_uniq, k_exp, D_lat, d_ff_exp, m->up_bytes)
+                                                            n_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes)
                             : chonk_ops_moe_mxfp4_down_grouped(m->ops, cmd, m->sc.moe_mid, pool_arg,
-                                                               m->sc.exp_offsets, m->sc.grp_exp,
+                                                               m->sc.exp_offsets_miss, m->sc.grp_exp,
                                                                m->sc.grp_start, m->sc.grp_count,
                                                                m->sc.grp_pairs, m->sc.pair_lat,
-                                                               n_uniq, k_exp, D_lat, d_ff_exp, m->up_bytes);
+                                                               n_tiles, k_exp, D_lat, d_ff_exp, m->up_bytes);
                         if (!ok_dn) { chonk_desk_unpin(m->desk, &dplan); goto fail; }
+                        chonk_metal_cmd_barrier(cmd);
                         if (!chonk_ops_moe_weighted_reduce(m->ops, cmd, m->sc.pair_lat,
                                                            m->sc.topk_w, m->sc.lat_out,
                                                            T, k_exp, D_lat))
@@ -2432,10 +2465,17 @@ static int mtp_forward_chunk(chonk_model_t         *m,
         uint32_t *g_pairs = (uint32_t *)arg_host_ptr(m->sc.grp_pairs);
         uint32_t cur_off[512];
         uint32_t run = 0;
+        uint32_t n_tiles = 0;
         for (uint32_t a = 0; a < n_uniq; a++) {
             uint32_t e = uniq[a];
-            g_exp[a] = e; g_start[a] = run; g_count[a] = exp_cnt[e];
-            cur_off[e] = run; run += exp_cnt[e];
+            uint32_t cnt = exp_cnt[e];
+            cur_off[e] = run;
+            for (uint32_t off = 0; off < cnt; off += 64u) {
+                uint32_t tc = (cnt - off < 64u) ? (cnt - off) : 64u;
+                g_exp[n_tiles] = e; g_start[n_tiles] = run + off; g_count[n_tiles] = tc;
+                n_tiles++;
+            }
+            run += cnt;
         }
         for (uint32_t t = 0; t < T; t++) {
             for (uint32_t j = 0; j < k_exp; j++) {
@@ -2447,10 +2487,10 @@ static int mtp_forward_chunk(chonk_model_t         *m,
         if (!cmd) goto fail;
         if (!chonk_ops_moe_mxfp4_up_gemm(m->ops, cmd, m->sc.x_lat, exps_pool_arg, exps_offs_arg,
                                          m->sc.grp_exp, m->sc.grp_start, m->sc.grp_count, m->sc.grp_pairs,
-                                         m->sc.moe_mid, n_uniq, k_exp, D_lat, d_ff_exp, 16.0f)) goto fail;
+                                         m->sc.moe_mid, n_tiles, k_exp, D_lat, d_ff_exp, 16.0f)) goto fail;
         if (!chonk_ops_moe_mxfp4_down_gemm(m->ops, cmd, m->sc.moe_mid, exps_pool_arg, exps_offs_arg,
                                            m->sc.grp_exp, m->sc.grp_start, m->sc.grp_count, m->sc.grp_pairs,
-                                           m->sc.pair_lat, n_uniq, k_exp, D_lat, d_ff_exp, m->mtp.up_bytes)) goto fail;
+                                           m->sc.pair_lat, n_tiles, k_exp, D_lat, d_ff_exp, m->mtp.up_bytes)) goto fail;
         if (!chonk_ops_moe_weighted_reduce(m->ops, cmd, m->sc.pair_lat, m->sc.topk_w, m->sc.lat_out,
                                            T, k_exp, D_lat)) goto fail;
     } else {

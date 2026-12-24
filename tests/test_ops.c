@@ -953,7 +953,107 @@ int main(void) {
     test_grouped_moe_and_paged_kv(ctx, ops);
     test_step4_fusions_and_gdp_snaps(ctx, ops);
     test_step5_ragged_slots(ctx, ops);
-    printf("test_ops: ALL 35 KERNELS PASSED\n");
+
+    /* R2-3: Metal 4 matmul2d Tensor Core Chunked Lightning Indexer (asymmetric T=37, n_kv=131, D_idx=128) */
+    {
+        const uint32_t T = 37, N_KV = 131, POS0 = N_KV - T, H_IDX = 4, D_IDX = 128, TOPK = 16;
+        const uint32_t K_BYTES = 256u / 32u * 34u;
+        const uint32_t I_BYTES = D_IDX / 32u * 34u;
+        const uint32_t N_PAGES = (N_KV + 63u) / 64u;
+        const uint32_t SLAB_ROWS = N_PAGES * 64u;
+        const uint64_t k_off = 0, v_off = (uint64_t)SLAB_ROWS * K_BYTES, i_off = 2u * (uint64_t)SLAB_ROWS * K_BYTES;
+        chonk_metal_buffer *slab  = chonk_buf_new(ctx, i_off + (uint64_t)SLAB_ROWS * I_BYTES);
+        assert(chonk_metal_residency_add(ctx, slab) && chonk_metal_residency_commit(ctx));
+        chonk_metal_buffer *sptrs = chonk_buf_new(ctx, sizeof(uint64_t));
+        chonk_metal_buffer *ptab  = chonk_buf_new(ctx, N_PAGES * sizeof(uint32_t));
+        chonk_metal_buffer *bk    = chonk_buf_new(ctx, N_KV * 256u * sizeof(float));
+        chonk_metal_buffer *bv    = chonk_buf_new(ctx, N_KV * 256u * sizeof(float));
+        chonk_metal_buffer *bi    = chonk_buf_new(ctx, N_KV * D_IDX * sizeof(float));
+        chonk_metal_buffer *bqi   = chonk_buf_new(ctx, T * H_IDX * D_IDX * sizeof(float));
+        chonk_metal_buffer *bwi   = chonk_buf_new(ctx, T * H_IDX * sizeof(float));
+        chonk_metal_buffer *bsc   = chonk_buf_new(ctx, T * N_KV * sizeof(float));
+        chonk_metal_buffer *btk   = chonk_buf_new(ctx, T * TOPK * sizeof(int32_t));
+        ((uint64_t *)chonk_buf_ptr(sptrs))[0] = chonk_buf_gpu_addr(slab);
+        for (uint32_t p = 0; p < N_PAGES; p++) ((uint32_t *)chonk_buf_ptr(ptab))[p] = p;
+        for (uint32_t i = 0; i < N_KV * 256u; i++) ((float *)chonk_buf_ptr(bk))[i] = frand() * 0.25f;
+        for (uint32_t i = 0; i < N_KV * 256u; i++) ((float *)chonk_buf_ptr(bv))[i] = frand() * 0.25f;
+        for (uint32_t i = 0; i < N_KV * D_IDX; i++) ((float *)chonk_buf_ptr(bi))[i] = frand() * 0.5f;
+        for (uint32_t i = 0; i < T * H_IDX * D_IDX; i++) ((float *)chonk_buf_ptr(bqi))[i] = frand() * 0.5f;
+        for (uint32_t i = 0; i < T * H_IDX; i++) ((float *)chonk_buf_ptr(bwi))[i] = frand() * 1.0f;
+        chonk_metal_cmd *cmd = chonk_metal_cmd_begin(ctx, false);
+        assert(chonk_ops_kv_store_q8_paged(ops, cmd, arg(bk), arg(bv), arg(bi),
+                                           arg(sptrs), arg(ptab), k_off, v_off, i_off,
+                                           0, N_KV, 256u, D_IDX));
+        chonk_metal_cmd_barrier(cmd);
+        assert(chonk_ops_lightning_indexer_paged(ops, cmd, arg(bqi), arg(sptrs), arg(ptab),
+                                                 arg(bwi), arg(bsc), arg(btk),
+                                                 i_off, POS0, T, N_KV, H_IDX, D_IDX, TOPK));
+        assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+        chonk_metal_cmd_free(cmd);
+        /* Verify scores against CPU FP32 reference over quantized Q8_0 keys */
+        const float *qip = (const float *)chonk_buf_ptr(bqi);
+        const float *wip = (const float *)chonk_buf_ptr(bwi);
+        const float *gsc = (const float *)chonk_buf_ptr(bsc);
+        const uint8_t *sp = (const uint8_t *)chonk_buf_ptr(slab);
+        const float w_scale = 1.0f / sqrtf((float)(H_IDX * D_IDX));
+        float max_e = 0.0f;
+        for (uint32_t t = 0; t < T; t++) {
+            for (uint32_t ik = 0; ik < N_KV; ik++) {
+                if (ik > POS0 + t) {
+                    assert(isinf(gsc[t * N_KV + ik]) && gsc[t * N_KV + ik] < 0.0f);
+                    continue;
+                }
+                const chonk_block_q8_0 *kr = (const chonk_block_q8_0 *)(
+                    sp + i_off + (size_t)ik * I_BYTES);
+                float kd[128]; chonk_dequant_q8_0(kr, kd, D_IDX);
+                float tot = 0.0f;
+                for (uint32_t h = 0; h < H_IDX; h++) {
+                    float d = 0.0f;
+                    for (uint32_t i = 0; i < D_IDX; i++) d += qip[(t * H_IDX + h) * D_IDX + i] * kd[i];
+                    tot += (d > 0.0f ? d : 0.0f) * wip[t * H_IDX + h] * w_scale;
+                }
+                float e = fabsf(gsc[t * N_KV + ik] - tot);
+                if (e > max_e) max_e = e;
+            }
+        }
+        printf("  r2-3 (M4 matmul2d tensor indexer T=37 N_KV=131 D=128): max_abs_diff=%.2e\n", max_e);
+        assert(max_e < 5e-3f);
+
+        /* R2-5a: Shared-KV Cooperative MQA Prefill (T=37, H_Q=8, D_KV=256) vs solo T=1 _paged */
+        const uint32_t HQ_P = 8;
+        chonk_metal_buffer *bq_p  = chonk_buf_new(ctx, T * HQ_P * 256u * sizeof(float));
+        chonk_metal_buffer *bo_pf = chonk_buf_new(ctx, T * HQ_P * 256u * sizeof(float));
+        chonk_metal_buffer *bo_s1 = chonk_buf_new(ctx, T * HQ_P * 256u * sizeof(float));
+        for (uint32_t i = 0; i < T * HQ_P * 256u; i++) ((float *)chonk_buf_ptr(bq_p))[i] = frand() * 0.5f;
+        cmd = chonk_metal_cmd_begin(ctx, false);
+        assert(chonk_ops_mqa_attn_paged(ops, cmd, arg(bq_p), arg(sptrs), arg(ptab), arg(btk), arg(bo_pf),
+                                        k_off, v_off, POS0, T, N_KV, HQ_P, 256u, TOPK, 1u));
+        assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+        chonk_metal_cmd_free(cmd);
+        for (uint32_t t = 0; t < T; t++) {
+            chonk_metal_buf_arg_t qt = { bq_p,  (size_t)t * HQ_P * 256u * sizeof(float) };
+            chonk_metal_buf_arg_t tt = { btk,   (size_t)t * TOPK * sizeof(int32_t) };
+            chonk_metal_buf_arg_t ot = { bo_s1, (size_t)t * HQ_P * 256u * sizeof(float) };
+            cmd = chonk_metal_cmd_begin(ctx, false);
+            assert(chonk_ops_mqa_attn_paged(ops, cmd, qt, arg(sptrs), arg(ptab), tt, ot,
+                                            k_off, v_off, POS0 + t, 1u, N_KV, HQ_P, 256u, TOPK, 1u));
+            assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+            chonk_metal_cmd_free(cmd);
+        }
+        float dmqa_pf = max_diff((const float *)chonk_buf_ptr(bo_pf),
+                                 (const float *)chonk_buf_ptr(bo_s1), T * HQ_P * 256u);
+        printf("  r2-5a (Shared-KV 8-head MQA prefill T=37 H=8 D=256): max_abs_diff=%.2e\n", dmqa_pf);
+        assert(dmqa_pf < 1e-3f);
+        chonk_buf_free(bq_p); chonk_buf_free(bo_pf); chonk_buf_free(bo_s1);
+
+        chonk_metal_residency_remove(ctx, slab);
+        chonk_metal_residency_commit(ctx);
+        chonk_buf_free(slab); chonk_buf_free(sptrs); chonk_buf_free(ptab);
+        chonk_buf_free(bk); chonk_buf_free(bv); chonk_buf_free(bi);
+        chonk_buf_free(bqi); chonk_buf_free(bwi); chonk_buf_free(bsc); chonk_buf_free(btk);
+    }
+
+    printf("test_ops: ALL 36 KERNELS PASSED\n");
 
     chonk_ops_free(ops);
     chonk_metal_free(ctx);

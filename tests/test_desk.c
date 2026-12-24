@@ -176,6 +176,46 @@ int main(void) {
     }
     for (uint32_t t = 0; t < 4u; ++t) assert(pthread_join(th[t], NULL) == 0);
 
+    /* 6. Cyclic-sweep MRU eviction test (prevents Belady/LRU 0% thrashing on prefill) */
+    {
+        const uint32_t C_SLOTS = 128u; /* 4 layers * 32 experts = 128; sweep 5 layers = 160 */
+        uint8_t *cpool = NULL;
+        assert(posix_memalign((void **)&cpool, 16384u, (size_t)C_SLOTS * SLOT_STRIDE) == 0);
+        chonk_desk_t *cdesk = chonk_desk_init(cpool, C_SLOTS, SLOT_STRIDE, 5u, 32u, 2u);
+        assert(cdesk != NULL);
+        assert(chonk_desk_add_drive(cdesk, 0u, fd0) == CHONK_DESK_OK);
+        for (uint32_t l = 0; l < 5u; ++l) {
+            for (uint32_t e = 0; e < 32u; ++e) {
+                /* Reuse existing synthetic file extents cyclically */
+                uint64_t off = (uint64_t)(((l % TEST_LAYERS) * TEST_EXPERTS + (e % TEST_EXPERTS)) *
+                               SLOT_STRIDE);
+                chonk_expert_loc_t loc = { .up_offset = off, .up_bytes = EXT_BYTES,
+                                           .down_offset = off + EXT_BYTES, .down_bytes = EXT_BYTES };
+                assert(chonk_desk_map_expert(cdesk, l, e, &loc) == CHONK_DESK_OK);
+            }
+        }
+        uint32_t all32[32];
+        for (uint32_t e = 0; e < 32u; ++e) all32[e] = e;
+        /* Pass 0: warm cache; Passes 1..3: measure steady-state cyclic hit rate (Belady OPT = 128/160 = 80%) */
+        uint64_t steady_hits = 0, steady_total = 0;
+        for (uint32_t pass = 0; pass < 4u; ++pass) {
+            for (uint32_t l = 0; l < 5u; ++l) {
+                chonk_desk_plan_t cp;
+                assert(chonk_desk_lookup_and_fetch(cdesk, l, all32, 32u, &cp) == CHONK_DESK_OK);
+                assert(chonk_desk_wait(cdesk, &cp) == CHONK_DESK_OK);
+                if (pass >= 1u) {
+                    steady_hits += cp.n_hits;
+                    steady_total += 32u;
+                }
+                chonk_desk_unpin(cdesk, &cp);
+            }
+        }
+        /* Under pure LRU, 5 layers in 4-layer cache = 0% hits! Under MRU = 80% hits! */
+        assert(steady_hits * 100u >= steady_total * 75u);
+        chonk_desk_destroy(cdesk);
+        free(cpool);
+    }
+
     chonk_desk_stats_t st;
     assert(chonk_desk_get_stats(desk, &st) == CHONK_DESK_OK);
     assert(st.io_errors == 0u);

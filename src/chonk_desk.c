@@ -65,6 +65,7 @@ struct chonk_desk {
     /* geometry */
     uint32_t max_slots;
     uint32_t active_slots;
+    uint32_t empty_slots;
     uint32_t n_layers;
     uint32_t n_experts_per_layer;
     uint32_t n_workers;
@@ -198,6 +199,7 @@ static void slot_release(chonk_desk_t *desk, int32_t idx, int count_eviction) {
         if (count_eviction) {
             atomic_fetch_add_explicit(&desk->st_evictions, 1, memory_order_relaxed);
         }
+        desk->empty_slots++;
     }
     s->state = CHONK_SLOT_EMPTY;
     s->io_err = 0;
@@ -386,27 +388,51 @@ static int desk_enqueue_job(chonk_desk_t *desk, uint32_t priority,
 }
 
 /*
- * Find a slot for a demand miss: first unpinned EMPTY slot within
- * active_slots, else the LRU victim (unpinned, not LOADING, idx <
- * active_slots). Returns slot index or -1. Caller holds mtx.
+ * Find a slot for a demand miss:
+ *   1) If empty_slots > 0, return the first unpinned EMPTY slot within
+ *      active_slots (O(1) since released/empty slots sit at lru_tail).
+ *   2) Otherwise, pick the first unpinned, non-LOADING slot within
+ *      active_slots:
+ *        - mru_victim == 0 (decode / small batch): walk from lru_tail (LRU).
+ *        - mru_victim != 0 (prefill sweep, n_unique >= 32): walk from lru_head
+ *          (MRU — Belady-optimal for cyclic layer sweeps larger than RAM desk,
+ *          preventing pure-LRU 0% cyclic thrashing!).
+ * Caller holds mtx.
  */
-static int32_t desk_find_victim(chonk_desk_t *desk) {
-    int32_t fallback = -1;
-    for (int32_t idx = desk->lru_tail; idx != CHONK_DESK_LRU_NONE;) {
-        chonk_slot_t *s = &desk->slots[idx];
-        int32_t next = s->lru_prev; /* walk toward MRU */
-        if (idx < (int32_t)desk->active_slots && s->pin_count == 0 &&
-            s->state != CHONK_SLOT_LOADING) {
-            if (s->state == CHONK_SLOT_EMPTY) {
+static int32_t desk_find_victim(chonk_desk_t *desk, int mru_victim) {
+    if (desk->empty_slots > 0) {
+        for (int32_t idx = desk->lru_tail; idx != CHONK_DESK_LRU_NONE;) {
+            chonk_slot_t *s = &desk->slots[idx];
+            int32_t next = s->lru_prev;
+            if (idx < (int32_t)desk->active_slots && s->pin_count == 0 &&
+                s->state == CHONK_SLOT_EMPTY) {
                 return idx;
             }
-            if (fallback < 0) {
-                fallback = idx;
-            }
+            idx = next;
         }
-        idx = next;
     }
-    return fallback;
+    if (mru_victim) {
+        for (int32_t idx = desk->lru_head; idx != CHONK_DESK_LRU_NONE;) {
+            chonk_slot_t *s = &desk->slots[idx];
+            int32_t next = s->lru_next; /* walk MRU -> LRU */
+            if (idx < (int32_t)desk->active_slots && s->pin_count == 0 &&
+                s->state != CHONK_SLOT_LOADING) {
+                return idx;
+            }
+            idx = next;
+        }
+    } else {
+        for (int32_t idx = desk->lru_tail; idx != CHONK_DESK_LRU_NONE;) {
+            chonk_slot_t *s = &desk->slots[idx];
+            int32_t next = s->lru_prev; /* walk LRU -> MRU */
+            if (idx < (int32_t)desk->active_slots && s->pin_count == 0 &&
+                s->state != CHONK_SLOT_LOADING) {
+                return idx;
+            }
+            idx = next;
+        }
+    }
+    return -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -433,6 +459,7 @@ chonk_desk_t *chonk_desk_init(uint8_t *pool_base,
     desk->slot_stride_bytes = slot_stride_bytes;
     desk->max_slots = max_slots;
     desk->active_slots = max_slots;
+    desk->empty_slots = max_slots;
     desk->n_layers = n_layers;
     desk->n_experts_per_layer = n_experts_per_layer;
     desk->n_workers = 0; /* grows one-by-one as threads are created */
@@ -611,8 +638,9 @@ int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
             }
         }
 
-        /* Not resident: claim a slot (EMPTY first, else LRU victim). */
-        int32_t victim = desk_find_victim(desk);
+        /* Not resident: claim a slot (EMPTY first, else MRU on prefill sweep / LRU on decode). */
+        int use_mru = (n_unique >= 32u) ? 1 : 0;
+        int32_t victim = desk_find_victim(desk, use_mru);
         if (victim < 0) {
             rc = CHONK_DESK_ENOSPC;
             break;
@@ -621,6 +649,7 @@ int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
         if (v->state != CHONK_SLOT_EMPTY) {
             slot_release(desk, victim, 1); /* evict the old mapping */
         }
+        if (desk->empty_slots > 0) desk->empty_slots--;
         v->layer = (int32_t)layer;
         v->expert_id = (int32_t)expert;
         v->state = CHONK_SLOT_LOADING;
@@ -727,6 +756,7 @@ int chonk_desk_prefetch_carousel(chonk_desk_t *desk, uint32_t layer,
             continue;
         }
         chonk_slot_t *v = &desk->slots[victim];
+        if (desk->empty_slots > 0) desk->empty_slots--;
         v->layer = (int32_t)layer;
         v->expert_id = (int32_t)expert;
         v->state = CHONK_SLOT_LOADING;

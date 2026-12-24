@@ -32,40 +32,27 @@ Serves OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `X-Lane: utility
 
 Measured on **Mac mini M5 Pro (64 GiB)**, `UD-Q4_K_XL` (MXFP4 experts) + `Q8_0` MTP head + `Q8_0` KV cache, **1× Thunderbolt SSD**, **0.00 MB swap delta**.
 
-### By Context Length (HTTP SSE Server, Native MTP K=2)
+### Session Performance by Context Length (HTTP SSE, Native MTP K=2)
 
-| Context Length | Prompt Processing (`pp`) | Decode (`tg`) | Needle-in-a-Haystack Recall |
-|---:|---:|---:|:---:|
-| **~512 tok** (651) | **228.7 tok/s** | **37.13 tok/s** | Exact (`SILVER-OTTER-3104`) |
-| **~4K tok** (4,768) | **385.7 tok/s** | **31.08 tok/s** | Exact (`COBALT-TIGER-7419`) |
-| **~16K tok** (18,913) | **444.8 tok/s** | **20.17 tok/s** | Exact (`AMBER-FALCON-8823`) |
-| **~32K tok** (37,751) | **489.7 tok/s** | **19.94 tok/s** | Exact (`QUARTZ-ORCA-5192`) |
-| **~64K+ tok** (75,425) | **337.8 tok/s** | **27.66 tok/s** | Exact (`CRIMSON-LYNX-9047`) |
+| Context Length | `chonk-girl` Prefill (`pp`) | `chonk-girl` Decode (`tg`) | `llama.cpp` Baseline (`pp` / `tg`) |
+|---:|---:|---:|---:|
+| **~512 tok** | **414.3 tok/s** | **41.07 tok/s** | 4.4 / 7.9 tok/s |
+| **~4K tok** | **710.3 tok/s** | **36.32 tok/s** | 3.2 / 7.6 tok/s |
+| **~16K tok** | **848.4 tok/s** | **24.20 tok/s** | — |
+| **~32K tok** | **979.0 tok/s** | **23.38 tok/s** | — |
+| **~64K+ tok** | **715.6 tok/s** | **31.46 tok/s** | — |
 
-*(Note: 1× TB5 SSD is already fast for warm decode; passing `--mirror <shard1-on-2nd-ssd>` stripes across 2× SSDs for **1.54×–1.61× faster** cold expert I/O / `+42.6%` cold prefill.)*
-
-### Solo & Multi-Session Concurrency vs `llama.cpp`
-
-| Workload | `chonk-girl` | `llama.cpp` Baseline | Speedup |
-|---|---:|---:|---:|
-| Solo base decode (warm, CLI) | **30.52 tok/s** | 7.6 tok/s | **4.02×** |
-| Solo Native MTP K=2 (warm, CLI) | **41.80 tok/s** | 7.9 tok/s | **5.29×** |
-| Solo Native MTP K=2 (HTTP SSE) | **34.19 tok/s** | — | **4.33×** |
-| **C2** (2 concurrent sessions, CLI) | **46.42 agg tok/s** (`23.2/user`) | — | **6.11×** |
-| **C3** (3 concurrent sessions, CLI) | **57.64 agg tok/s** (`19.2/user`) | — | **7.58×** |
-| **C4** (4 concurrent sessions, CLI / Server) | **63.06 / 52.25 agg tok/s** | — | **8.30×** |
-| **C5** (4 main + 1 `X-Lane: utility`, Server) | **49.79 agg tok/s** (`811 ms` util TTFT) | — | — |
-| Long-context prompt processing (peak) | **489.7 tok/s** | 3.2–4.4 tok/s | **111×–153×** |
+*(CLI solo Native MTP K=2 reaches **42.54 tok/s**; 4 concurrent sessions reach **70.63 agg tok/s** CLI / **49.29 agg tok/s** HTTP SSE with utility lane active.)*
 
 ---
 
 ## Quality & Parity Checks vs `llama.cpp`
 
-- **40-layer surgical checkpoint probes:** `15/15` PASS against `llama.cpp` reference tensors (layer 0–3, 39, MoE router top-k & weights, final norm & logits)
+- **40-layer surgical checkpoint probes:** `15/15` PASS against `llama.cpp` reference tensors (layers 0–3, 39, MoE router top-k & weights, final norm & logits)
 - **Teacher-forced next-token top-1 agreement:** `65/65` (**100%**)
 - **Greedy generation parity (`temp=0`):** `64/64` (**100%** exact match vs `llama.cpp`)
 - **Native MTP speculative parity (`K=1..4`):** `128/128` (**100%** exact match vs base greedy; zero drift)
 - **Multi-session batch determinism (`B=4` forward & reversed vs solo `B=1`):** `memcmp == 0` (`max_diff = 0.00e+00`) across all 40 layers, plus `memcmp == 0` for CoW prefix attach & L2 SSD shelf export/import
 - **Tokenizer & Tekken v15 chat template:** `7/7` tokenizer probes exact, `5/5` chat template renders byte-exact vs reference
-- **Multimodal vision (`mmproj-BF16.gguf`):** `0.0 MiB` GPU RAM idle (lazy-loaded on first image), verified end-to-end RGB recognition (`Red`, `Green`, `Navy blue`), strict `data:image/*;base64` URI policy
-- **Memory discipline:** `35.45 GiB` wired at `28 GiB` desk + MTP (`> 28 GiB` free on 64 GiB), **0.00 MB swap delta** across every benchmark up to 75K context
+- **Multimodal vision (`mmproj-BF16.gguf`):** `0.0 MiB` GPU RAM idle (lazy-loaded on first image), verified end-to-end color recognition, strict `data:image/*;base64` URI policy
+- **Memory discipline:** `35.45 GiB` wired at `28 GiB` desk + MTP (`> 28 GiB` free idle, `≥ 16 GiB` free under full load), **0.00 MB swap delta**

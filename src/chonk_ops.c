@@ -36,6 +36,7 @@ enum {
     K_GDP_CONV,
     K_GDP_CONV_SNAP,
     K_GDP_STEP,
+    K_GDP_STEP_QUAD,
     K_GDP_STEP_SNAP,
     K_KV_STORE_Q8,
     K_INDEXER_SCORE,
@@ -48,7 +49,9 @@ enum {
     K_MOE_WEIGHTED_RED,
     K_KV_STORE_Q8_PAGED,
     K_INDEXER_SCORE_PAGED,
+    K_INDEXER_SCORE_PAGED_GEMM,
     K_MQA_ATTN_PAGED,
+    K_MQA_ATTN_PAGED_PREFILL,
     K_GDP_CONV_SLOTS,
     K_GDP_STEP_SLOTS,
     K_GDP_POST_NORM,
@@ -80,6 +83,7 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_gdp_conv1d_silu",
     "chonk_ops_gdp_conv1d_silu_snap",
     "chonk_ops_gdp_step",
+    "chonk_ops_gdp_step_quad",
     "chonk_ops_gdp_step_snap",
     "chonk_ops_kv_store_q8",
     "chonk_ops_indexer_score",
@@ -92,7 +96,9 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_moe_weighted_reduce",
     "chonk_ops_kv_store_q8_paged",
     "chonk_ops_indexer_score_paged",
+    "chonk_ops_indexer_score_paged_gemm",
     "chonk_ops_mqa_attn_paged",
+    "chonk_ops_mqa_attn_paged_prefill",
     "chonk_ops_gdp_conv1d_silu_slots",
     "chonk_ops_gdp_step_slots",
     "chonk_ops_gdp_post_norm",
@@ -253,12 +259,16 @@ bool chonk_ops_linear_q8_0_act(chonk_ops_ctx       *ops,
         return dispatch(ops, K_LINEAR_Q8_0, cmd, bufs, 3, &args, sizeof(args),
                         (N + 7u) / 8u, 1u);
     }
+    if (T <= 4u) {
+        return dispatch(ops, K_LINEAR_Q8_0_BATCH, cmd, bufs, 3, &args,
+                        sizeof(args), (N + 7u) / 8u, 1u);
+    }
     if (T <= 8u) {
         return dispatch(ops, K_LINEAR_Q8_0_BATCH, cmd, bufs, 3, &args,
                         sizeof(args), (N + 3u) / 4u, 1u);
     }
     return dispatch(ops, K_LINEAR_Q8_0_GEMM, cmd, bufs, 3, &args,
-                    sizeof(args), (N + 63u) / 64u, (T + 31u) / 32u);
+                    sizeof(args), (N + 63u) / 64u, (T + 63u) / 64u);
 }
 
 bool chonk_ops_linear_q8_0(chonk_ops_ctx       *ops,
@@ -278,9 +288,9 @@ bool chonk_ops_linear_f32(chonk_ops_ctx       *ops,
                           uint32_t T, uint32_t N, uint32_t K) {
     chonk_args_linear_t args = { T, N, K, 0.0f };
     const chonk_metal_buf_arg_t bufs[3] = { x, w_f32, y };
-    if (T >= 2u && T <= 8u) {
+    if (T >= 2u) {
         return dispatch(ops, K_LINEAR_F32_BATCH, cmd, bufs, 3, &args,
-                        sizeof(args), (N + 3u) / 4u, 1u);
+                        sizeof(args), (N + 3u) / 4u, (T + 7u) / 8u);
     }
     return dispatch(ops, K_LINEAR_F32, cmd, bufs, 3, &args, sizeof(args),
                     (N + 3u) / 4u, T);
@@ -371,7 +381,7 @@ bool chonk_ops_moe_mxfp4_down_acc(chonk_ops_ctx       *ops,
                                             expert_byte_offsets, topk_ids,
                                             topk_w, out_lat };
     return dispatch(ops, K_MOE_MXFP4_DOWN_ACC, cmd, bufs, 6, &args,
-                    sizeof(args), (D_lat + 3u) / 4u, T);
+                    sizeof(args), (D_lat + 7u) / 8u, T);
 }
 
 /* ------------------------------------------------------------------ */
@@ -432,9 +442,15 @@ bool chonk_ops_gdp_step(chonk_ops_ctx       *ops,
     const chonk_metal_buf_arg_t bufs[9] = { mixed, alpha_raw, beta_raw,
                                             gate_raw, ssm_a, ssm_dt_b,
                                             ssm_norm, state, out };
-    if (!dispatch(ops, K_GDP_STEP, cmd, bufs, 9, &args, sizeof(args),
-                  (V + 3u) / 4u, H))
-        return false;
+    if (T >= 16u && (V & 3u) == 0u && (D & 3u) == 0u) {
+        if (!dispatch(ops, K_GDP_STEP_QUAD, cmd, bufs, 9, &args, sizeof(args),
+                      (V + 15u) / 16u, H))
+            return false;
+    } else {
+        if (!dispatch(ops, K_GDP_STEP, cmd, bufs, 9, &args, sizeof(args),
+                      (V + 3u) / 4u, H))
+            return false;
+    }
     chonk_metal_cmd_barrier(cmd);
     const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
     return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &args, sizeof(args), H, T);
@@ -528,7 +544,7 @@ bool chonk_ops_mqa_attn(chonk_ops_ctx       *ops,
     };
     const chonk_metal_buf_arg_t bufs[5] = { q, k_q8, v_q8, topk_ids, out };
     return dispatch(ops, K_MQA_ATTN, cmd, bufs, 5, &args, sizeof(args),
-                    (H_q + 3u) / 4u, T);
+                    H_q, T);
 }
 
 /* ------------------------------------------------------------------ */
@@ -684,9 +700,16 @@ bool chonk_ops_lightning_indexer_paged(chonk_ops_ctx        *ops,
     const chonk_metal_buf_arg_t sbufs[5] = {
         q_idx, slab_ptrs, page_table, w_idx, scores_scratch
     };
-    if (!dispatch(ops, K_INDEXER_SCORE_PAGED, cmd, sbufs, 5, &sargs, sizeof(sargs),
-                  (n_kv + 3u) / 4u, (T + 3u) / 4u)) {
-        return false;
+    if (T >= 16u && D_idx == 128u) {
+        if (!dispatch(ops, K_INDEXER_SCORE_PAGED_GEMM, cmd, sbufs, 5, &sargs, sizeof(sargs),
+                      (n_kv + 31u) / 32u, (T + 31u) / 32u)) {
+            return false;
+        }
+    } else {
+        if (!dispatch(ops, K_INDEXER_SCORE_PAGED, cmd, sbufs, 5, &sargs, sizeof(sargs),
+                      (n_kv + 3u) / 4u, (T + 3u) / 4u)) {
+            return false;
+        }
     }
     chonk_metal_cmd_barrier(cmd);
     chonk_args_indexer_t targs = {
@@ -713,8 +736,12 @@ bool chonk_ops_mqa_attn_paged(chonk_ops_ctx        *ops,
         1.0f / sqrtf((float)D_kv)
     };
     const chonk_metal_buf_arg_t bufs[5] = { q, slab_ptrs, page_table, topk_ids, out };
+    if (T >= 16u && D_kv == 256u && (H_q & 7u) == 0u) {
+        return dispatch(ops, K_MQA_ATTN_PAGED_PREFILL, cmd, bufs, 5, &args, sizeof(args),
+                        H_q / 8u, T);
+    }
     return dispatch(ops, K_MQA_ATTN_PAGED, cmd, bufs, 5, &args, sizeof(args),
-                    (H_q + 3u) / 4u, T);
+                    H_q, T);
 }
 
 /* ------------------------------------------------------------------ */
@@ -850,5 +877,5 @@ bool chonk_ops_mqa_attn_slots(chonk_ops_ctx        *ops,
         q, slab_ptrs, page_tables, slot_ids, slot_pos, topk_ids, out
     };
     return dispatch(ops, K_MQA_ATTN_SLOTS, cmd, bufs, 7, &args, sizeof(args),
-                    (H_q + 3u) / 4u, B);
+                    H_q, B);
 }

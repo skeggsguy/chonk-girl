@@ -36,11 +36,11 @@ static void print_profile(const char *label, const chonk_model_profile_t *p) {
     uint64_t total_lookups = p->desk_hits + p->desk_misses;
     double hit_pct = total_lookups ? (100.0 * (double)p->desk_hits / (double)total_lookups) : 0.0;
     printf("[profile:%s] %llu tok in %.1f ms (%.2f tok/s) | "
-           "emb=%.1f gdp=%.1f mqa=%.1f dense=%.1f route+sh=%.1f desk_io=%.1f moe_exp=%.1f lm_head=%.1f ms | "
+           "emb=%.1f gdp=%.1f mqa=%.1f dense=%.1f route=%.1f hit_gpu=%.1f desk_io=%.1f moe_exp=%.1f lm_head=%.1f ms | "
            "desk hits=%llu misses=%llu (%.1f%%)\n",
            label, (unsigned long long)p->n_tokens, p->total_ms, tok_s,
            p->embed_ms, p->gdp_ms, p->mqa_ms, p->dense_ffn_ms,
-           p->moe_route_ms, p->moe_desk_io_ms, p->moe_exps_ms, p->lm_head_ms,
+           p->moe_route_ms, p->moe_shared_ms, p->moe_desk_io_ms, p->moe_exps_ms, p->lm_head_ms,
            (unsigned long long)p->desk_hits, (unsigned long long)p->desk_misses,
            hit_pct);
 }
@@ -828,6 +828,7 @@ static void usage(const char *prog) {
             "  --verify-mtp <dir>          Verify MTP greedy parity + K=1..4 sweep\n"
             "  --verify-batch <dir>        Verify Tier-A B=4 memcmp==0 + C1..C4 bench\n"
             "  --prompt <text>             Run prompt generation\n"
+            "  --prompt-file <path>        Read prompt text from file (supports >4K tokens)\n"
             "  -n <N>                      Tokens to generate (default: 64)\n"
             "  --temp <F>                  Sampling temp (default: 0.0 greedy)\n"
             "  --seed <U>                  RNG seed (default: 42)\n"
@@ -843,6 +844,8 @@ int main(int argc, char **argv) {
     const char *verify_mtp_dir = NULL;
     const char *verify_batch_dir = NULL;
     const char *prompt = NULL;
+    const char *prompt_file = NULL;
+    char *prompt_buf = NULL;
     uint32_t n_gen = 64;
     uint32_t mtp_k = 2;
     float mtp_p_min = 0.4f;
@@ -865,6 +868,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--verify-mtp") == 0 && i + 1 < argc) verify_mtp_dir = argv[++i];
         else if (strcmp(argv[i], "--verify-batch") == 0 && i + 1 < argc) verify_batch_dir = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
+        else if (strcmp(argv[i], "--prompt-file") == 0 && i + 1 < argc) prompt_file = argv[++i];
         else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) n_gen = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = (uint64_t)strtoull(argv[++i], NULL, 10);
@@ -892,14 +896,31 @@ int main(int argc, char **argv) {
         rc = verify_mtp(m, verify_mtp_dir, n_gen, mtp_p_min);
     } else if (verify_batch_dir) {
         rc = verify_batch(m, verify_batch_dir, n_gen);
-    } else if (prompt) {
+    } else if (prompt || prompt_file) {
+        if (prompt_file) {
+            FILE *pf = fopen(prompt_file, "rb");
+            if (!pf) { fprintf(stderr, "cannot open prompt file: %s\n", prompt_file); chonk_model_free(m); return 1; }
+            fseek(pf, 0, SEEK_END);
+            long fsz = ftell(pf);
+            fseek(pf, 0, SEEK_SET);
+            if (fsz < 0) { fclose(pf); chonk_model_free(m); return 1; }
+            prompt_buf = (char *)malloc((size_t)fsz + 1u);
+            if (!prompt_buf) { fclose(pf); chonk_model_free(m); return 1; }
+            size_t nr = fread(prompt_buf, 1, (size_t)fsz, pf);
+            prompt_buf[nr] = '\0';
+            fclose(pf);
+            prompt = prompt_buf;
+        }
         chonk_tokenizer_t *tok = chonk_tok_load_gguf(cfg.model_path);
-        if (!tok) { chonk_model_free(m); return 1; }
-        int32_t ptoks[4096];
+        if (!tok) { free(prompt_buf); chonk_model_free(m); return 1; }
+        const size_t max_ptoks = 131072u;
+        int32_t *ptoks = (int32_t *)malloc(max_ptoks * sizeof(int32_t));
         size_t n_ptoks = 0;
-        if (chonk_tok_encode(tok, prompt, strlen(prompt), true, false,
-                             ptoks, 4096, &n_ptoks) != 0) {
+        if (!ptoks || chonk_tok_encode(tok, prompt, strlen(prompt), true, false,
+                                       ptoks, max_ptoks, &n_ptoks) != 0) {
             fprintf(stderr, "tokenize failed\n");
+            free(ptoks);
+            free(prompt_buf);
             chonk_tok_destroy(tok);
             chonk_model_free(m);
             return 1;
@@ -1030,6 +1051,8 @@ int main(int argc, char **argv) {
             print_profile("prefill", &pp);
             print_profile("decode", &dp);
         }
+        free(ptoks);
+        free(prompt_buf);
         free(logits);
         free(draft_probs);
         free(tgt_probs);
