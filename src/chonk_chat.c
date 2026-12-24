@@ -278,8 +278,13 @@ int chonk_chat_render_openai(json_object                    *messages,
     const char *effort = (opts && opts->reasoning_effort && opts->reasoning_effort[0])
                              ? opts->reasoning_effort
                              : "high";
-    if (strcmp(effort, "low") != 0 && strcmp(effort, "high") != 0 &&
-        strcmp(effort, "max") != 0) {
+    if (strcmp(effort, "off") == 0 || strcmp(effort, "none") == 0 ||
+        strcmp(effort, "minimal") == 0) {
+        effort = "low";
+    } else if (strcmp(effort, "xhigh") == 0) {
+        effort = "max";
+    } else if (strcmp(effort, "low") != 0 && strcmp(effort, "high") != 0 &&
+               strcmp(effort, "max") != 0) {
         effort = "high";
     }
 

@@ -3,7 +3,7 @@
  *
  * Persists evicted / SIGTERM-flushed session state (FP32 GDP recurrent state
  * + Q8_0 KV pages + token prefix) as `*.chks` checkpoint files under a hard
- * LRU byte quota (default 20 GiB at /Volumes/skeggsdrive/shelf/chonky-girl).
+ * LRU byte quota (default 20 GiB via --shelf-dir).
  *
  * All I/O uses fcntl(F_NOCACHE) and 8 MiB chunked writes; every checkpoint is
  * written atomically (tmp + fsync + rename) and CRC-32C protected. The shelf

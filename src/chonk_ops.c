@@ -43,12 +43,15 @@ enum {
     K_MQA_ATTN,
     K_MOE_MXFP4_UP_GRP,
     K_MOE_MXFP4_DOWN_GRP,
+    K_MOE_MXFP4_UP_GEMM,
+    K_MOE_MXFP4_DOWN_GEMM,
     K_MOE_WEIGHTED_RED,
     K_KV_STORE_Q8_PAGED,
     K_INDEXER_SCORE_PAGED,
     K_MQA_ATTN_PAGED,
     K_GDP_CONV_SLOTS,
     K_GDP_STEP_SLOTS,
+    K_GDP_POST_NORM,
     K_KV_STORE_Q8_SLOTS,
     K_INDEXER_SCORE_SLOTS,
     K_MQA_ATTN_SLOTS,
@@ -84,12 +87,15 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_mqa_attn",
     "chonk_ops_moe_mxfp4_up_grouped",
     "chonk_ops_moe_mxfp4_down_grouped",
+    "chonk_ops_moe_mxfp4_up_gemm",
+    "chonk_ops_moe_mxfp4_down_gemm",
     "chonk_ops_moe_weighted_reduce",
     "chonk_ops_kv_store_q8_paged",
     "chonk_ops_indexer_score_paged",
     "chonk_ops_mqa_attn_paged",
     "chonk_ops_gdp_conv1d_silu_slots",
     "chonk_ops_gdp_step_slots",
+    "chonk_ops_gdp_post_norm",
     "chonk_ops_kv_store_q8_slots",
     "chonk_ops_indexer_score_slots",
     "chonk_ops_mqa_attn_slots",
@@ -245,7 +251,7 @@ bool chonk_ops_linear_q8_0_act(chonk_ops_ctx       *ops,
     const chonk_metal_buf_arg_t bufs[3] = { x, w_q8, y };
     if (T == 1u) {
         return dispatch(ops, K_LINEAR_Q8_0, cmd, bufs, 3, &args, sizeof(args),
-                        (N + 3u) / 4u, 1u);
+                        (N + 7u) / 8u, 1u);
     }
     if (T <= 8u) {
         return dispatch(ops, K_LINEAR_Q8_0_BATCH, cmd, bufs, 3, &args,
@@ -347,7 +353,7 @@ bool chonk_ops_moe_mxfp4_up(chonk_ops_ctx       *ops,
                                             expert_byte_offsets, topk_ids,
                                             out_mid };
     return dispatch(ops, K_MOE_MXFP4_UP, cmd, bufs, 5, &args, sizeof(args),
-                    (D_ff + 3u) / 4u, T * k);
+                    (D_ff + 7u) / 8u, T * k);
 }
 
 bool chonk_ops_moe_mxfp4_down_acc(chonk_ops_ctx       *ops,
@@ -426,7 +432,12 @@ bool chonk_ops_gdp_step(chonk_ops_ctx       *ops,
     const chonk_metal_buf_arg_t bufs[9] = { mixed, alpha_raw, beta_raw,
                                             gate_raw, ssm_a, ssm_dt_b,
                                             ssm_norm, state, out };
-    return dispatch(ops, K_GDP_STEP, cmd, bufs, 9, &args, sizeof(args), H, 1);
+    if (!dispatch(ops, K_GDP_STEP, cmd, bufs, 9, &args, sizeof(args),
+                  (V + 3u) / 4u, H))
+        return false;
+    chonk_metal_cmd_barrier(cmd);
+    const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
+    return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &args, sizeof(args), H, T);
 }
 
 bool chonk_ops_gdp_step_snap(chonk_ops_ctx       *ops,
@@ -447,8 +458,12 @@ bool chonk_ops_gdp_step_snap(chonk_ops_ctx       *ops,
     const chonk_metal_buf_arg_t bufs[10] = { mixed, alpha_raw, beta_raw,
                                              gate_raw, ssm_a, ssm_dt_b,
                                              ssm_norm, state, out, snaps };
-    return dispatch(ops, K_GDP_STEP_SNAP, cmd, bufs, 10, &args, sizeof(args),
-                    H, 1);
+    if (!dispatch(ops, K_GDP_STEP_SNAP, cmd, bufs, 10, &args, sizeof(args),
+                  (V + 3u) / 4u, H))
+        return false;
+    chonk_metal_cmd_barrier(cmd);
+    const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
+    return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &args, sizeof(args), H, T);
 }
 
 /* ------------------------------------------------------------------ */
@@ -512,7 +527,8 @@ bool chonk_ops_mqa_attn(chonk_ops_ctx       *ops,
         1.0f / sqrtf((float)D_kv)
     };
     const chonk_metal_buf_arg_t bufs[5] = { q, k_q8, v_q8, topk_ids, out };
-    return dispatch(ops, K_MQA_ATTN, cmd, bufs, 5, &args, sizeof(args), H_q, T);
+    return dispatch(ops, K_MQA_ATTN, cmd, bufs, 5, &args, sizeof(args),
+                    (H_q + 3u) / 4u, T);
 }
 
 /* ------------------------------------------------------------------ */
@@ -569,6 +585,54 @@ bool chonk_ops_moe_mxfp4_down_grouped(chonk_ops_ctx        *ops,
                     (D_lat + 3u) / 4u, n_active);
 }
 
+bool chonk_ops_moe_mxfp4_up_gemm(chonk_ops_ctx        *ops,
+                                 chonk_metal_cmd       *cmd,
+                                 chonk_metal_buf_arg_t  x_lat,
+                                 chonk_metal_buf_arg_t  pool_buf,
+                                 chonk_metal_buf_arg_t  expert_byte_offsets,
+                                 chonk_metal_buf_arg_t  grp_exp_id,
+                                 chonk_metal_buf_arg_t  grp_start,
+                                 chonk_metal_buf_arg_t  grp_count,
+                                 chonk_metal_buf_arg_t  grp_pairs,
+                                 chonk_metal_buf_arg_t  out_mid,
+                                 uint32_t n_active, uint32_t k,
+                                 uint32_t D_lat, uint32_t D_ff,
+                                 float relu_clamp) {
+    if (n_active == 0u) return true;
+    chonk_args_moe_grp_t args = { k, D_lat, D_ff, relu_clamp };
+    const chonk_metal_buf_arg_t bufs[8] = {
+        x_lat, pool_buf, expert_byte_offsets, grp_exp_id,
+        grp_start, grp_count, grp_pairs, out_mid
+    };
+    return dispatch(ops, K_MOE_MXFP4_UP_GEMM, cmd, bufs, 8, &args, sizeof(args),
+                    (D_ff + 63u) / 64u, n_active);
+}
+
+bool chonk_ops_moe_mxfp4_down_gemm(chonk_ops_ctx        *ops,
+                                   chonk_metal_cmd       *cmd,
+                                   chonk_metal_buf_arg_t  mid,
+                                   chonk_metal_buf_arg_t  pool_buf,
+                                   chonk_metal_buf_arg_t  expert_byte_offsets,
+                                   chonk_metal_buf_arg_t  grp_exp_id,
+                                   chonk_metal_buf_arg_t  grp_start,
+                                   chonk_metal_buf_arg_t  grp_count,
+                                   chonk_metal_buf_arg_t  grp_pairs,
+                                   chonk_metal_buf_arg_t  out_pair_lat,
+                                   uint32_t n_active, uint32_t k,
+                                   uint32_t D_lat, uint32_t D_ff,
+                                   uint32_t up_bytes) {
+    if (n_active == 0u) return true;
+    float ub_bits;
+    memcpy(&ub_bits, &up_bytes, sizeof(ub_bits));
+    chonk_args_moe_grp_t args = { k, D_lat, D_ff, ub_bits };
+    const chonk_metal_buf_arg_t bufs[8] = {
+        mid, pool_buf, expert_byte_offsets, grp_exp_id,
+        grp_start, grp_count, grp_pairs, out_pair_lat
+    };
+    return dispatch(ops, K_MOE_MXFP4_DOWN_GEMM, cmd, bufs, 8, &args, sizeof(args),
+                    (D_lat + 63u) / 64u, n_active);
+}
+
 bool chonk_ops_moe_weighted_reduce(chonk_ops_ctx        *ops,
                                    chonk_metal_cmd       *cmd,
                                    chonk_metal_buf_arg_t  pair_lat,
@@ -621,7 +685,7 @@ bool chonk_ops_lightning_indexer_paged(chonk_ops_ctx        *ops,
         q_idx, slab_ptrs, page_table, w_idx, scores_scratch
     };
     if (!dispatch(ops, K_INDEXER_SCORE_PAGED, cmd, sbufs, 5, &sargs, sizeof(sargs),
-                  GRID_DIV(n_kv), T)) {
+                  (n_kv + 3u) / 4u, (T + 3u) / 4u)) {
         return false;
     }
     chonk_metal_cmd_barrier(cmd);
@@ -649,7 +713,8 @@ bool chonk_ops_mqa_attn_paged(chonk_ops_ctx        *ops,
         1.0f / sqrtf((float)D_kv)
     };
     const chonk_metal_buf_arg_t bufs[5] = { q, slab_ptrs, page_table, topk_ids, out };
-    return dispatch(ops, K_MQA_ATTN_PAGED, cmd, bufs, 5, &args, sizeof(args), H_q, T);
+    return dispatch(ops, K_MQA_ATTN_PAGED, cmd, bufs, 5, &args, sizeof(args),
+                    (H_q + 3u) / 4u, T);
 }
 
 /* ------------------------------------------------------------------ */
@@ -697,7 +762,13 @@ bool chonk_ops_gdp_step_slots(chonk_ops_ctx        *ops,
         mixed, alpha_raw, beta_raw, gate_raw, ssm_a, ssm_dt_b, ssm_norm,
         state_base, out, slot_ids
     };
-    return dispatch(ops, K_GDP_STEP_SLOTS, cmd, bufs, 10, &args, sizeof(args), H, B);
+    if (!dispatch(ops, K_GDP_STEP_SLOTS, cmd, bufs, 10, &args, sizeof(args),
+                  (V + 3u) / 4u, H * B))
+        return false;
+    chonk_metal_cmd_barrier(cmd);
+    chonk_args_gdp_t nargs = { B, H, D, V, R, rms_eps };
+    const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
+    return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &nargs, sizeof(nargs), H, B);
 }
 
 bool chonk_ops_kv_store_q8_slots(chonk_ops_ctx        *ops,
@@ -747,7 +818,7 @@ bool chonk_ops_lightning_indexer_slots(chonk_ops_ctx        *ops,
         q_idx, slab_ptrs, page_tables, slot_ids, slot_pos, w_idx, scores_scratch
     };
     if (!dispatch(ops, K_INDEXER_SCORE_SLOTS, cmd, sbufs, 7, &sargs, sizeof(sargs),
-                  GRID_DIV(max_n_kv), B)) {
+                  (max_n_kv + 3u) / 4u, B)) {
         return false;
     }
     chonk_metal_cmd_barrier(cmd);
@@ -778,5 +849,6 @@ bool chonk_ops_mqa_attn_slots(chonk_ops_ctx        *ops,
     const chonk_metal_buf_arg_t bufs[7] = {
         q, slab_ptrs, page_tables, slot_ids, slot_pos, topk_ids, out
     };
-    return dispatch(ops, K_MQA_ATTN_SLOTS, cmd, bufs, 7, &args, sizeof(args), H_q, B);
+    return dispatch(ops, K_MQA_ATTN_SLOTS, cmd, bufs, 7, &args, sizeof(args),
+                    (H_q + 3u) / 4u, B);
 }

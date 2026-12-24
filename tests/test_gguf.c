@@ -670,13 +670,11 @@ static void test_gguf_adversarial(void) {
 /* ------------------------------------------------------------------ */
 
 static void test_real_model(void) {
-    static const char *path =
-        "/Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/"
-        "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf";
+    const char *path = getenv("CHONK_TEST_MODEL");
 
     section("real NemoChonk-Nano header-only open");
-    if (access(path, F_OK) != 0) {
-        printf("  SKIP: %s not present\n", path);
+    if (!path || !path[0] || access(path, F_OK) != 0) {
+        printf("  SKIP: set CHONK_TEST_MODEL to test real GGUF open\n");
         return;
     }
 

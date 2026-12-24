@@ -974,15 +974,17 @@ int chonk_sched_step(chonk_sched_t *s) {
             chonk_prefix_evict_pages(s->ptree, need_p, on_ptree_evict_ckpt, s);
         }
 
-        /* If slot 0 starts from 0 with MTP enabled and no other slots decoding
-         * (and no vision embd spans), sync Layer 40 KV right during prefill! */
+        /* If slot 0 starts from 0 with MTP enabled (no vision embd spans),
+         * keep Layer 40 KV synced incrementally across ALL prefill chunks so
+         * prompts > 512/1024 tokens also get full Native MTP K=2 decode! */
         bool use_mtp_pf = (sl->slot_id == 0u && sl->lane == CHONK_LANE_MAIN &&
                            s->cfg.enable_mtp && s->be.has_mtp && s->be.mtp_prefill &&
-                           r->prefill_done == 0 && is_last && n_dec == 0 &&
+                           (r->prefill_done == 0 || r->mtp_synced) &&
                            r->n_image_spans == 0);
         int prc = 0;
         if (use_mtp_pf) {
-            prc = s->be.mtp_prefill(s->be.ctx, r->tokens, r->n_prompt, s->logits_buf);
+            prc = s->be.mtp_prefill(s->be.ctx, r->tokens + r->prefill_done, chunk,
+                                    is_last ? s->logits_buf : NULL);
             if (prc == 0) r->mtp_synced = true;
         } else if (r->n_image_spans == 0 || !s->be.slot_prefill_embd) {
             prc = s->be.slot_prefill(s->be.ctx, sl->slot_id,

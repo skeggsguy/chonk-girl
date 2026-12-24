@@ -610,6 +610,16 @@ static void test_grouped_moe_and_paged_kv(chonk_metal_ctx *ctx, chonk_ops_ctx *o
     float dgrp = max_diff((const float *)chonk_buf_ptr(b_out1), (const float *)chonk_buf_ptr(b_out2), T * D_lat);
     assert(dgrp < 1e-6f);
 
+    /* Also verify Metal 4 matmul2d Tensor Core grouped MoE (up_gemm + down_gemm). */
+    cmd = chonk_metal_cmd_begin(ctx, false);
+    assert(chonk_ops_moe_mxfp4_up_gemm(ops, cmd, arg(b_x), arg(b_pool), arg(b_offs), arg(b_gexp), arg(b_gsta), arg(b_gcnt), arg(b_gprs), arg(b_mid2), n_act, K, D_lat, D_ff, 16.0f));
+    assert(chonk_ops_moe_mxfp4_down_gemm(ops, cmd, arg(b_mid2), arg(b_pool), arg(b_offs), arg(b_gexp), arg(b_gsta), arg(b_gcnt), arg(b_gprs), arg(b_plat), n_act, K, D_lat, D_ff, up_bytes));
+    assert(chonk_ops_moe_weighted_reduce(ops, cmd, arg(b_plat), arg(b_w), arg(b_out2), T, K, D_lat));
+    assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+    chonk_metal_cmd_free(cmd);
+    float dgemm = max_diff((const float *)chonk_buf_ptr(b_out1), (const float *)chonk_buf_ptr(b_out2), T * D_lat);
+    assert(dgemm < 5e-3f);
+
     /* 2. Paged lazy-slab KV across 2 non-contiguous slabs (n_kv=96, 2 pages). */
     const uint32_t N_KV = 96, H_Q = 4, D_KV = 256, H_IDX = 4, D_IDX = 128, TOPK = 32;
     const size_t k_row = (D_KV / 32) * 34u;

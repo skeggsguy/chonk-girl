@@ -1,0 +1,73 @@
+{
+  "timestamp": "2026-12-25T01:38:09+1100",
+  "benchmarks": {
+    "server_C1_mtp": {
+      "prompt_tokens": 26,
+      "completion_tokens": 128,
+      "ttft_ms": 310.7,
+      "total_s": 4.052,
+      "decode_tps": 33.95,
+      "p95_itl_ms": 79.74
+    },
+    "server_C4": {
+      "agg_tps": 51.13,
+      "per_user_tps": 12.78,
+      "total_tokens": 384,
+      "wall_s": 7.51,
+      "max_p95_itl_ms": 85.87
+    },
+    "server_C5_utility": {
+      "agg_tps": 48.66,
+      "total_tokens": 344,
+      "wall_s": 7.07,
+      "utility_ttft_ms": 863.1
+    },
+    "niah_ladder": [
+      {
+        "target_ctx": 512,
+        "prompt_tokens": 651,
+        "ttft_ms": 2847.0,
+        "prefill_tps": 228.7,
+        "decode_tps": 37.13,
+        "recalled": true,
+        "reply": "SILVER-OTTER-3104"
+      },
+      {
+        "target_ctx": 4096,
+        "prompt_tokens": 4768,
+        "ttft_ms": 12362.6,
+        "prefill_tps": 385.7,
+        "decode_tps": 31.08,
+        "recalled": true,
+        "reply": "COBALT-TIGER-7419"
+      },
+      {
+        "target_ctx": 16384,
+        "prompt_tokens": 18913,
+        "ttft_ms": 42520.6,
+        "prefill_tps": 444.8,
+        "decode_tps": 20.17,
+        "recalled": true,
+        "reply": "AMBER-FALCON-8823"
+      },
+      {
+        "target_ctx": 32768,
+        "prompt_tokens": 37751,
+        "ttft_ms": 77091.4,
+        "prefill_tps": 489.7,
+        "decode_tps": 19.94,
+        "recalled": true,
+        "reply": "QUARTZ-ORCA-5192"
+      },
+      {
+        "target_ctx": 65536,
+        "prompt_tokens": 75425,
+        "ttft_ms": 223299.0,
+        "prefill_tps": 337.8,
+        "decode_tps": 27.66,
+        "recalled": true,
+        "reply": "CRIMSON-LYNX-9047"
+      }
+    ]
+  }
+}

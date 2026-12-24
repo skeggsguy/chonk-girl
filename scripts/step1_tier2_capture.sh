@@ -3,9 +3,9 @@
 # surgical goldens and metadata-pinned llama.cpp baselines for NemoChonk-Nano.
 set -euo pipefail
 
-MODEL="${CHONK_MODEL:-/Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf}"
-MTP="${CHONK_MTP:-/Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf}"
-LLAMA_BIN="${CHONK_LLAMA_BIN:-/Users/tomskeggs/dev/llama.cpp-upstream/build/bin}"
+MODEL="${CHONK_MODEL:?Set CHONK_MODEL to shard-1 GGUF path}"
+MTP="${CHONK_MTP:?Set CHONK_MTP to MTP GGUF path}"
+LLAMA_BIN="${CHONK_LLAMA_BIN:?Set CHONK_LLAMA_BIN to llama.cpp build/bin directory}"
 OUT_GOLDENS="${CHONK_GOLDENS_DIR:-goldens}"
 OUT_BASE="${CHONK_BASELINES_DIR:-docs}"
 MOE_CACHE_MIB="${CHONK_MOE_CACHE_MIB:-24576}"

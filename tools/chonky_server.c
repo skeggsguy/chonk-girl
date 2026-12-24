@@ -1174,16 +1174,30 @@ static void handle_slots(chonk_server_t *srv, int idx) {
     json_object *arr = json_object_new_array();
     for (uint32_t i = 0; i < n; i++) {
         json_object *o = json_object_new_object();
+        uint32_t pf_proc = info[i].seq_pos < info[i].prompt_tokens ? info[i].seq_pos : info[i].prompt_tokens;
+        uint32_t pf_new  = pf_proc > info[i].cache_read_tokens ? (pf_proc - info[i].cache_read_tokens) : 0u;
+        json_object_object_add(o, "id", json_object_new_int((int)info[i].slot_id));
         json_object_object_add(o, "slot_id", json_object_new_int((int)info[i].slot_id));
         json_object_object_add(o, "lane", json_object_new_string(info[i].lane == CHONK_LANE_UTILITY ? "utility" : "main"));
         json_object_object_add(o, "busy", json_object_new_boolean(info[i].busy));
+        json_object_object_add(o, "is_processing", json_object_new_boolean(info[i].busy));
         json_object_object_add(o, "prefilling", json_object_new_boolean(info[i].prefilling));
         json_object_object_add(o, "req_id", json_object_new_int64((int64_t)info[i].req_id));
+        json_object_object_add(o, "id_task", json_object_new_int64(info[i].busy ? (int64_t)info[i].req_id : -1));
         json_object_object_add(o, "seq_pos", json_object_new_int64((int64_t)info[i].seq_pos));
         json_object_object_add(o, "max_ctx", json_object_new_int64((int64_t)info[i].max_ctx));
+        json_object_object_add(o, "n_ctx", json_object_new_int64((int64_t)info[i].max_ctx));
         json_object_object_add(o, "prompt_tokens", json_object_new_int64((int64_t)info[i].prompt_tokens));
+        json_object_object_add(o, "n_prompt_tokens", json_object_new_int64((int64_t)info[i].prompt_tokens));
         json_object_object_add(o, "cache_read_tokens", json_object_new_int64((int64_t)info[i].cache_read_tokens));
+        json_object_object_add(o, "n_prompt_tokens_cache", json_object_new_int64((int64_t)info[i].cache_read_tokens));
+        json_object_object_add(o, "n_prompt_tokens_processed", json_object_new_int64((int64_t)pf_new));
         json_object_object_add(o, "generated_tokens", json_object_new_int64((int64_t)info[i].generated_tokens));
+        json_object *nt_arr = json_object_new_array();
+        json_object *nt0 = json_object_new_object();
+        json_object_object_add(nt0, "n_decoded", json_object_new_int64((int64_t)info[i].generated_tokens));
+        json_object_array_add(nt_arr, nt0);
+        json_object_object_add(o, "next_token", nt_arr);
         json_object_array_add(arr, o);
     }
     const char *s = json_object_to_json_string_ext(arr, JSON_C_TO_STRING_PLAIN);
@@ -1254,6 +1268,19 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
         if (json_object_object_get_ex(req_obj, "reasoning_effort", &re) &&
             json_object_is_type(re, json_type_string)) {
             ro.reasoning_effort = json_object_get_string(re);
+        } else {
+            json_object *ctk = NULL, *ro_obj = NULL;
+            if (json_object_object_get_ex(req_obj, "chat_template_kwargs", &ctk) &&
+                json_object_is_type(ctk, json_type_object) &&
+                json_object_object_get_ex(ctk, "reasoning_effort", &re) &&
+                json_object_is_type(re, json_type_string)) {
+                ro.reasoning_effort = json_object_get_string(re);
+            } else if (json_object_object_get_ex(req_obj, "reasoning", &ro_obj) &&
+                       json_object_is_type(ro_obj, json_type_object) &&
+                       json_object_object_get_ex(ro_obj, "effort", &re) &&
+                       json_object_is_type(re, json_type_string)) {
+                ro.reasoning_effort = json_object_get_string(re);
+            }
         }
         if (json_object_object_get_ex(req_obj, "response_format", &rf) &&
             json_object_is_type(rf, json_type_object)) {
@@ -1730,12 +1757,13 @@ static size_t auto_desk_mib(void) {
     uint64_t mem = 0;
     size_t sz = sizeof(mem);
     if (sysctlbyname("hw.memsize", &mem, &sz, NULL, 0) != 0 || mem == 0) {
-        return 12288u;
+        return 16384u;
     }
-    /* Reserve 16 GiB free + ~24 GiB resident+KV+MTP+scratch -> desk gets remainder, clamped [4096, 18432] MiB */
-    int64_t mib = (int64_t)(mem / (1024ULL * 1024ULL)) - 16384 - 24576;
+    /* Reserve 16 GiB free + ~14 GiB fixed (5.1G staff + 1.8G MTP + lazy KV + scratch + vision)
+     * -> desk gets remainder, clamped [4096, 28672] MiB (28 GiB on 64 GiB Mac = ~97% hit rate). */
+    int64_t mib = (int64_t)(mem / (1024ULL * 1024ULL)) - 16384 - 14336;
     if (mib < 4096) mib = 4096;
-    if (mib > 18432) mib = 18432;
+    if (mib > 28672) mib = 28672;
     return (size_t)mib;
 }
 
@@ -1858,7 +1886,7 @@ int main(int argc, char **argv) {
         .max_queue_main      = srv.mock_engine ? 2u : 16u,
         .max_queue_utility   = srv.mock_engine ? 2u : 8u,
         .prefill_chunk_active = 256u,
-        .prefill_chunk_idle  = 512u,
+        .prefill_chunk_idle  = 2048u,
         .max_ram_ckpts       = 8u,
         .enable_mtp          = enable_mtp,
         .mtp_k               = 2u,
@@ -1906,7 +1934,7 @@ int main(int argc, char **argv) {
             .mtp_path         = enable_mtp ? mtp_path : NULL,
             .n_slots          = n_slots,
             .max_seq_len      = 409600u,
-            .max_batch_tokens = 512u,
+            .max_batch_tokens = 2048u,
             .desk_mib         = (uint32_t)(desk_mib ? desk_mib : auto_desk_mib()),
             .io_workers       = 8u,
             .verbose          = true,

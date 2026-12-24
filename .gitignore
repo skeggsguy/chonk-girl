@@ -1,5 +1,9 @@
 # Build artifacts
 build/
+build-goldens/
+deploy/
+__pycache__/
+*.pyc
 *.o
 *.d
 *.a
