@@ -37,3 +37,22 @@ Fresh post-win `CHONK_PROFILE_DETAIL=1` at 18,731 tok (`U=2048`, 1× SSD, `33,23
 - **Trained routing lookahead predictor:** Explicitly excluded by user requirement (general, non-personalized engine).
 - **`U = 4096` default micro-batch:** Measured `+4.7%` at 49.3K (`547.6 → 573.1 tok/s`) at a cost of `+588 MiB` scratch (`593 → 1,181 MiB`) and higher concurrent decode ITL stutter; keeping `U = 2048` default for balanced multi-session serving.
 - **2× SSD `--mirror`:** Already wired and tested in `chonk_desk.c`; current host has 1 external NVMe mounted.
+
+## Outer Loop Round 3 — Multi-Session Speed, Prefill-During-Decode Stutter & Batched Kernels
+
+Baseline (`56b9b0e`, 28 GiB desk, 1× TB5 SSD, 0.00 MB swap):
+- `C_pf_dec` (6K prefill while Session A decodes): `dec_during_pf = 2.38 tok/s` (`p99/max ITL = 1,714–1,922 ms`), `pf = 256.0 tok/s` (`23.5s` TTFT).
+- `C1 Turn 1 → Turn 2 cached`: `42.48 → 26.25 tok/s` (−38.2%; L1 cache hit disabled MTP).
+- `C2-util` (1 main + 1 utility): `main pre=45.6 / during=20.19 / post=28.3 tok/s` (utility dropped main >2× and permanently killed MTP).
+- `C2` (`B=2`): `46.4 tok/s` agg (`23.20/user`, 55% of 84.7 base ceiling). `C4` (`B=4`): `53.25 tok/s` server (`13.31/user`, 40% of 132.6 ceiling). `C4-4k`: `540 tok/s` PP, `40.8 tok/s` TG (`p99 ITL = 856 ms`).
+- Per-op CLI `B=4` profile (`CHONK_PROFILE_DETAIL=1`): `moe_exp+hit_gpu = 47.7%`, `gdp = 25.1%`, `route = 9.6%` (`linear_f32_batch` spilling `float acc[8]` for `nt=2..7`!), `lm_head = 6.5%` (96% DRAM ceiling), `mqa+dense = 6.8%`, `desk_io = 4.3%`.
+
+| Item | Regime | Metric | Current vs Ceiling | Est. Gain (Amdahl) | Basis | Status | Measured Result |
+|---|---|---|---|---|---|---|---|
+| **[R3-1] Layer-preemptible `U=2048` prefill + decode-burst interleaving + decode-hot desk protection** | `C_pf_dec`, `C4-4k`, `C2-pp` | `dec_during_pf`, `p99 ITL`, `agg_pp` | `2.38 tok/s`, `1818 ms`, `256 tok/s` | +300% dec during PF, 4× lower ITL, +25% PP | Live `bench_multisession` | **Done** | **A/B/A WIN:** `C_pf_dec` dec **`2.38 → 11.23 tok/s` (4.72×)**, `p99 ITL` **`1818 → 330 ms` (5.5×)**, PF **`256 → 328 tok/s` (+28.1%)**; `C4-4k` PP **`+19.1%`**, TG **`+50.6%`**, ITL **`4.9×` lower**; 40-slice `memcmp==0`, 0.00 MB swap |
+| **[R3-2] Per-slot MTP Layer 40 (all slots `0..3`) + L1 CoW MTP KV checkpoints + persistent `mtp_synced` across `decode_batch`** | `C1 Turn2`, `C2-util`, multi-slot solo | Turn-2+ cached TG, post-util TG | Turn2 `26.25`, post-util `28.3` vs `45` | +55% Turn2+ cached TG, +60% post-util TG | `bench_multisession` | Next | — |
+| **[R3-3] Ragged Batched Multi-Slot MTP (`B=2..4` + 1-tok utility piggyback) w/ Batched Layer-40 Drafting** | `C2`, `C4`, `C4-4k`, `C2-util` | Multi-session spec `agg tok/s` | `C2=46.4`, `C4=53.3`, `C2-util=20.2` | +25–45% `C2`/`C4`, +80% `C2-util` main | `bench_multisession` + `CEILINGS.md` | Queued | — |
+| **[R3-4] `NR=2` Grouped MXFP4 MoE (`up`/`down`) + Register-Specialized `linear_f32_batch` (`route` spill fix) + Compact Hit/Miss Dispatch** | `C2`, `C4`, MTP verify (`T=2..15`) | Batched TG & verify `tok/s` | `moe=47.7%`, `route=9.6%` @ `B=4` | +15–25% `B=2..4` & MTP verify | `--profile` `B=4` | Queued | — |
+| **[R3-5] `MTLDispatchTypeConcurrent` Encoding + Explicit Barriers + `T=5..15` Q8_0 GEMM/GEMV Bridge** | `C1`–`C4`, batched MTP verify | All decode & verify regimes | Serial dispatch + `BM=64` waste at `T=9..15` | +8–15% `B=1..4` & verify | `chonk_ops.c` + `metal-apple-silicon.md` | Queued | — |
+| **[R3-6] Ragged Multi-Slot Concurrent Prefill Batching (pack 2–4 prefilling slots into 1 `U=2048` pass)** | `C2-pp`, `C4-4k` PP | Concurrent `agg_pp tok/s` | `C2-pp=521`, `C4-4k=643` | +25–50% concurrent PP | `bench_multisession` | Queued | — |
+| **[R3-7] GPU Argmax/Top-64 Tail + Async Emit (close Server-vs-CLI gap)** | Server `C2`–`C4` | Server `agg tok/s` | Server `53.3` vs CLI `70.6` | +5–12% server `C2`–`C4` | `bench_multisession` | Queued | — |

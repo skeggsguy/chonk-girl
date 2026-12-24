@@ -212,6 +212,27 @@ int main(void) {
         }
         /* Under pure LRU, 5 layers in 4-layer cache = 0% hits! Under MRU = 80% hits! */
         assert(steady_hits * 100u >= steady_total * 75u);
+
+        /* 7. Decode-hot protection: decode experts touched before an MRU prefill sweep
+         *    must NOT be evicted by the prefill sweep! */
+        uint32_t dec_exps[4] = { 0u, 1u, 2u, 3u };
+        chonk_desk_plan_t dp0;
+        assert(chonk_desk_lookup_and_fetch(cdesk, 0u, dec_exps, 4u, &dp0) == CHONK_DESK_OK);
+        assert(chonk_desk_wait(cdesk, &dp0) == CHONK_DESK_OK);
+        chonk_desk_unpin(cdesk, &dp0);
+        /* Now run a prefill sweep across layers 1..4 (forces evictions in 128-slot cache). */
+        for (uint32_t l = 1u; l < 5u; ++l) {
+            chonk_desk_plan_t cp;
+            assert(chonk_desk_lookup_and_fetch(cdesk, l, all32, 32u, &cp) == CHONK_DESK_OK);
+            assert(chonk_desk_wait(cdesk, &cp) == CHONK_DESK_OK);
+            chonk_desk_unpin(cdesk, &cp);
+        }
+        /* Re-touch decode experts on layer 0: ALL 4 must still be 100% RAM hits! */
+        chonk_desk_plan_t dp1;
+        assert(chonk_desk_lookup_and_fetch(cdesk, 0u, dec_exps, 4u, &dp1) == CHONK_DESK_OK);
+        assert(dp1.n_hits == 4u && dp1.n_misses == 0u);
+        chonk_desk_unpin(cdesk, &dp1);
+
         chonk_desk_destroy(cdesk);
         free(cpool);
     }

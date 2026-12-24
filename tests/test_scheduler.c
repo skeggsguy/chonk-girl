@@ -164,6 +164,21 @@ static int mb_import_kv(void *ctx, uint32_t s, uint32_t np, const void *in) {
 static int mb_mtp_prefill(void *ctx, const int32_t *toks, uint32_t n, float *out_lg) {
     return mb_prefill(ctx, 0u, toks, n, true, out_lg);
 }
+
+static uint32_t g_slice_progress = 0;
+static uint32_t g_slice_yields   = 0;
+static int mb_prefill_slice(void *ctx, uint32_t s, const int32_t *toks, uint32_t n,
+                            bool compute_lg, bool with_mtp, double budget_ms,
+                            float *out_lg) {
+    (void)with_mtp;
+    if (budget_ms > 0.0 && g_slice_progress < 2u) {
+        g_slice_progress++;
+        g_slice_yields++;
+        return 1; /* yielded mid-layer-stack */
+    }
+    g_slice_progress = 0u;
+    return mb_prefill(ctx, s, toks, n, compute_lg, out_lg);
+}
 static int mb_mtp_draft(void *ctx, int32_t id_last, uint32_t K, float temp,
                         float p_min, uint64_t *rng, int32_t *out_ids, float *out_p) {
     (void)temp; (void)p_min; (void)rng; (void)out_p;
@@ -452,6 +467,57 @@ int main(void) {
                (unsigned long long)st.mtp_rounds, (unsigned long long)st.mtp_accepted);
     }
 
-    printf("test_scheduler: ALL 6 SCENARIOS PASSED\n");
+    /* S7: Layer-preemptible prefill interleaves with active decode & cleans up on cancel. */
+    {
+        mock_be_t mb;
+        chonk_sched_backend_t be;
+        init_mock(&mb, &be, 5u, false);
+        be.slot_prefill_slice = mb_prefill_slice;
+        g_slice_progress = 0u;
+        g_slice_yields   = 0u;
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .prefill_chunk_active = 16u, .prefill_chunk_idle = 128u,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        int32_t p_short[16], p_long[128];
+        for (uint32_t i = 0; i < 16u; i++) p_short[i] = 100 + (int32_t)i;
+        for (uint32_t i = 0; i < 128u; i++) p_long[i] = 200 + (int32_t)i;
+        rec_t r_dec = {0}, r_pf = {0};
+        chonk_sched_req_t rq_dec = {
+            .prompt_tokens = p_short, .n_prompt = 16u, .max_tokens = 12u,
+            .sampler = chonk_sampler_params_default(), .on_token = on_tok, .user = &r_dec,
+        };
+        rq_dec.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq_dec, NULL) == CHONK_SCHED_OK);
+        /* Step once so r_dec enters decode phase. */
+        assert(chonk_sched_step(sc) > 0);
+        assert(r_dec.n_toks == 1u);
+
+        /* Submit long prefill while r_dec is decoding; verify yield + decode interleave! */
+        chonk_sched_req_t rq_pf = {
+            .prompt_tokens = p_long, .n_prompt = 128u, .max_tokens = 6u,
+            .sampler = chonk_sampler_params_default(), .on_token = on_tok, .user = &r_pf,
+        };
+        rq_pf.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq_pf, NULL) == CHONK_SCHED_OK);
+        uint32_t dec_toks_before_pf_first = 0;
+        while (chonk_sched_step(sc) > 0) {
+            if (r_pf.n_toks == 0u) dec_toks_before_pf_first = r_dec.n_toks;
+        }
+        assert(g_slice_yields >= 2u);
+        assert(dec_toks_before_pf_first >= 3u); /* decode kept advancing during yielded prefill! */
+        assert(r_dec.done && r_dec.n_toks == 12u);
+        assert(r_pf.done && r_pf.n_toks == 6u);
+
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+        printf("  [PASS] S7: layer-preemptible prefill (%u yields, %u decode toks interleaved)\n",
+               g_slice_yields, dec_toks_before_pf_first);
+    }
+
+    printf("test_scheduler: ALL 7 SCENARIOS PASSED\n");
     return 0;
 }

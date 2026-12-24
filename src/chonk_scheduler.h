@@ -91,6 +91,11 @@ typedef struct chonk_sched_backend {
     int  (*slot_prefill)(void *ctx, uint32_t slot, const int32_t *tokens,
                          uint32_t n_tokens, bool compute_logits,
                          float *out_logits_last);
+    /* Optional layer-preemptible single-chunk prefill (returns 0=done, 1=yielded, <0=err). */
+    int  (*slot_prefill_slice)(void *ctx, uint32_t slot, const int32_t *tokens,
+                               uint32_t n_tokens, bool compute_logits,
+                               bool with_mtp, double budget_ms,
+                               float *out_logits_last);
     int  (*slot_prefill_embd)(void *ctx, uint32_t slot, const float *embds,
                               uint32_t n_tokens, bool compute_logits,
                               float *out_logits_last);

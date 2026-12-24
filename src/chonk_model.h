@@ -170,6 +170,25 @@ int chonk_model_slot_forward_prefill(chonk_model_t         *m,
                                      float                 *out_logits_last,
                                      chonk_model_profile_t *prof);
 
+/* Layer-preemptible single-chunk prefill (n_tokens <= max_batch_tokens).
+ * Uses a dedicated persistent streams buffer so another slot can run decode
+ * steps between layers with 0 extra compute and Tier-A memcmp==0 parity!
+ *   budget_ms <= 0.0 : run all remaining layers to completion.
+ *   budget_ms >  0.0 : yield at a layer boundary once elapsed >= budget_ms.
+ * Returns:
+ *    0 = chunk completed (slot_seq_pos advanced, logits & optional MTP done)
+ *    1 = yielded mid-layer-stack (call again with same slot/tokens to resume)
+ *   -1 = error. */
+int chonk_model_slot_prefill_slice(chonk_model_t         *m,
+                                   uint32_t               slot,
+                                   const int32_t         *tokens,
+                                   uint32_t               n_tokens,
+                                   bool                   compute_logits,
+                                   bool                   with_mtp,
+                                   double                 budget_ms,
+                                   float                 *out_logits_last,
+                                   chonk_model_profile_t *prof);
+
 /* Prefill pre-computed FP32 embeddings [n_tokens, D] directly into `slot`
  * (used for multimodal vision token injection after chonk_vision_encode). */
 int chonk_model_slot_forward_prefill_embd(chonk_model_t         *m,

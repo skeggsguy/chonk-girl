@@ -661,7 +661,7 @@ fail:
 /* Step 5: Multi-Session Ragged Batch Parity (Tier-A memcmp==0) + C1-4 */
 /* ------------------------------------------------------------------ */
 
-static int verify_batch(chonk_model_t *m, const char *gdir, uint32_t n_steps) {
+static int verify_batch(chonk_model_t *m, const char *gdir, uint32_t n_steps, bool show_prof) {
     if (chonk_model_n_slots(m) < 5u) {
         fprintf(stderr, "verify_batch requires --n-slots 5\n");
         return 1;
@@ -770,6 +770,30 @@ static int verify_batch(chonk_model_t *m, const char *gdir, uint32_t n_steps) {
     printf("  CoW prefix attach (slot 0 <-> slot 4, 64 tok): memcmp=%s\n",
            cow_eq ? "0(EXACT)" : "DIFF");
     if (!cow_eq) pass = 0;
+
+    /* 5b) Layer-preemptible prefill interleaved with another slot's decode => memcmp==0! */
+    chonk_model_reset_state(m);
+    if (chonk_model_slot_forward_prefill(m, 0u, prompt_ids, 64u, true, solo_logits, NULL) != 0) return 1;
+    chonk_model_reset_state(m);
+    if (chonk_model_slot_forward_prefill(m, 1u, prompt_ids, 32u, false, NULL, NULL) != 0) return 1;
+    uint32_t slices = 0;
+    for (;;) {
+        int s1_id = 1;
+        int32_t dtok = prompt_ids[32u + (slices % 16u)];
+        int prc = chonk_model_slot_prefill_slice(m, 0u, prompt_ids, 64u, true, false,
+                                                 0.001 /* force yield every layer */,
+                                                 bat_logits, NULL);
+        if (prc < 0) return 1;
+        slices++;
+        if (prc == 0) break;
+        /* Interleave a real decode step on slot 1 while slot 0 is paused mid-layer-stack! */
+        uint32_t sid1 = (uint32_t)s1_id;
+        if (chonk_model_decode_batch(m, &sid1, &dtok, 1u, rev_logits, NULL) != 0) return 1;
+    }
+    int pf_eq = (memcmp(solo_logits, bat_logits, (size_t)V * sizeof(float)) == 0);
+    printf("  layer-preemptible prefill (%u slices interleaved w/ slot 1 decode): memcmp=%s\n",
+           slices, pf_eq ? "0(EXACT)" : "DIFF");
+    if (!pf_eq || slices < 2u) pass = 0;
     free(gdp_buf);
     free(kv_buf);
 
@@ -791,9 +815,11 @@ static int verify_batch(chonk_model_t *m, const char *gdir, uint32_t n_steps) {
             if (chonk_model_decode_batch(m, sids, cur_toks, B, bat_logits, NULL) != 0) return 1;
             for (uint32_t b = 0; b < B; b++) cur_toks[b] = argmax_f32(bat_logits + (size_t)b * V, V);
         }
+        chonk_model_profile_t bp = {0};
         double t0 = now_ms();
         for (uint32_t st = 0; st < n_steps; st++) {
-            if (chonk_model_decode_batch(m, sids, cur_toks, B, bat_logits, NULL) != 0) return 1;
+            if (chonk_model_decode_batch(m, sids, cur_toks, B, bat_logits,
+                                         show_prof ? &bp : NULL) != 0) return 1;
             for (uint32_t b = 0; b < B; b++) cur_toks[b] = argmax_f32(bat_logits + (size_t)b * V, V);
         }
         double ms = now_ms() - t0;
@@ -801,6 +827,11 @@ static int verify_batch(chonk_model_t *m, const char *gdir, uint32_t n_steps) {
         double user_tps = agg_tps / (double)B;
         printf("  [C%u B=%u] %u tok in %.1f ms => %.2f tok/s agg (%.2f tok/s per user, %.1f ms/step)\n",
                B, B, B * n_steps, ms, agg_tps, user_tps, ms / (double)n_steps);
+        if (show_prof) {
+            char lbl[32];
+            snprintf(lbl, sizeof(lbl), "C%u-B%u", B, B);
+            print_profile(lbl, &bp);
+        }
     }
 
     printf("=== MULTI-SESSION BATCH VERIFICATION: %s ===\n", pass ? "PASSED" : "FAILED");
@@ -895,7 +926,7 @@ int main(int argc, char **argv) {
     } else if (verify_mtp_dir) {
         rc = verify_mtp(m, verify_mtp_dir, n_gen, mtp_p_min);
     } else if (verify_batch_dir) {
-        rc = verify_batch(m, verify_batch_dir, n_gen);
+        rc = verify_batch(m, verify_batch_dir, n_gen, profile);
     } else if (prompt || prompt_file) {
         if (prompt_file) {
             FILE *pf = fopen(prompt_file, "rb");

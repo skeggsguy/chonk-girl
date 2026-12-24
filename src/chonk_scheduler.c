@@ -9,6 +9,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+static double sched_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
 
 #define CHONK_SCHED_MAX_QUEUE 64u
 #define CHONK_SCHED_HIST_CAP  64u
@@ -98,8 +105,13 @@ struct chonk_sched {
     uint8_t               *mask_buf;        /* [vocab]                         */
     void                  *tmp_gdp;         /* [gdp_state_bytes]               */
 
-    /* Round-robin prefill cursor & stats. */
+    /* Round-robin prefill cursor, layer-preemptible prefill state & stats. */
     uint32_t               prefill_rr;
+    double                 pf_debt_ms;
+    int32_t                pf_active_slot;  /* -1 if none, else slot owning pf_streams */
+    uint32_t               pf_active_chunk;
+    bool                   pf_active_last;
+    bool                   pf_active_mtp;
     chonk_sched_stats_t    stats;
 };
 
@@ -122,6 +134,14 @@ static int mbe_slot_prefill(void *ctx, uint32_t slot, const int32_t *tokens,
     return chonk_model_slot_forward_prefill((chonk_model_t *)ctx, slot, tokens,
                                             n_tokens, compute_logits,
                                             out_logits_last, NULL);
+}
+static int mbe_slot_prefill_slice(void *ctx, uint32_t slot, const int32_t *tokens,
+                                  uint32_t n_tokens, bool compute_logits,
+                                  bool with_mtp, double budget_ms,
+                                  float *out_logits_last) {
+    return chonk_model_slot_prefill_slice((chonk_model_t *)ctx, slot, tokens,
+                                          n_tokens, compute_logits, with_mtp,
+                                          budget_ms, out_logits_last, NULL);
 }
 static int mbe_slot_prefill_embd(void *ctx, uint32_t slot, const float *embds,
                                  uint32_t n_tokens, bool compute_logits,
@@ -377,6 +397,9 @@ static void finish_slot(chonk_sched_t *s, sched_slot_t *sl, chonk_finish_reason_
     uint32_t cache_rd = r->cache_read_tokens;
     chonk_cache_source_t csrc = r->cache_source;
 
+    if (s->pf_active_slot == (int32_t)sl->slot_id) {
+        s->pf_active_slot = -1;
+    }
     s->be.slot_reset(s->be.ctx, sl->slot_id);
     sl->req = NULL;
     req_item_free(r);
@@ -456,6 +479,7 @@ chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *back
         return NULL;
     }
 
+    s->pf_active_slot = -1;
     s->stats.mtp_accept_ema = 0.70;
     pthread_mutex_init(&s->mu, NULL);
     return s;
@@ -475,8 +499,9 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .kv_pool         = mbe_kv_pool,
         .slot_reset      = mbe_slot_reset,
         .slot_seq_pos    = mbe_slot_seq_pos,
-        .slot_prefill      = mbe_slot_prefill,
-        .slot_prefill_embd = mbe_slot_prefill_embd,
+        .slot_prefill       = mbe_slot_prefill,
+        .slot_prefill_slice = mbe_slot_prefill_slice,
+        .slot_prefill_embd  = mbe_slot_prefill_embd,
         .decode_batch    = mbe_decode_batch,
         .export_gdp      = mbe_export_gdp,
         .import_gdp      = mbe_import_gdp,
@@ -645,6 +670,9 @@ int chonk_sched_cancel(chonk_sched_t *s, uint64_t req_id) {
 /* ------------------------------------------------------------------ */
 
 static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t *r) {
+    if (s->pf_active_slot == (int32_t)sl->slot_id) {
+        s->pf_active_slot = -1;
+    }
     s->be.slot_reset(s->be.ctx, sl->slot_id);
     sl->req = r;
     r->prefill_done = 0;
@@ -834,11 +862,20 @@ int chonk_sched_step(chonk_sched_t *s) {
         }
     }
 
-    if (n_dec == 0 && n_pf == 0) return 0; /* completely idle */
+    if (n_dec == 0 && n_pf == 0) {
+        s->pf_debt_ms = 0.0;
+        return 0; /* completely idle */
+    }
+    if (n_dec == 0) {
+        s->pf_debt_ms = 0.0;
+    }
     s->stats.steps++;
 
-    /* 1) Decode step FIRST (decode-priority protects p99 ITL!). */
+    const bool use_preempt = (s->be.slot_prefill_slice != NULL);
+
+    /* 1) Decode step FIRST (decode-priority + time-sliced bursts protect p99 ITL!). */
     if (n_dec > 0) {
+        double t_dec0 = sched_now_ms();
         /* Batch-adaptive MTP: active ONLY when B == 1 on slot 0 (main lane),
          * MTP is enabled & synced, unconstrained (or grammar step handles below),
          * and rolling acceptance EMA >= 0.30. */
@@ -937,52 +974,129 @@ int chonk_sched_step(chonk_sched_t *s) {
                 (void)emit_sampled_token(s, sl, tok);
             }
         }
-    }
-
-    /* 2) Run ONE chunked prefill slice (utility lane prioritized for low TTFT!). */
-    if (n_pf > 0) {
-        uint32_t pick_idx = pf_slots[s->prefill_rr % n_pf];
-        s->prefill_rr++;
-        for (uint32_t i = 0; i < n_pf; i++) {
-            if (s->slots[pf_slots[i]].lane == CHONK_LANE_UTILITY) {
-                pick_idx = pf_slots[i];
-                break;
+        /* After a prefill slice, pay back decode debt before resuming prefill
+         * so active decoding sessions stream smoothly instead of crawling! */
+        if (use_preempt && n_pf > 0 && s->pf_debt_ms > 0.0) {
+            double dt_dec = sched_now_ms() - t_dec0;
+            if (dt_dec < 1.0) dt_dec = 1.0;
+            s->pf_debt_ms -= dt_dec;
+            if (s->pf_debt_ms > 0.0) {
+                return 1;
             }
         }
+    }
+
+    /* 2) Run ONE chunked (or layer-preempted) prefill slice. */
+    if (n_pf > 0) {
+        bool utility_fast_bypass = false;
+        uint32_t pick_idx = pf_slots[s->prefill_rr % n_pf];
+        bool resuming_pf = false;
+
+        /* Fast bypass: if a utility slot has a tiny prompt (<= 64 tok) while a
+         * main slot has a paused layer-preempted prefill, run the tiny utility
+         * prompt on sc.streams without disturbing pf_streams_buf! */
+        if (s->pf_active_slot >= 0) {
+            for (uint32_t i = 0; i < n_pf; i++) {
+                sched_slot_t *cand = &s->slots[pf_slots[i]];
+                if (cand->lane == CHONK_LANE_UTILITY && cand->req &&
+                    cand->req->n_image_spans == 0 &&
+                    (cand->req->n_prompt - cand->req->prefill_done) <= 64u) {
+                    pick_idx = pf_slots[i];
+                    utility_fast_bypass = true;
+                    break;
+                }
+            }
+            if (!utility_fast_bypass) {
+                pick_idx = (uint32_t)s->pf_active_slot;
+                resuming_pf = true;
+            }
+        } else {
+            s->prefill_rr++;
+            for (uint32_t i = 0; i < n_pf; i++) {
+                if (s->slots[pf_slots[i]].lane == CHONK_LANE_UTILITY) {
+                    pick_idx = pf_slots[i];
+                    break;
+                }
+            }
+        }
+
         sched_slot_t *sl = &s->slots[pick_idx];
         sched_req_item_t *r = sl->req;
         uint32_t rem = r->n_prompt - r->prefill_done;
-        uint32_t cap = (n_dec > 0) ? s->cfg.prefill_chunk_active : s->cfg.prefill_chunk_idle;
-        uint32_t chunk = rem < cap ? rem : cap;
+        bool can_preempt = (use_preempt && !utility_fast_bypass && r->n_image_spans == 0);
+        uint32_t chunk = 0;
+        bool is_last = false;
+        bool use_mtp_pf = false;
 
-        /* Respect prefix-tree checkpoint alignment boundary (or prompt's last
-         * full 64-token page boundary) so GDP state is snapshotted at an exact
-         * page boundary for CoW & L2 shelf reuse! */
-        uint32_t full_prompt_end = (r->n_prompt / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS;
-        if (r->align_target > r->prefill_done && r->prefill_done + chunk > r->align_target) {
-            chunk = r->align_target - r->prefill_done;
-        } else if (full_prompt_end > r->prefill_done &&
-                   r->prefill_done + chunk > full_prompt_end) {
-            chunk = full_prompt_end - r->prefill_done;
+        if (resuming_pf) {
+            chunk      = s->pf_active_chunk;
+            is_last    = s->pf_active_last;
+            use_mtp_pf = s->pf_active_mtp;
+        } else {
+            uint32_t cap = (can_preempt || n_dec == 0) ? s->cfg.prefill_chunk_idle
+                                                       : s->cfg.prefill_chunk_active;
+            chunk = rem < cap ? rem : cap;
+
+            /* Respect prefix-tree checkpoint alignment boundary (or prompt's last
+             * full 64-token page boundary) so GDP state is snapshotted at an exact
+             * page boundary for CoW & L2 shelf reuse! */
+            uint32_t full_prompt_end = (r->n_prompt / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS;
+            if (r->align_target > r->prefill_done && r->prefill_done + chunk > r->align_target) {
+                chunk = r->align_target - r->prefill_done;
+            } else if (full_prompt_end > r->prefill_done &&
+                       r->prefill_done + chunk > full_prompt_end) {
+                chunk = full_prompt_end - r->prefill_done;
+            }
+            is_last = (r->prefill_done + chunk == r->n_prompt);
+
+            /* Evict L1 prefix leaves if KV pool needs pages for this prefill chunk. */
+            chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
+            uint32_t need_p = (chunk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
+            if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < need_p) {
+                chonk_prefix_evict_pages(s->ptree, need_p, on_ptree_evict_ckpt, s);
+            }
+
+            /* If slot 0 starts from 0 with MTP enabled (no vision embd spans),
+             * keep Layer 40 KV synced incrementally across ALL prefill chunks so
+             * prompts > 512/1024 tokens also get full Native MTP K=2 decode! */
+            use_mtp_pf = (sl->slot_id == 0u && sl->lane == CHONK_LANE_MAIN &&
+                          s->cfg.enable_mtp && s->be.has_mtp && s->be.mtp_prefill &&
+                          (r->prefill_done == 0 || r->mtp_synced) &&
+                          r->n_image_spans == 0);
         }
-        bool is_last = (r->prefill_done + chunk == r->n_prompt);
 
-        /* Evict L1 prefix leaves if KV pool needs pages for this prefill chunk. */
-        chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
-        uint32_t need_p = (chunk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
-        if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < need_p) {
-            chonk_prefix_evict_pages(s->ptree, need_p, on_ptree_evict_ckpt, s);
-        }
-
-        /* If slot 0 starts from 0 with MTP enabled (no vision embd spans),
-         * keep Layer 40 KV synced incrementally across ALL prefill chunks so
-         * prompts > 512/1024 tokens also get full Native MTP K=2 decode! */
-        bool use_mtp_pf = (sl->slot_id == 0u && sl->lane == CHONK_LANE_MAIN &&
-                           s->cfg.enable_mtp && s->be.has_mtp && s->be.mtp_prefill &&
-                           (r->prefill_done == 0 || r->mtp_synced) &&
-                           r->n_image_spans == 0);
         int prc = 0;
-        if (use_mtp_pf) {
+        double t_pf0 = sched_now_ms();
+        if (can_preempt) {
+            double budget_ms = (n_dec > 0) ? 110.0 : 0.0;
+            prc = s->be.slot_prefill_slice(s->be.ctx, sl->slot_id,
+                                           r->tokens + r->prefill_done, chunk,
+                                           is_last, use_mtp_pf, budget_ms,
+                                           is_last ? s->logits_buf : NULL);
+            double dt_pf = sched_now_ms() - t_pf0;
+            if (prc == 1) {
+                /* Yielded cleanly mid-layer-stack; resume after decode burst! */
+                s->pf_active_slot  = (int32_t)sl->slot_id;
+                s->pf_active_chunk = chunk;
+                s->pf_active_last  = is_last;
+                s->pf_active_mtp   = use_mtp_pf;
+                if (n_dec > 0) {
+                    double debt = dt_pf * 1.25;
+                    if (debt > 280.0) debt = 280.0;
+                    s->pf_debt_ms = debt;
+                }
+                return 1;
+            }
+            s->pf_active_slot = -1;
+            if (prc == 0) {
+                if (use_mtp_pf) r->mtp_synced = true;
+                if (n_dec > 0) {
+                    double debt = dt_pf * 1.25;
+                    if (debt > 280.0) debt = 280.0;
+                    s->pf_debt_ms = debt;
+                }
+            }
+        } else if (use_mtp_pf) {
             prc = s->be.mtp_prefill(s->be.ctx, r->tokens + r->prefill_done, chunk,
                                     is_last ? s->logits_buf : NULL);
             if (prc == 0) r->mtp_synced = true;

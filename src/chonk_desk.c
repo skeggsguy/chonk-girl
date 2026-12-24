@@ -47,6 +47,7 @@ typedef struct chonk_slot {
     int32_t io_err;      /* last fetch failed (sticky until next load)     */
     int32_t lru_prev;    /* index or CHONK_DESK_LRU_NONE                   */
     int32_t lru_next;
+    uint64_t last_decode_gen; /* decode generation when last used by decode */
 } chonk_slot_t;
 
 typedef struct chonk_job {
@@ -78,6 +79,7 @@ struct chonk_desk {
     /* LRU list over ALL slots (head = MRU, tail = LRU); sentinel indices */
     int32_t lru_head;
     int32_t lru_tail;
+    uint64_t decode_gen; /* monotonic counter incremented on decode lookups */
 
     /* job queues (demand first, then prefetch) + fixed job pool */
     chonk_job_t *demand_q;        /* head pointer                           */
@@ -203,6 +205,7 @@ static void slot_release(chonk_desk_t *desk, int32_t idx, int count_eviction) {
     }
     s->state = CHONK_SLOT_EMPTY;
     s->io_err = 0;
+    s->last_decode_gen = 0;
     /* keep the slot in the LRU list at the tail: first candidate again */
     lru_to_tail(desk, idx);
 }
@@ -412,9 +415,23 @@ static int32_t desk_find_victim(chonk_desk_t *desk, int mru_victim) {
         }
     }
     if (mru_victim) {
+        /* First pass: Belady-optimal MRU eviction of prior-layer prefill slots,
+         * while protecting experts touched by recent decode steps (~4 steps =
+         * 128 MoE-layer calls) so concurrent prefill never thrashes active decode! */
         for (int32_t idx = desk->lru_head; idx != CHONK_DESK_LRU_NONE;) {
             chonk_slot_t *s = &desk->slots[idx];
             int32_t next = s->lru_next; /* walk MRU -> LRU */
+            if (idx < (int32_t)desk->active_slots && s->pin_count == 0 &&
+                s->state != CHONK_SLOT_LOADING &&
+                !(s->last_decode_gen > 0 && (desk->decode_gen - s->last_decode_gen) < 128u)) {
+                return idx;
+            }
+            idx = next;
+        }
+        /* Fallback: if every unpinned slot is decode-hot, evict MRU normally. */
+        for (int32_t idx = desk->lru_head; idx != CHONK_DESK_LRU_NONE;) {
+            chonk_slot_t *s = &desk->slots[idx];
+            int32_t next = s->lru_next;
             if (idx < (int32_t)desk->active_slots && s->pin_count == 0 &&
                 s->state != CHONK_SLOT_LOADING) {
                 return idx;
@@ -606,6 +623,11 @@ int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
     out_plan->layer = layer;
 
     pthread_mutex_lock(&desk->mtx);
+    const int use_mru = (n_unique >= 32u) ? 1 : 0;
+    const int is_decode = !use_mru;
+    if (is_decode) {
+        desk->decode_gen++;
+    }
     int rc = CHONK_DESK_OK;
     for (uint32_t i = 0; i < n_unique; i++) {
         uint32_t expert = unique_experts[i];
@@ -620,6 +642,7 @@ int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
             chonk_slot_t *s = &desk->slots[slot_idx];
             if (s->state == CHONK_SLOT_READY) {
                 s->pin_count++;
+                if (is_decode) s->last_decode_gen = desk->decode_gen;
                 lru_touch(desk, slot_idx);
                 atomic_fetch_add_explicit(&desk->st_hits, 1, memory_order_relaxed);
                 out_plan->hit_experts[out_plan->n_hits] = expert;
@@ -629,6 +652,7 @@ int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
             }
             if (s->state == CHONK_SLOT_LOADING) {
                 s->pin_count++;
+                if (is_decode) s->last_decode_gen = desk->decode_gen;
                 lru_touch(desk, slot_idx);
                 atomic_fetch_add_explicit(&desk->st_misses, 1, memory_order_relaxed);
                 out_plan->miss_experts[out_plan->n_misses] = expert;
@@ -639,7 +663,6 @@ int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
         }
 
         /* Not resident: claim a slot (EMPTY first, else MRU on prefill sweep / LRU on decode). */
-        int use_mru = (n_unique >= 32u) ? 1 : 0;
         int32_t victim = desk_find_victim(desk, use_mru);
         if (victim < 0) {
             rc = CHONK_DESK_ENOSPC;
@@ -655,6 +678,7 @@ int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
         v->state = CHONK_SLOT_LOADING;
         v->io_err = 0;
         v->pin_count = 1;
+        v->last_decode_gen = is_decode ? desk->decode_gen : 0;
         desk->slot_of[map_idx] = victim;
         lru_touch(desk, victim);
         atomic_fetch_add_explicit(&desk->st_misses, 1, memory_order_relaxed);
