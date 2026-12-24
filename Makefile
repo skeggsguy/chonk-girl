@@ -44,14 +44,19 @@ KV_BIN      := $(BUILD)/bin/test_kv_pool
 TOK_BIN     := $(BUILD)/bin/test_tokenizer
 OPS_OBJ     := $(BUILD)/obj/chonk_ops.o
 OPS_BIN     := $(BUILD)/bin/test_ops
+MODEL_OBJ   := $(BUILD)/obj/chonk_model.o
+DESK_OBJ    := $(BUILD)/obj/chonk_desk.o
+TOK_OBJ     := $(BUILD)/obj/chonk_tokenizer.o
+SAMPLER_OBJ := $(BUILD)/obj/chonk_sampler.o
+CLI_BIN     := $(BUILD)/bin/chonky-cli
 
 .PHONY: all test
 
-all: $(LIB_OBJ)
+all: $(LIB_OBJ) $(CLI_BIN)
 
 # Tier 1 tests: build then run (must stay < 256 MiB RAM and exit 0).
-# hw-bench is BUILT here but not run (it is the Tier-1.5 hardware probe).
-test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN)
+# hw-bench and chonky-cli are BUILT here; only Tier 1 tests run here.
+test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(CLI_BIN)
 	./$(TEST_BIN)
 	./$(TEST_METAL_BIN)
 	./$(SHELF_BIN)
@@ -108,6 +113,21 @@ $(OPS_OBJ): src/chonk_ops.c src/chonk_ops.h src/chonk_metal.h shaders/chonk_ops.
 
 $(OPS_BIN): $(OPS_OBJ) $(METAL_OBJ) tests/test_ops.c src/chonk_ops.h src/chonk_types.h | $(BUILD)/bin
 	$(CC) $(CFLAGS) $(OPS_OBJ) $(METAL_OBJ) tests/test_ops.c -lm -o $@ $(METAL_FRAMEWORKS)
+
+$(DESK_OBJ): src/chonk_desk.c src/chonk_desk.h | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TOK_OBJ): src/chonk_tokenizer.c src/chonk_tokenizer.h | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(SAMPLER_OBJ): src/chonk_sampler.c src/chonk_sampler.h | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(MODEL_OBJ): src/chonk_model.c src/chonk_model.h src/chonk_ops.h src/chonk_metal.h src/chonk_desk.h src/chonk_gguf.h | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(CLI_BIN): tools/chonky_cli.c $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) | $(BUILD)/bin
+	$(CC) $(CFLAGS) $^ -L/opt/homebrew/opt/pcre2/lib -L/opt/homebrew/opt/json-c/lib -lpcre2-8 -ljson-c -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
 
 $(BUILD)/obj:
 	mkdir -p $@

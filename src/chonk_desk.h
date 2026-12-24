@@ -25,7 +25,7 @@ extern "C" {
 #endif
 
 /* Max experts per lookup_and_fetch / prefetch_carousel call (plan arrays). */
-#define CHONK_DESK_MAX_BATCH  64
+#define CHONK_DESK_MAX_BATCH  512
 #define CHONK_DESK_MAX_SPLITS 4
 
 enum {

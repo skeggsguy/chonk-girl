@@ -18,6 +18,8 @@ typedef struct { int32_t *out; size_t max, n, w; } enc_t;
 struct chonk_tokenizer {
     const char *const *tokens;
     const int32_t *token_types;              /* may be NULL */
+    char **owned_tokens;                     /* non-NULL if loaded via chonk_tok_load_gguf */
+    int32_t *owned_ttypes;
     uint32_t n_vocab, n_merges, n_spec;
     int32_t bos_id, eos_id;
     uint8_t b2u[256][2], b2u_len[256];       /* byte -> 1-2 byte UTF-8 (byte-unicode) */
@@ -126,16 +128,17 @@ static void heap_push(hent_t *h, uint32_t *n, uint32_t cap, hent_t e)
 static hent_t heap_pop(hent_t *h, uint32_t *n)
 {
     hent_t top = h[0], last = h[--(*n)];
+    if (*n == 0) return top;
     uint32_t i = 0;
-    for (; 2 * i + 1 < *n;) {
-        uint32_t l = 2 * i + 1, r = l + 1, m = i;
-        if (hent_less(&h[l], &h[m])) m = l;
-        if (r < *n && hent_less(&h[r], &h[m])) m = r;
-        if (m == i) break;
-        h[i] = h[m];
-        i = m;
+    for (;;) {
+        uint32_t l = 2 * i + 1, r = l + 1;
+        if (l >= *n) break;
+        uint32_t c = (r < *n && hent_less(&h[r], &h[l])) ? r : l;
+        if (!hent_less(&h[c], &last)) break;
+        h[i] = h[c];
+        i = c;
     }
-    if (*n) h[i] = last;
+    h[i] = last;
     return top;
 }
 
@@ -144,10 +147,11 @@ static void build_byte_tables(chonk_tokenizer_t *t)
     int next = 256;
     for (int b = 0; b < 256; b++) {
         t->u2b[b] = (int16_t)b;
-        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174) {
-            t->b2u[b][0] = (uint8_t)b; t->b2u_len[b] = 1;
+        if (b >= 33 && b <= 126) {
+            t->b2u[b][0] = (uint8_t)b;
+            t->b2u_len[b] = 1;
         } else {
-            int cp = next++;                   /* remaining 68 bytes -> 256..323 */
+            int cp = ((b >= 161 && b <= 172) || b >= 174) ? b : next++;
             t->u2b[cp] = (int16_t)b;
             t->b2u[b][0] = (uint8_t)(0xC0 | (cp >> 6));
             t->b2u[b][1] = (uint8_t)(0x80 | (cp & 0x3F));
@@ -162,6 +166,11 @@ void chonk_tok_destroy(chonk_tokenizer_t *tok)
     free(tok->piece.ent); free(tok->merge.ent);
     for (uint32_t i = 0; i < tok->n_merges; i++) free(tok->merge_keys[i]);
     free(tok->merge_keys);
+    if (tok->owned_tokens) {
+        for (uint32_t i = 0; i < tok->n_vocab; i++) free(tok->owned_tokens[i]);
+        free(tok->owned_tokens);
+    }
+    free(tok->owned_ttypes);
     free(tok->spec_ids); free(tok->spec_head); free(tok->spec_next);
     if (tok->md) pcre2_match_data_free(tok->md);
     if (tok->re) pcre2_code_free(tok->re);
@@ -281,6 +290,15 @@ static int bpe_span(const chonk_tokenizer_t *tok, const uint8_t *buf,
         uint8_t b = buf[off + i];
         bu[bn++] = tok->b2u[b][0];
         if (tok->b2u_len[b] == 2) bu[bn++] = tok->b2u[b][1];
+    }
+    bu[bn] = '\0';
+    /* Tekken (ignore_merges=true): if whole pre-tokenized piece is in vocab, emit directly. */
+    {
+        int32_t whole_id = ht_get(&tok->piece, (const char *)bu);
+        if (whole_id >= 0) {
+            enc_put(e, whole_id);
+            goto done;
+        }
     }
     uint32_t nsym = 0, hn = 0, ns = 0;          /* 2. split into codepoint symbols */
     int32_t head = -1, tail = -1;
@@ -445,4 +463,152 @@ size_t chonk_tok_utf8_stream_flush(chonk_utf8_carry_t *carry, char *out_valid_ut
     if (max_out < 3) return 0;
     memcpy(out_valid_utf8, "\xEF\xBF\xBD", 3);
     return 3;
+}
+
+int32_t chonk_tok_bos_id(const chonk_tokenizer_t *tok) { return tok ? tok->bos_id : -1; }
+int32_t chonk_tok_eos_id(const chonk_tokenizer_t *tok) { return tok ? tok->eos_id : -1; }
+
+#include <stdio.h>
+
+static bool gguf_rd_bytes(FILE *f, void *dst, size_t n) {
+    return fread(dst, 1, n, f) == n;
+}
+static bool gguf_rd_u32(FILE *f, uint32_t *out) { return gguf_rd_bytes(f, out, 4); }
+static bool gguf_rd_u64(FILE *f, uint64_t *out) { return gguf_rd_bytes(f, out, 8); }
+static char *gguf_rd_str(FILE *f) {
+    uint64_t len = 0;
+    if (!gguf_rd_u64(f, &len) || len > (16u * 1024u * 1024u)) return NULL;
+    char *s = (char *)malloc((size_t)len + 1u);
+    if (!s) return NULL;
+    if (len > 0 && !gguf_rd_bytes(f, s, (size_t)len)) { free(s); return NULL; }
+    s[len] = '\0';
+    return s;
+}
+static bool gguf_skip_val(FILE *f, uint32_t t) {
+    static const size_t scalar_sz[13] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8 };
+    if (t < 13 && scalar_sz[t] > 0) return fseek(f, (long)scalar_sz[t], SEEK_CUR) == 0;
+    if (t == 8) {
+        uint64_t len = 0;
+        return gguf_rd_u64(f, &len) && fseek(f, (long)len, SEEK_CUR) == 0;
+    }
+    if (t == 9) {
+        uint32_t et = 0; uint64_t cnt = 0;
+        if (!gguf_rd_u32(f, &et) || !gguf_rd_u64(f, &cnt)) return false;
+        if (et < 13 && scalar_sz[et] > 0) {
+            return fseek(f, (long)(scalar_sz[et] * cnt), SEEK_CUR) == 0;
+        }
+        for (uint64_t i = 0; i < cnt; i++) {
+            if (!gguf_skip_val(f, et)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+chonk_tokenizer_t *chonk_tok_load_gguf(const char *path)
+{
+    if (!path) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+
+    uint32_t magic = 0, ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!gguf_rd_u32(f, &magic) || !gguf_rd_u32(f, &ver) ||
+        !gguf_rd_u64(f, &n_tensors) || !gguf_rd_u64(f, &n_kv) ||
+        magic != 0x46554747u || ver != 3u) {
+        fclose(f);
+        return NULL;
+    }
+
+    char **tokens = NULL; uint32_t n_vocab = 0;
+    int32_t *ttypes = NULL; uint32_t n_ttypes = 0;
+    char **merges = NULL; uint32_t n_merges = 0;
+    char *pre = NULL;
+    int32_t bos = 1, eos = 2;
+    bool ok = true;
+
+    for (uint64_t i = 0; i < n_kv && ok; i++) {
+        char *key = gguf_rd_str(f);
+        uint32_t vtype = 0;
+        if (!key || !gguf_rd_u32(f, &vtype)) { free(key); ok = false; break; }
+
+        if (strcmp(key, "tokenizer.ggml.tokens") == 0 && vtype == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!gguf_rd_u32(f, &et) || !gguf_rd_u64(f, &cnt) || et != 8 || cnt > (1u << 22)) {
+                ok = false;
+            } else {
+                tokens = (char **)calloc((size_t)cnt, sizeof(char *));
+                n_vocab = (uint32_t)cnt;
+                for (uint64_t j = 0; j < cnt && ok; j++) {
+                    tokens[j] = gguf_rd_str(f);
+                    if (!tokens[j]) ok = false;
+                }
+            }
+        } else if (strcmp(key, "tokenizer.ggml.token_type") == 0 && vtype == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!gguf_rd_u32(f, &et) || !gguf_rd_u64(f, &cnt) || (et != 4 && et != 5) || cnt > (1u << 22)) {
+                ok = false;
+            } else {
+                ttypes = (int32_t *)malloc((size_t)cnt * sizeof(int32_t));
+                n_ttypes = (uint32_t)cnt;
+                if (!ttypes || !gguf_rd_bytes(f, ttypes, (size_t)cnt * sizeof(int32_t))) ok = false;
+            }
+        } else if (strcmp(key, "tokenizer.ggml.merges") == 0 && vtype == 9) {
+            uint32_t et = 0; uint64_t cnt = 0;
+            if (!gguf_rd_u32(f, &et) || !gguf_rd_u64(f, &cnt) || et != 8 || cnt > (1u << 23)) {
+                ok = false;
+            } else {
+                merges = (char **)calloc((size_t)cnt, sizeof(char *));
+                n_merges = (uint32_t)cnt;
+                for (uint64_t j = 0; j < cnt && ok; j++) {
+                    merges[j] = gguf_rd_str(f);
+                    if (!merges[j]) ok = false;
+                }
+            }
+        } else if (strcmp(key, "tokenizer.ggml.pre") == 0 && vtype == 8) {
+            free(pre);
+            pre = gguf_rd_str(f);
+            if (!pre) ok = false;
+        } else if (strcmp(key, "tokenizer.ggml.bos_token_id") == 0 && (vtype == 4 || vtype == 5)) {
+            uint32_t v = 0;
+            if (!gguf_rd_u32(f, &v)) ok = false;
+            else bos = (int32_t)v;
+        } else if (strcmp(key, "tokenizer.ggml.eos_token_id") == 0 && (vtype == 4 || vtype == 5)) {
+            uint32_t v = 0;
+            if (!gguf_rd_u32(f, &v)) ok = false;
+            else eos = (int32_t)v;
+        } else {
+            if (!gguf_skip_val(f, vtype)) ok = false;
+        }
+        free(key);
+    }
+    fclose(f);
+
+    chonk_tokenizer_t *tok = NULL;
+    if (ok && tokens && n_vocab > 0) {
+        tok = chonk_tok_create((const char *const *)tokens,
+                               (n_ttypes == n_vocab) ? ttypes : NULL,
+                               n_vocab,
+                               (const char *const *)merges, n_merges,
+                               bos, eos, pre ? pre : "tekken-num3");
+        if (tok) {
+            tok->owned_tokens = tokens;
+            tokens = NULL;
+            if (n_ttypes == n_vocab) {
+                tok->owned_ttypes = ttypes;
+                ttypes = NULL;
+            }
+        }
+    }
+    if (tokens) {
+        for (uint32_t i = 0; i < n_vocab; i++) free(tokens[i]);
+        free(tokens);
+    }
+    if (merges) {
+        for (uint32_t i = 0; i < n_merges; i++) free(merges[i]);
+        free(merges);
+    }
+    free(ttypes);
+    free(pre);
+    return tok;
 }

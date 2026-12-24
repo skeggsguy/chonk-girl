@@ -151,6 +151,16 @@ static inline float chonk_silu(float x) {
     return x / (1.0f + exp(-x));
 }
 
+// Soft-tanh squared ReLU: relu(limit * tanh(x / limit))^2.
+// Clamp x/limit <= 20 before tanh() because Apple GPU tanh(z) overflows to NaN
+// for |z| > ~44 (tanh(20) == 1.0f in FP32 to < 1e-17).
+static inline float chonk_relu_sqr_clamp_val(float x, float limit) {
+    if (x <= 0.0f) return 0.0f;
+    const float z = min(x / limit, 20.0f);
+    const float r = limit * tanh(z);
+    return r * r;
+}
+
 // L2-norm scale. Nemochonk's build_gdn_l2_norm(x, eps) ==
 // ggml_scale(ggml_rms_norm(x, eps/n), 1/sqrt(n)) == x * rsqrt(ss + eps)
 // (the n cancels); ss = sum(x^2). NOT ggml_l2_norm's rsqrt(max(ss,eps^2)).
@@ -475,8 +485,7 @@ kernel void chonk_ops_relu_sqr_clamp(
         constant chonk_args_act &args [[buffer(2)]],
         uint gid [[thread_position_in_grid]]) {
     if (gid >= args.n) return;
-    const float r = max(0.0f, args.limit * tanh(x[gid] / args.limit));
-    out[gid] = r * r;
+    out[gid] = chonk_relu_sqr_clamp_val(x[gid], args.limit);
 }
 
 // ---------------------------------------------------------------------------
@@ -603,11 +612,8 @@ kernel void chonk_ops_moe_mxfp4_up(
             acc = fma(xrow[b * 32u + jj + 16u], w1, acc);
         }
     }
-    // relu_sqr_clamp (same as kernel 9). NOTE: Apple GPU tanh returns NaN
-    // past |z| ~ 44 (exp overflow), so max() yields 0 for dots > ~44*clamp
-    // — identical behavior to kernel 9; CPU tanhf saturates to +-1 there.
-    const float r = max(0.0f, args.relu_clamp * tanh(acc / args.relu_clamp));
-    out[(uint64_t(t) * args.k + j) * args.D_ff + f] = r * r;
+    out[(uint64_t(t) * args.k + j) * args.D_ff + f] =
+        chonk_relu_sqr_clamp_val(acc, args.relu_clamp);
 }
 
 // ---------------------------------------------------------------------------

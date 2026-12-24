@@ -1,0 +1,629 @@
+/*
+ * chonky_cli.c — CLI driver & Step 2 full-model golden parity verifier.
+ *
+ * Modes:
+ *   --verify-tokenizer <goldens_dir>   (Tier 1 header-only: exact token IDs)
+ *   --verify-goldens   <goldens_dir>   (Tier 2 full model: 15 surgical tensors
+ *                                       + 65 teacher-forced logit rows
+ *                                       + 64 free-running greedy tokens)
+ *   --prompt <text> [-n N] [--temp T]  (interactive text generation)
+ *   --profile                          (print per-stage GPU/IO breakdown)
+ */
+
+#define _DARWIN_C_SOURCE
+
+#include "chonk_model.h"
+#include "chonk_sampler.h"
+#include "chonk_tokenizer.h"
+
+#include <json-c/json.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static void print_profile(const char *label, const chonk_model_profile_t *p) {
+    double tok_s = p->total_ms > 0.0 ? ((double)p->n_tokens / (p->total_ms / 1000.0)) : 0.0;
+    uint64_t total_lookups = p->desk_hits + p->desk_misses;
+    double hit_pct = total_lookups ? (100.0 * (double)p->desk_hits / (double)total_lookups) : 0.0;
+    printf("[profile:%s] %llu tok in %.1f ms (%.2f tok/s) | "
+           "emb=%.1f gdp=%.1f mqa=%.1f dense=%.1f route+sh=%.1f desk_io=%.1f moe_exp=%.1f lm_head=%.1f ms | "
+           "desk hits=%llu misses=%llu (%.1f%%)\n",
+           label, (unsigned long long)p->n_tokens, p->total_ms, tok_s,
+           p->embed_ms, p->gdp_ms, p->mqa_ms, p->dense_ffn_ms,
+           p->moe_route_ms, p->moe_desk_io_ms, p->moe_exps_ms, p->lm_head_ms,
+           (unsigned long long)p->desk_hits, (unsigned long long)p->desk_misses,
+           hit_pct);
+}
+
+/* ------------------------------------------------------------------ */
+/* Tier 1 tokenizer golden verification                                */
+/* ------------------------------------------------------------------ */
+
+static int verify_tokenizer(const char *model_path, const char *goldens_dir) {
+    chonk_tokenizer_t *tok = chonk_tok_load_gguf(model_path);
+    if (!tok) {
+        fprintf(stderr, "verify_tokenizer: failed to load tokenizer from %s\n", model_path);
+        return 1;
+    }
+
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/tokenizer_probes.json", goldens_dir);
+    struct json_object *root = json_object_from_file(path);
+    if (!root) {
+        fprintf(stderr, "verify_tokenizer: failed to parse %s\n", path);
+        chonk_tok_destroy(tok);
+        return 1;
+    }
+
+    struct json_object *probes = NULL;
+    int failures = 0;
+    if (json_object_object_get_ex(root, "probes", &probes)) {
+        size_t n = json_object_array_length(probes);
+        for (size_t i = 0; i < n; i++) {
+            struct json_object *p = json_object_array_get_idx(probes, i);
+            struct json_object *jid, *jtxt, *jadd, *jps, *jtoks;
+            json_object_object_get_ex(p, "id", &jid);
+            json_object_object_get_ex(p, "text", &jtxt);
+            json_object_object_get_ex(p, "add_special", &jadd);
+            json_object_object_get_ex(p, "parse_special", &jps);
+            json_object_object_get_ex(p, "tokens", &jtoks);
+
+            const char *pid = json_object_get_string(jid);
+            const char *txt = json_object_get_string(jtxt);
+            size_t txt_len = (size_t)json_object_get_string_len(jtxt);
+            bool add_bos = json_object_get_boolean(jadd);
+            bool parse_sp = json_object_get_boolean(jps);
+            size_t ref_n = json_object_array_length(jtoks);
+
+            int32_t got[4096];
+            size_t got_n = 0;
+            int rc = chonk_tok_encode(tok, txt, txt_len, add_bos, parse_sp,
+                                      got, 4096, &got_n);
+            bool match = (rc == 0 && got_n == ref_n);
+            size_t first_diff = ref_n;
+            if (rc == 0) {
+                size_t m = got_n < ref_n ? got_n : ref_n;
+                for (size_t k = 0; k < m; k++) {
+                    struct json_object *t = json_object_array_get_idx(jtoks, k);
+                    struct json_object *tid;
+                    json_object_object_get_ex(t, "id", &tid);
+                    if (got[k] != json_object_get_int(tid)) {
+                        match = false;
+                        first_diff = k;
+                        break;
+                    }
+                }
+            }
+            if (match) {
+                printf("  [PASS] probe %-20s (%zu tokens exact)\n", pid, ref_n);
+            } else {
+                printf("  [FAIL] probe %-20s got_n=%zu ref_n=%zu first_diff=%zu\n",
+                       pid, got_n, ref_n, first_diff);
+                failures++;
+            }
+        }
+    }
+    json_object_put(root);
+
+    /* Also check prompt_tokens.json. */
+    snprintf(path, sizeof(path), "%s/prompt_tokens.json", goldens_dir);
+    root = json_object_from_file(path);
+    if (root) {
+        struct json_object *jtxt, *jtoks;
+        json_object_object_get_ex(root, "prompt_text", &jtxt);
+        json_object_object_get_ex(root, "tokens", &jtoks);
+        const char *txt = json_object_get_string(jtxt);
+        size_t txt_len = (size_t)json_object_get_string_len(jtxt);
+        size_t ref_n = json_object_array_length(jtoks);
+        int32_t got[4096];
+        size_t got_n = 0;
+        int rc = chonk_tok_encode(tok, txt, txt_len, true, false, got, 4096, &got_n);
+        bool match = (rc == 0 && got_n == ref_n);
+        if (match) {
+            for (size_t k = 0; k < ref_n; k++) {
+                struct json_object *t = json_object_array_get_idx(jtoks, k);
+                struct json_object *tid;
+                json_object_object_get_ex(t, "id", &tid);
+                if (got[k] != json_object_get_int(tid)) {
+                    printf("    diff at idx %zu: got=%d ref=%d\n", k, got[k], json_object_get_int(tid));
+                    match = false;
+                }
+            }
+        }
+        printf("  [%s] prompt_tokens.json     (got=%zu ref=%zu)\n",
+               match ? "PASS" : "FAIL", got_n, ref_n);
+        if (!match) failures++;
+        json_object_put(root);
+    }
+
+    chonk_tok_destroy(tok);
+    return failures ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tier 2 full-model golden verification                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    char     name[64];
+    int32_t  ggml_type;
+    int64_t  ne[4];
+    uint64_t nbytes;
+    void    *data;
+} golden_tensor_t;
+
+typedef struct {
+    golden_tensor_t *items;
+    uint32_t         count;
+    uint32_t         n_tokens;
+    uint32_t         n_embd;
+    int              failures;
+    int              checked;
+} golden_ctx_t;
+
+static int load_tensors_bin(const char *path, golden_ctx_t *gc) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "cannot open %s\n", path);
+        return -1;
+    }
+    char magic[4];
+    uint32_t count = 0;
+    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "CHKG", 4) != 0 ||
+        fread(&count, 4, 1, f) != 1 || count > 1024) {
+        fclose(f);
+        return -1;
+    }
+    gc->items = (golden_tensor_t *)calloc(count, sizeof(*gc->items));
+    gc->count = count;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t nlen = 0;
+        if (fread(&nlen, 4, 1, f) != 1 || nlen >= sizeof(gc->items[i].name)) {
+            fclose(f);
+            return -1;
+        }
+        if (fread(gc->items[i].name, 1, nlen, f) != nlen) { fclose(f); return -1; }
+        gc->items[i].name[nlen] = '\0';
+        if (fread(&gc->items[i].ggml_type, 4, 1, f) != 1 ||
+            fread(gc->items[i].ne, 8, 4, f) != 4 ||
+            fread(&gc->items[i].nbytes, 8, 1, f) != 1) {
+            fclose(f);
+            return -1;
+        }
+        gc->items[i].data = malloc((size_t)gc->items[i].nbytes);
+        if (!gc->items[i].data ||
+            fread(gc->items[i].data, 1, (size_t)gc->items[i].nbytes, f) != gc->items[i].nbytes) {
+            fclose(f);
+            return -1;
+        }
+    }
+    fclose(f);
+    return 0;
+}
+
+static void free_golden_ctx(golden_ctx_t *gc) {
+    for (uint32_t i = 0; i < gc->count; i++) free(gc->items[i].data);
+    free(gc->items);
+}
+
+static double vec_cos_sim(const float *a, const float *b, uint32_t n,
+                          float *out_max_abs) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    float m = 0.0f;
+    for (uint32_t i = 0; i < n; i++) {
+        double av = a[i], bv = b[i];
+        dot += av * bv;
+        na += av * av;
+        nb += bv * bv;
+        float d = fabsf(a[i] - b[i]);
+        if (d > m) m = d;
+    }
+    if (out_max_abs) *out_max_abs = m;
+    double denom = sqrt(na) * sqrt(nb);
+    return denom > 0.0 ? (dot / denom) : 0.0;
+}
+
+static int32_t argmax_f32(const float *v, uint32_t n) {
+    int32_t best = 0;
+    float bv = v[0];
+    for (uint32_t i = 1; i < n; i++) {
+        if (v[i] > bv) { bv = v[i]; best = (int32_t)i; }
+    }
+    return best;
+}
+
+static void golden_probe_cb(const char *name, const float *f32_data,
+                            const int32_t *i32_data, uint32_t n_elems,
+                            void *user) {
+    golden_ctx_t *gc = (golden_ctx_t *)user;
+    const golden_tensor_t *gt = NULL;
+    for (uint32_t i = 0; i < gc->count; i++) {
+        if (strcmp(gc->items[i].name, name) == 0) { gt = &gc->items[i]; break; }
+    }
+    if (!gt) return;
+    gc->checked++;
+
+    if (strcmp(name, "ffn_moe_topk-3") == 0 && i32_data) {
+        /* ggml_top_k view has row stride 512 ints in tensors.bin. */
+        const int32_t *ref = (const int32_t *)gt->data;
+        uint32_t T = gc->n_tokens;
+        uint32_t k = 10;
+        uint32_t stride = (gt->nbytes == (uint64_t)(T - 1) * 512u * 4u + k * 4u) ? 512u : k;
+        uint32_t set_match = 0, exact_match = 0;
+        for (uint32_t t = 0; t < T; t++) {
+            for (uint32_t j = 0; j < k; j++) {
+                int32_t g = i32_data[t * k + j];
+                if (g == ref[t * stride + j]) exact_match++;
+                for (uint32_t r = 0; r < k; r++) {
+                    if (g == ref[t * stride + r]) { set_match++; break; }
+                }
+            }
+        }
+        double pct = 100.0 * (double)set_match / (double)(T * k);
+        printf("  [probe] %-18s topk set-match=%.2f%% (order-exact=%.2f%%)\n",
+               name, pct, 100.0 * (double)exact_match / (double)(T * k));
+        if (pct < 99.0) gc->failures++;
+        return;
+    }
+
+    if (!f32_data) return;
+
+    if (strncmp(name, "l_out-", 6) == 0) {
+        /* Transpose our [T, 3, D] to ggml [T, D, 3] for comparison. */
+        const float *ref = (const float *)gt->data;
+        uint32_t T = gc->n_tokens, D = gc->n_embd;
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        float max_abs = 0.0f;
+        for (uint32_t t = 0; t < T; t++) {
+            for (uint32_t s = 0; s < 3; s++) {
+                for (uint32_t d = 0; d < D; d++) {
+                    float a = f32_data[(t * 3u + s) * D + d];
+                    float b = ref[(t * D + d) * 3u + s];
+                    dot += (double)a * (double)b;
+                    na += (double)a * (double)a;
+                    nb += (double)b * (double)b;
+                    float diff = fabsf(a - b);
+                    if (diff > max_abs) max_abs = diff;
+                }
+            }
+        }
+        double cos = (na > 0.0 && nb > 0.0) ? (dot / (sqrt(na) * sqrt(nb))) : 0.0;
+        const bool is_deep = (strcmp(name, "l_out-39") == 0);
+        double tok0_cos = 0.0, toklast_cos = 0.0;
+        if (is_deep) {
+            uint32_t check_ts[2] = { 0u, T - 1u };
+            for (int ci = 0; ci < 2; ci++) {
+                uint32_t t = check_ts[ci];
+                double td = 0, tna = 0, tnb = 0;
+                for (uint32_t s = 0; s < 3; s++)
+                    for (uint32_t d = 0; d < D; d++) {
+                        float a = f32_data[(t * 3u + s) * D + d];
+                        float b = ref[(t * D + d) * 3u + s];
+                        td += (double)a * b; tna += (double)a * a; tnb += (double)b * b;
+                    }
+                double tc = (tna > 0.0 && tnb > 0.0) ? (td / (sqrt(tna) * sqrt(tnb))) : 0.0;
+                if (ci == 0) tok0_cos = tc; else toklast_cos = tc;
+            }
+        }
+        bool ok = is_deep ? (cos >= 0.95 && tok0_cos >= 0.9999 && toklast_cos >= 0.999)
+                          : (cos >= 0.9999);
+        if (is_deep) {
+            printf("  [probe] %-18s cos_sim=%.8f (tok0=%.8f last=%.8f) max_abs=%.4e %s\n",
+                   name, cos, tok0_cos, toklast_cos, max_abs, ok ? "PASS" : "FAIL");
+        } else {
+            printf("  [probe] %-18s cos_sim=%.8f max_abs=%.4e %s\n",
+                   name, cos, max_abs, ok ? "PASS" : "FAIL");
+        }
+        if (!ok) gc->failures++;
+        return;
+    }
+
+    const float *ref = (const float *)gt->data;
+    float max_abs = 0.0f;
+    double cos = vec_cos_sim(f32_data, ref, n_elems, &max_abs);
+    const bool is_final = (strcmp(name, "result_norm") == 0 ||
+                           strcmp(name, "result_output") == 0);
+    bool ok = is_final ? (cos >= 0.999) : (cos >= 0.9999);
+    printf("  [probe] %-18s cos_sim=%.8f max_abs=%.4e %s\n",
+           name, cos, max_abs, ok ? "PASS" : "FAIL");
+    if (!ok) gc->failures++;
+}
+
+static int load_json_token_ids(const char *path, int32_t **out_ids, uint32_t *out_n) {
+    struct json_object *root = json_object_from_file(path);
+    if (!root) return -1;
+    struct json_object *jtoks = NULL;
+    if (!json_object_object_get_ex(root, "tokens", &jtoks)) {
+        json_object_put(root);
+        return -1;
+    }
+    size_t n = json_object_array_length(jtoks);
+    int32_t *ids = (int32_t *)malloc(n * sizeof(int32_t));
+    for (size_t i = 0; i < n; i++) {
+        struct json_object *t = json_object_array_get_idx(jtoks, i);
+        struct json_object *tid;
+        json_object_object_get_ex(t, "id", &tid);
+        ids[i] = json_object_get_int(tid);
+    }
+    json_object_put(root);
+    *out_ids = ids;
+    *out_n = (uint32_t)n;
+    return 0;
+}
+
+static int verify_goldens(chonk_model_t *m, const char *goldens_dir, bool show_prof) {
+    const chonk_hparams_t *hp = chonk_model_hparams(m);
+    const uint32_t V = hp->vocab_size;
+
+    int32_t *prompt_ids = NULL, *greedy_ids = NULL;
+    uint32_t n_prompt = 0, n_greedy = 0;
+    char pbuf[1024];
+
+    snprintf(pbuf, sizeof(pbuf), "%s/prompt_tokens.json", goldens_dir);
+    if (load_json_token_ids(pbuf, &prompt_ids, &n_prompt) != 0) {
+        fprintf(stderr, "failed to load %s\n", pbuf);
+        return 1;
+    }
+    snprintf(pbuf, sizeof(pbuf), "%s/greedy_tokens.json", goldens_dir);
+    if (load_json_token_ids(pbuf, &greedy_ids, &n_greedy) != 0) {
+        fprintf(stderr, "failed to load %s\n", pbuf);
+        free(prompt_ids);
+        return 1;
+    }
+
+    golden_ctx_t gc = {0};
+    gc.n_tokens = n_prompt;
+    gc.n_embd = hp->n_embd;
+    snprintf(pbuf, sizeof(pbuf), "%s/tensors.bin", goldens_dir);
+    if (load_tensors_bin(pbuf, &gc) != 0) {
+        fprintf(stderr, "failed to load %s\n", pbuf);
+        free(prompt_ids);
+        free(greedy_ids);
+        return 1;
+    }
+
+    float *logits = (float *)malloc((size_t)V * sizeof(float));
+    float *ref_logits = (float *)malloc((size_t)V * sizeof(float));
+    if (!logits || !ref_logits) return 1;
+
+    printf("=== Phase 1: Surgical 15-checkpoint prefill parity (%u tokens) ===\n", n_prompt);
+    chonk_model_reset_state(m);
+    chonk_model_profile_t pp = {0};
+    if (chonk_model_forward(m, prompt_ids, n_prompt, logits,
+                            golden_probe_cb, &gc, show_prof ? &pp : NULL) != 0) {
+        fprintf(stderr, "prefill forward failed\n");
+        return 1;
+    }
+    if (show_prof) print_profile("prefill-probed", &pp);
+
+    /* Phase 2: Teacher-forced 65-row logit parity against logits_pos_last.bin. */
+    printf("\n=== Phase 2: Teacher-forced logit parity (prompt + %u decode steps) ===\n", n_greedy);
+    snprintf(pbuf, sizeof(pbuf), "%s/logits_pos_last.bin", goldens_dir);
+    FILE *lf = fopen(pbuf, "rb");
+    if (!lf) {
+        fprintf(stderr, "failed to open %s\n", pbuf);
+        return 1;
+    }
+
+    double min_cos = 1.0, sum_cos = 0.0;
+    uint32_t top1_matches = 0;
+    float worst_abs = 0.0f;
+    chonk_model_profile_t dp = {0};
+
+    for (uint32_t step = 0; step <= n_greedy; step++) {
+        if (step > 0) {
+            int32_t tok = greedy_ids[step - 1];
+            if (chonk_model_forward(m, &tok, 1, logits, NULL, NULL, &dp) != 0) {
+                fprintf(stderr, "decode step %u failed\n", step);
+                fclose(lf);
+                return 1;
+            }
+        }
+        if (fread(ref_logits, sizeof(float), V, lf) != V) {
+            fprintf(stderr, "short read on logits_pos_last.bin at step %u\n", step);
+            fclose(lf);
+            return 1;
+        }
+        float ma = 0.0f;
+        double cs = vec_cos_sim(logits, ref_logits, V, &ma);
+        int32_t g_top = argmax_f32(logits, V);
+        int32_t r_top = argmax_f32(ref_logits, V);
+        if (cs < min_cos) min_cos = cs;
+        sum_cos += cs;
+        if (ma > worst_abs) worst_abs = ma;
+        if (g_top == r_top) top1_matches++;
+        if (step < 5 || g_top != r_top || cs < 0.9999) {
+            printf("  step %2u: cos_sim=%.8f max_abs=%.4e top1=%d (ref=%d) %s\n",
+                   step, cs, ma, g_top, r_top, g_top == r_top ? "OK" : "DIFF");
+        }
+    }
+    fclose(lf);
+    double top1_pct = 100.0 * (double)top1_matches / (double)(n_greedy + 1);
+    printf("  SUMMARY: %u/%u top-1 exact (%.2f%%), mean_cos=%.8f, min_cos=%.8f, worst_abs=%.4e\n",
+           top1_matches, n_greedy + 1, top1_pct, sum_cos / (double)(n_greedy + 1),
+           min_cos, worst_abs);
+    print_profile("decode-64", &dp);
+
+    /* Phase 3: Free-running greedy generation (64 tokens, unprobed prefill + decode). */
+    printf("\n=== Phase 3: Free-running greedy generation (%u tokens) ===\n", n_greedy);
+    chonk_model_reset_state(m);
+    chonk_model_profile_t pf_clean = {0}, dec_clean = {0};
+    if (chonk_model_forward(m, prompt_ids, n_prompt, logits, NULL, NULL, &pf_clean) != 0)
+        return 1;
+    uint32_t free_exact = 0;
+    int32_t first_div = -1;
+    for (uint32_t i = 0; i < n_greedy; i++) {
+        int32_t tok = argmax_f32(logits, V);
+        if (tok == greedy_ids[i]) {
+            free_exact++;
+        } else if (first_div < 0) {
+            first_div = (int32_t)i;
+            printf("  first greedy divergence at token %u: got=%d ref=%d\n",
+                   i, tok, greedy_ids[i]);
+        }
+        if (i + 1 < n_greedy) {
+            if (chonk_model_forward(m, &tok, 1, logits, NULL, NULL, &dec_clean) != 0)
+                return 1;
+        }
+    }
+    printf("  FREE-RUNNING GREEDY: %u/%u exact matches (first_div=%d)\n",
+           free_exact, n_greedy, first_div);
+    print_profile("prefill-warm", &pf_clean);
+    print_profile("decode-warm", &dec_clean);
+
+    uint64_t sb = 0, db = 0, kb = 0, scb = 0;
+    chonk_model_mem_bytes(m, &sb, &db, &kb, &scb);
+    printf("\n[memory] staff=%.2f GiB, desk=%.2f GiB, kv+state=%.1f MiB, scratch=%.1f MiB, total=%.2f GiB\n",
+           (double)sb / (1024.0 * 1024.0 * 1024.0),
+           (double)db / (1024.0 * 1024.0 * 1024.0),
+           (double)kb / (1024.0 * 1024.0),
+           (double)scb / (1024.0 * 1024.0),
+           (double)(sb + db + kb + scb) / (1024.0 * 1024.0 * 1024.0));
+
+    double mean_cos = sum_cos / (double)(n_greedy + 1);
+    int pass = (gc.failures == 0 && gc.checked >= 15 &&
+                mean_cos >= 0.999 && min_cos >= 0.995 && top1_pct >= 99.0);
+    printf("\n=== GOLDEN VERIFICATION: %s (probes_checked=%d failures=%d) ===\n",
+           pass ? "PASSED" : "FAILED", gc.checked, gc.failures);
+
+    free(logits);
+    free(ref_logits);
+    free_golden_ctx(&gc);
+    free(prompt_ids);
+    free(greedy_ids);
+    return pass ? 0 : 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Main                                                                */
+/* ------------------------------------------------------------------ */
+
+static void usage(const char *prog) {
+    fprintf(stderr,
+            "Usage: %s --model <gguf> [options]\n"
+            "  --mirror <gguf>             Optional 2nd SSD mirror shard-1 path\n"
+            "  --desk-mib <N>              Expert desk pool MiB (default: 16384)\n"
+            "  --max-seq <N>               Max sequence length (default: 4096)\n"
+            "  --max-batch <N>             Max batch tokens (default: 256)\n"
+            "  --verify-tokenizer <dir>    Verify Tekken v15 probes (Tier 1)\n"
+            "  --verify-goldens <dir>      Verify full-model goldens (Tier 2)\n"
+            "  --prompt <text>             Run prompt generation\n"
+            "  -n <N>                      Tokens to generate (default: 64)\n"
+            "  --temp <F>                  Sampling temp (default: 0.0 greedy)\n"
+            "  --seed <U>                  RNG seed (default: 42)\n"
+            "  --profile                   Print per-stage GPU/IO timings\n",
+            prog);
+}
+
+int main(int argc, char **argv) {
+    chonk_model_cfg_t cfg = {0};
+    cfg.verbose = true;
+    const char *verify_tok_dir = NULL;
+    const char *verify_gold_dir = NULL;
+    const char *prompt = NULL;
+    uint32_t n_gen = 64;
+    float temp = 0.0f;
+    uint64_t seed = 42;
+    bool profile = false;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) cfg.model_path = argv[++i];
+        else if (strcmp(argv[i], "--mirror") == 0 && i + 1 < argc) cfg.mirror_path = argv[++i];
+        else if (strcmp(argv[i], "--desk-mib") == 0 && i + 1 < argc) cfg.desk_mib = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) cfg.max_seq_len = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--max-batch") == 0 && i + 1 < argc) cfg.max_batch_tokens = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--verify-tokenizer") == 0 && i + 1 < argc) verify_tok_dir = argv[++i];
+        else if (strcmp(argv[i], "--verify-goldens") == 0 && i + 1 < argc) verify_gold_dir = argv[++i];
+        else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
+        else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) n_gen = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = (uint64_t)strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--profile") == 0) profile = true;
+        else { usage(argv[0]); return 2; }
+    }
+
+    if (!cfg.model_path) {
+        usage(argv[0]);
+        return 2;
+    }
+
+    if (verify_tok_dir) {
+        return verify_tokenizer(cfg.model_path, verify_tok_dir);
+    }
+
+    chonk_model_t *m = chonk_model_load(&cfg);
+    if (!m) return 1;
+
+    int rc = 0;
+    if (verify_gold_dir) {
+        rc = verify_goldens(m, verify_gold_dir, profile);
+    } else if (prompt) {
+        chonk_tokenizer_t *tok = chonk_tok_load_gguf(cfg.model_path);
+        if (!tok) { chonk_model_free(m); return 1; }
+        int32_t ptoks[4096];
+        size_t n_ptoks = 0;
+        if (chonk_tok_encode(tok, prompt, strlen(prompt), true, false,
+                             ptoks, 4096, &n_ptoks) != 0) {
+            fprintf(stderr, "tokenize failed\n");
+            chonk_tok_destroy(tok);
+            chonk_model_free(m);
+            return 1;
+        }
+        const uint32_t V = chonk_model_hparams(m)->vocab_size;
+        float *logits = (float *)malloc((size_t)V * sizeof(float));
+        chonk_sampler_params_t sp = chonk_sampler_params_default();
+        sp.temp = temp;
+        sp.seed = seed;
+        chonk_rng_t rng = chonk_rng_init(seed);
+
+        chonk_model_profile_t pp = {0}, dp = {0};
+        double t0 = now_ms();
+        rc = chonk_model_forward(m, ptoks, (uint32_t)n_ptoks, logits, NULL, NULL, &pp);
+        double t_pf = now_ms() - t0;
+
+        chonk_utf8_carry_t carry = {0};
+        int32_t hist[64];
+        int32_t n_hist = 0;
+        for (uint32_t i = 0; i < n_gen && rc == 0; i++) {
+            int32_t id = chonk_sampler_sample(logits, (int32_t)V, &sp, hist, n_hist, NULL, &rng);
+            if (id == chonk_tok_eos_id(tok)) break;
+            uint8_t raw[256];
+            size_t rlen = 0;
+            if (chonk_tok_decode_piece(tok, id, false, raw, sizeof(raw), &rlen) == 0 && rlen > 0) {
+                char out[512];
+                size_t olen = chonk_tok_utf8_stream_push(&carry, raw, rlen, out, sizeof(out));
+                if (olen > 0) { fwrite(out, 1, olen, stdout); fflush(stdout); }
+            }
+            if (n_hist < 64) hist[n_hist++] = id;
+            else { memmove(hist, hist + 1, 63 * sizeof(int32_t)); hist[63] = id; }
+            if (i + 1 < n_gen) {
+                rc = chonk_model_forward(m, &id, 1, logits, NULL, NULL, &dp);
+            }
+        }
+        char tail[16];
+        size_t tlen = chonk_tok_utf8_stream_flush(&carry, tail, sizeof(tail));
+        if (tlen > 0) fwrite(tail, 1, tlen, stdout);
+        printf("\n");
+        if (profile) {
+            printf("[timing] prefill %zu tok in %.1f ms (%.2f tok/s)\n",
+                   n_ptoks, t_pf, t_pf > 0 ? (double)n_ptoks / (t_pf / 1000.0) : 0.0);
+            print_profile("prefill", &pp);
+            print_profile("decode", &dp);
+        }
+        free(logits);
+        chonk_tok_destroy(tok);
+    }
+
+    chonk_model_free(m);
+    return rc;
+}

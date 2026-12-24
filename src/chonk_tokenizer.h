@@ -36,6 +36,13 @@ chonk_tokenizer_t *chonk_tok_create(
 
 void chonk_tok_destroy(chonk_tokenizer_t *tok);
 
+/* Load Tekken v15 / GPT-2 BPE tokenizer directly from a GGUF v3 file header.
+ * Returns NULL on error. */
+chonk_tokenizer_t *chonk_tok_load_gguf(const char *path);
+
+int32_t chonk_tok_bos_id(const chonk_tokenizer_t *tok);
+int32_t chonk_tok_eos_id(const chonk_tokenizer_t *tok);
+
 /*
  * Encode UTF-8 text into token IDs.
  *   parse_special == false: NEVER matches special/control tokens (safe for user/tool data).

@@ -743,22 +743,32 @@ static int parse_tensor_dir(chonk_src_t *s, chonk_gguf_t *g, uint32_t alignment,
     /* Record split geometry. */
     if (g->n_split_geo <= (size_t)split_idx) {
         size_t ncap = (size_t)split_idx + 1;
-        uint64_t *fs = (uint64_t *)realloc(g->split_file_sizes, ncap * sizeof(*fs));
+        char    **sp   = (char **)realloc(g->split_paths, ncap * sizeof(*sp));
+        uint64_t *fs   = (uint64_t *)realloc(g->split_file_sizes, ncap * sizeof(*fs));
         uint64_t *dofs = (uint64_t *)realloc(g->split_data_offsets, ncap * sizeof(*dofs));
-        if (!fs || !dofs) {
+        if (!sp || !fs || !dofs) {
             /* keep whichever succeeded to avoid leaking */
+            g->split_paths = sp ? sp : g->split_paths;
             g->split_file_sizes = fs ? fs : g->split_file_sizes;
             g->split_data_offsets = dofs ? dofs : g->split_data_offsets;
             set_err("out of memory for split geometry");
             return -1;
         }
+        g->split_paths = sp;
         g->split_file_sizes = fs;
         g->split_data_offsets = dofs;
         for (size_t k = g->n_split_geo; k < ncap; k++) {
+            g->split_paths[k] = NULL;
             g->split_file_sizes[k] = 0;
             g->split_data_offsets[k] = 0;
         }
         g->n_split_geo = ncap;
+    }
+    free(g->split_paths[split_idx]);
+    g->split_paths[split_idx] = strdup(s->path);
+    if (!g->split_paths[split_idx]) {
+        set_err("out of memory duplicating split path");
+        return -1;
     }
     g->split_file_sizes[split_idx] = s->size;
     g->split_data_offsets[split_idx] = data_offset;
@@ -957,6 +967,12 @@ void chonk_gguf_free(chonk_gguf_t *g) {
         free(g->tensors[i].name);
     }
     free(g->tensors);
+    if (g->split_paths) {
+        for (size_t i = 0; i < g->n_split_geo; i++) {
+            free(g->split_paths[i]);
+        }
+        free(g->split_paths);
+    }
     free(g->split_file_sizes);
     free(g->split_data_offsets);
     free(g);

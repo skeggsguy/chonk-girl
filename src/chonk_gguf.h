@@ -83,6 +83,7 @@ typedef struct chonk_gguf {
 
     /* Per-split geometry, indexed by split_idx (valid for all splits that
      * were actually opened; used by later chunks to read payloads). */
+    char    **split_paths;
     uint64_t *split_file_sizes;
     uint64_t *split_data_offsets;
     size_t    n_split_geo;
