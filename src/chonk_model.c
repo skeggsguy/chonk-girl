@@ -141,6 +141,10 @@ typedef struct {
     chonk_metal_buf_arg_t grp_pairs;
     chonk_metal_buf_arg_t slot_ids;
     chonk_metal_buf_arg_t slot_pos;
+    chonk_metal_buf_arg_t gdp_slot_ids;
+    chonk_metal_buf_arg_t gdp_row_off;
+    chonk_metal_buf_arg_t gdp_row_cnt;
+    chonk_metal_buf_arg_t gdp_snap_off;
 
     chonk_metal_buf_arg_t result_norm;
     chonk_metal_buf_arg_t logits_out;
@@ -268,10 +272,17 @@ struct chonk_model {
 
         /* Host hidden-state handoff between trunk and Layer 40 (per-slot pending_h!). */
         float                *pending_h; /* [n_slots * D] */
-        float                *verify_h;  /* [(CHONK_MTP_MAX_K + 1) * D] */
+        float                *verify_h;  /* [CHONK_MTP_BATCH_MAX_T * D] */
         uint32_t              verify_slot;
         uint32_t              verify_pos0;
         uint32_t              verify_n_draft;
+        /* Ragged batched verify metadata (B <= CHONK_MAX_SLOTS, T <= 8, sum(nd) <= 4). */
+        uint32_t              verify_b_count;
+        uint32_t              verify_b_slots[CHONK_MAX_SLOTS];
+        uint32_t              verify_b_pos0[CHONK_MAX_SLOTS];
+        uint32_t              verify_b_row_off[CHONK_MAX_SLOTS];
+        uint32_t              verify_b_n_draft[CHONK_MAX_SLOTS];
+        uint32_t              verify_b_snap_off[CHONK_MAX_SLOTS];
     } mtp;
 };
 
@@ -618,8 +629,12 @@ static int alloc_scratch(chonk_model_t *m) {
         m->sc.grp_pairs        = bump_alloc(b, &base, T * k_exp * sizeof(uint32_t));
         m->sc.slot_ids         = bump_alloc(b, &base, CHONK_MAX_SLOTS * sizeof(uint32_t));
         m->sc.slot_pos         = bump_alloc(b, &base, CHONK_MAX_SLOTS * sizeof(uint32_t));
+        m->sc.gdp_slot_ids     = bump_alloc(b, &base, CHONK_MAX_SLOTS * sizeof(uint32_t));
+        m->sc.gdp_row_off      = bump_alloc(b, &base, CHONK_MAX_SLOTS * sizeof(uint32_t));
+        m->sc.gdp_row_cnt      = bump_alloc(b, &base, CHONK_MAX_SLOTS * sizeof(uint32_t));
+        m->sc.gdp_snap_off     = bump_alloc(b, &base, CHONK_MAX_SLOTS * sizeof(uint32_t));
         size_t rn_rows         = m->mtp.enabled ? T : (m->n_slots > 1u ? m->n_slots : 1u);
-        size_t lg_rows         = m->mtp.enabled ? (CHONK_MTP_MAX_K + 1u) : 1u;
+        size_t lg_rows         = m->mtp.enabled ? CHONK_MTP_BATCH_MAX_T : 1u;
         if (m->n_slots > lg_rows) lg_rows = m->n_slots;
         m->sc.result_norm      = bump_alloc(b, &base, rn_rows * D * sizeof(float));
         m->sc.logits_out       = bump_alloc(b, &base, lg_rows * (size_t)hp->vocab_size * sizeof(float));
@@ -974,7 +989,7 @@ static int load_mtp_layer(chonk_model_t *m, const char *mtp_path) {
     m->mtp.sc_res    = bump_alloc(m->mtp.scratch_buf, &mcur, T * D * sizeof(float));
 
     m->mtp.pending_h = (float *)calloc((size_t)m->n_slots * D, sizeof(float));
-    m->mtp.verify_h  = (float *)calloc((CHONK_MTP_MAX_K + 1u) * D, sizeof(float));
+    m->mtp.verify_h  = (float *)calloc((size_t)CHONK_MTP_BATCH_MAX_T * D, sizeof(float));
     if (!m->mtp.pending_h || !m->mtp.verify_h) goto fail;
 
     close(fd);
@@ -1436,7 +1451,9 @@ static bool sync_and_reset_cmd(chonk_model_t *m, chonk_metal_cmd **cmd_p,
 
 static int forward_chunk_ex(chonk_model_t               *m,
                             uint32_t                     slot,
-                            const uint32_t              *ragged_slot_ids, /* NULL => single-slot T; non-NULL => B=T ragged */
+                            const uint32_t              *ragged_slot_ids, /* NULL => single-slot T; non-NULL => ragged */
+                            uint32_t                     ragged_n_slots,  /* 0 => B=T (1 row/slot); >0 => multi-row ragged */
+                            const uint32_t              *ragged_row_cnt,  /* optional [ragged_n_slots], sum == T */
                             const int32_t               *tokens,
                             const float                 *embd_override,   /* optional [T, D] for multimodal vision */
                             uint32_t                     T,
@@ -1472,35 +1489,84 @@ static int forward_chunk_ex(chonk_model_t               *m,
     uint32_t       pos0  = 0;
     uint32_t       n_kv  = 0;
     uint32_t       max_n_kv = 0;
+    uint32_t       ragged_total_snaps = 0;
 
     if (is_ragged) {
-        if (T == 0 || T > m->n_slots || T > CHONK_MAX_SLOTS) return -1;
         uint32_t *sid_dst = (uint32_t *)arg_host_ptr(m->sc.slot_ids);
         uint32_t *pos_dst = (uint32_t *)arg_host_ptr(m->sc.slot_pos);
-        for (uint32_t b = 0; b < T; b++) {
-            uint32_t s = ragged_slot_ids[b];
-            if (s >= m->n_slots) return -1;
-            uint32_t p = m->slot_seq_pos[s];
-            uint32_t nk = p + 1u;
-            if (nk > m->max_seq_len) {
-                fprintf(stderr, "chonk_model_decode_batch: slot %u pos %u > max_seq_len %u\n",
-                        s, nk, m->max_seq_len);
+        if (ragged_row_cnt != NULL) {
+            if (ragged_n_slots == 0 || ragged_n_slots > m->n_slots ||
+                ragged_n_slots > CHONK_MAX_SLOTS || T == 0 || T > CHONK_MTP_BATCH_MAX_T) {
                 return -1;
             }
-            const uint32_t need_pages = (nk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS;
-            if (need_pages > m->slot_pages_alloc[s]) {
-                uint32_t add = need_pages - m->slot_pages_alloc[s];
-                uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->kv_page_table_buf) +
-                                 (size_t)s * m->kv_max_pages;
-                if (chonk_kv_pool_alloc_pages(m->kv_pool, add, ptab + m->slot_pages_alloc[s]) != CHONK_KV_OK) {
-                    fprintf(stderr, "chonk_model_decode_batch: KV pool exhausted on slot %u\n", s);
+            uint32_t *g_sid  = (uint32_t *)arg_host_ptr(m->sc.gdp_slot_ids);
+            uint32_t *g_roff = (uint32_t *)arg_host_ptr(m->sc.gdp_row_off);
+            uint32_t *g_rcnt = (uint32_t *)arg_host_ptr(m->sc.gdp_row_cnt);
+            uint32_t *g_soff = (uint32_t *)arg_host_ptr(m->sc.gdp_snap_off);
+            uint32_t r_acc = 0, s_acc = 0;
+            for (uint32_t b = 0; b < ragged_n_slots; b++) {
+                uint32_t s   = ragged_slot_ids[b];
+                uint32_t cnt = ragged_row_cnt[b];
+                if (s >= m->n_slots || cnt == 0 || r_acc + cnt > T) return -1;
+                uint32_t p  = m->slot_seq_pos[s];
+                uint32_t nk = p + cnt;
+                if (nk > m->max_seq_len) {
+                    fprintf(stderr, "chonk_model_mtp_verify_batch: slot %u pos %u > max_seq_len %u\n",
+                            s, nk, m->max_seq_len);
                     return -1;
                 }
-                m->slot_pages_alloc[s] = need_pages;
+                const uint32_t need_pages = (nk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS;
+                if (need_pages > m->slot_pages_alloc[s]) {
+                    uint32_t add = need_pages - m->slot_pages_alloc[s];
+                    uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->kv_page_table_buf) +
+                                     (size_t)s * m->kv_max_pages;
+                    if (chonk_kv_pool_alloc_pages(m->kv_pool, add, ptab + m->slot_pages_alloc[s]) != CHONK_KV_OK) {
+                        fprintf(stderr, "chonk_model_mtp_verify_batch: KV pool exhausted on slot %u\n", s);
+                        return -1;
+                    }
+                    m->slot_pages_alloc[s] = need_pages;
+                }
+                g_sid[b]  = s;
+                g_roff[b] = r_acc;
+                g_rcnt[b] = cnt;
+                g_soff[b] = s_acc;
+                for (uint32_t dt = 0; dt < cnt; dt++) {
+                    sid_dst[r_acc + dt] = s;
+                    pos_dst[r_acc + dt] = p + dt;
+                }
+                r_acc += cnt;
+                s_acc += (cnt - 1u);
+                if (nk > max_n_kv) max_n_kv = nk;
             }
-            sid_dst[b] = s;
-            pos_dst[b] = p;
-            if (nk > max_n_kv) max_n_kv = nk;
+            if (r_acc != T || s_acc > CHONK_MTP_MAX_K) return -1;
+            ragged_total_snaps = s_acc;
+        } else {
+            if (T == 0 || T > m->n_slots || T > CHONK_MAX_SLOTS) return -1;
+            for (uint32_t b = 0; b < T; b++) {
+                uint32_t s = ragged_slot_ids[b];
+                if (s >= m->n_slots) return -1;
+                uint32_t p = m->slot_seq_pos[s];
+                uint32_t nk = p + 1u;
+                if (nk > m->max_seq_len) {
+                    fprintf(stderr, "chonk_model_decode_batch: slot %u pos %u > max_seq_len %u\n",
+                            s, nk, m->max_seq_len);
+                    return -1;
+                }
+                const uint32_t need_pages = (nk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS;
+                if (need_pages > m->slot_pages_alloc[s]) {
+                    uint32_t add = need_pages - m->slot_pages_alloc[s];
+                    uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->kv_page_table_buf) +
+                                     (size_t)s * m->kv_max_pages;
+                    if (chonk_kv_pool_alloc_pages(m->kv_pool, add, ptab + m->slot_pages_alloc[s]) != CHONK_KV_OK) {
+                        fprintf(stderr, "chonk_model_decode_batch: KV pool exhausted on slot %u\n", s);
+                        return -1;
+                    }
+                    m->slot_pages_alloc[s] = need_pages;
+                }
+                sid_dst[b] = s;
+                pos_dst[b] = p;
+                if (nk > max_n_kv) max_n_kv = nk;
+            }
         }
     } else {
         if (slot >= m->n_slots) return -1;
@@ -1600,23 +1666,49 @@ static int forward_chunk_ex(chonk_model_t               *m,
             chonk_metal_cmd_barrier(cmd);
 
             if (is_ragged) {
-                if (!chonk_ops_gdp_conv1d_silu_slots(m->ops, cmd,
-                                                     m->sc.q_buf, m->sc.k_buf, m->sc.v_buf,
-                                                     m->gdp_conv[l->recr_idx], l->ssm_conv1d.arg,
-                                                     m->sc.mixed_buf, m->sc.slot_ids,
-                                                     T, H_gdp, D_gdp, V_gdp, R_gdp,
-                                                     gdp_slot_stride_floats))
-                    goto fail;
-                chonk_metal_cmd_barrier(cmd);
-                if (!chonk_ops_gdp_step_slots(m->ops, cmd,
-                                              m->sc.mixed_buf, m->sc.alpha_buf,
-                                              m->sc.beta_buf, m->sc.gate_buf,
-                                              l->ssm_a.arg, l->ssm_dt_b.arg, l->ssm_norm.arg,
-                                              m->gdp_state[l->recr_idx], m->sc.gdp_out,
-                                              m->sc.slot_ids,
-                                              T, H_gdp, D_gdp, V_gdp, R_gdp, hp->rms_eps,
-                                              gdp_slot_stride_floats))
-                    goto fail;
+                if (ragged_row_cnt != NULL && save_gdp_snaps && ragged_total_snaps > 0u) {
+                    if (!chonk_ops_gdp_conv1d_silu_ragged_snap(
+                            m->ops, cmd,
+                            m->sc.q_buf, m->sc.k_buf, m->sc.v_buf,
+                            m->gdp_conv[l->recr_idx], l->ssm_conv1d.arg,
+                            m->sc.mixed_buf, m->mtp.gdp_conv_snaps[l->recr_idx],
+                            m->sc.gdp_slot_ids, m->sc.gdp_row_off,
+                            m->sc.gdp_row_cnt, m->sc.gdp_snap_off,
+                            ragged_n_slots, H_gdp, D_gdp, V_gdp, R_gdp,
+                            gdp_slot_stride_floats))
+                        goto fail;
+                    chonk_metal_cmd_barrier(cmd);
+                    if (!chonk_ops_gdp_step_ragged_snap(
+                            m->ops, cmd,
+                            m->sc.mixed_buf, m->sc.alpha_buf,
+                            m->sc.beta_buf, m->sc.gate_buf,
+                            l->ssm_a.arg, l->ssm_dt_b.arg, l->ssm_norm.arg,
+                            m->gdp_state[l->recr_idx], m->sc.gdp_out,
+                            m->mtp.gdp_state_snaps[l->recr_idx],
+                            m->sc.gdp_slot_ids, m->sc.gdp_row_off,
+                            m->sc.gdp_row_cnt, m->sc.gdp_snap_off,
+                            ragged_n_slots, T, H_gdp, D_gdp, V_gdp, R_gdp, hp->rms_eps,
+                            gdp_slot_stride_floats))
+                        goto fail;
+                } else {
+                    if (!chonk_ops_gdp_conv1d_silu_slots(m->ops, cmd,
+                                                         m->sc.q_buf, m->sc.k_buf, m->sc.v_buf,
+                                                         m->gdp_conv[l->recr_idx], l->ssm_conv1d.arg,
+                                                         m->sc.mixed_buf, m->sc.slot_ids,
+                                                         T, H_gdp, D_gdp, V_gdp, R_gdp,
+                                                         gdp_slot_stride_floats))
+                        goto fail;
+                    chonk_metal_cmd_barrier(cmd);
+                    if (!chonk_ops_gdp_step_slots(m->ops, cmd,
+                                                  m->sc.mixed_buf, m->sc.alpha_buf,
+                                                  m->sc.beta_buf, m->sc.gate_buf,
+                                                  l->ssm_a.arg, l->ssm_dt_b.arg, l->ssm_norm.arg,
+                                                  m->gdp_state[l->recr_idx], m->sc.gdp_out,
+                                                  m->sc.slot_ids,
+                                                  T, H_gdp, D_gdp, V_gdp, R_gdp, hp->rms_eps,
+                                                  gdp_slot_stride_floats))
+                        goto fail;
+                }
             } else {
                 chonk_metal_buf_arg_t slot_conv  = m->gdp_conv[l->recr_idx];
                 chonk_metal_buf_arg_t slot_state = m->gdp_state[l->recr_idx];
@@ -2309,8 +2401,14 @@ static int forward_chunk_ex(chonk_model_t               *m,
     }
 
     if (is_ragged) {
-        for (uint32_t b = 0; b < T; b++) {
-            m->slot_seq_pos[ragged_slot_ids[b]]++;
+        if (ragged_row_cnt != NULL) {
+            for (uint32_t b = 0; b < ragged_n_slots; b++) {
+                m->slot_seq_pos[ragged_slot_ids[b]] += ragged_row_cnt[b];
+            }
+        } else {
+            for (uint32_t b = 0; b < T; b++) {
+                m->slot_seq_pos[ragged_slot_ids[b]]++;
+            }
         }
     } else {
         m->slot_seq_pos[slot] += T;
@@ -2342,7 +2440,7 @@ static int forward_chunk(chonk_model_t         *m,
                          chonk_model_probe_fn   probe,
                          void                  *probe_user,
                          chonk_model_profile_t *prof) {
-    return forward_chunk_ex(m, slot, ragged_slot_ids, tokens, embd_override, T,
+    return forward_chunk_ex(m, slot, ragged_slot_ids, 0u, NULL, tokens, embd_override, T,
                             compute_logits, all_rows_hidden, all_rows_logits,
                             save_gdp_snaps, out_logits, out_hidden_all,
                             probe, probe_user, prof, NULL, 0u, 0.0, NULL);
@@ -2779,7 +2877,7 @@ int chonk_model_slot_prefill_slice(chonk_model_t         *m,
 
     chonk_metal_buf_arg_t pf_streams = { m->pf_streams_buf, 0 };
     uint32_t next_layer = 0u;
-    int rc = forward_chunk_ex(m, slot, NULL, tokens, NULL, n_tokens,
+    int rc = forward_chunk_ex(m, slot, NULL, 0u, NULL, tokens, NULL, n_tokens,
                               compute_logits,
                               do_mtp /* all_rows_hidden */,
                               false  /* all_rows_logits */,
@@ -3086,6 +3184,447 @@ int chonk_model_mtp_sync_after_batch(chonk_model_t  *m,
 fail:
     if (cmd) chonk_metal_cmd_free(cmd);
     return -1;
+}
+
+static int mtp_forward_slots(chonk_model_t         *m,
+                             const uint32_t        *slot_ids,
+                             const uint32_t        *pos,
+                             const int32_t         *tokens,
+                             const float           *h_in, /* [T, D] */
+                             uint32_t               T,
+                             bool                   kv_only,
+                             bool                   compute_logits,
+                             float                 *out_h, /* [T, D] or NULL */
+                             chonk_model_profile_t *prof) {
+    if (!m || !m->mtp.enabled || !slot_ids || !pos || !tokens || !h_in ||
+        T == 0 || T > CHONK_MTP_BATCH_MAX_T) {
+        return -1;
+    }
+    const chonk_hparams_t *hp = &m->hp;
+    const chonk_layer_w_t *l  = &m->mtp.layer;
+    const uint32_t D        = hp->n_embd;
+    const uint32_t H_q      = hp->n_head;
+    const uint32_t D_kv     = hp->key_length;
+    const uint32_t H_idx    = hp->indexer_n_head;
+    const uint32_t D_idx    = hp->indexer_head_size;
+    const uint32_t topk     = hp->indexer_top_k;
+    const uint32_t n_exp    = hp->n_expert;
+    const uint32_t k_exp    = hp->n_expert_used;
+    const uint32_t D_lat    = hp->moe_latent_size;
+    const uint32_t d_ff_exp = m->mtp.d_ff_exp;
+
+    uint32_t max_n_kv = 0;
+    uint32_t *sid_dst = (uint32_t *)arg_host_ptr(m->sc.slot_ids);
+    uint32_t *pos_dst = (uint32_t *)arg_host_ptr(m->sc.slot_pos);
+    for (uint32_t t = 0; t < T; t++) {
+        uint32_t s = slot_ids[t];
+        uint32_t p = pos[t];
+        uint32_t nk = p + 1u;
+        if (s >= m->n_slots || nk > m->max_seq_len) return -1;
+        const uint32_t need_pages = (nk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS;
+        if (need_pages > m->mtp.kv_pages_alloc[s]) {
+            uint32_t add = need_pages - m->mtp.kv_pages_alloc[s];
+            uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
+                             (size_t)s * m->kv_max_pages;
+            if (chonk_kv_pool_alloc_pages(m->mtp.kv_pool, add,
+                                          ptab + m->mtp.kv_pages_alloc[s]) != CHONK_KV_OK) {
+                fprintf(stderr, "chonk_model_mtp: KV pool exhausted on slot %u at %u pages\n",
+                        s, need_pages);
+                return -1;
+            }
+            m->mtp.kv_pages_alloc[s] = need_pages;
+        }
+        sid_dst[t] = s;
+        pos_dst[t] = p;
+        if (nk > max_n_kv) max_n_kv = nk;
+    }
+
+    memcpy(arg_host_ptr(m->sc.tok_ids), tokens, (size_t)T * sizeof(int32_t));
+    memcpy(arg_host_ptr(m->mtp.sc_h_in), h_in, (size_t)T * D * sizeof(float));
+
+    chonk_metal_buf_arg_t slab_ptrs_arg = { m->mtp.kv_slab_ptrs_buf, 0 };
+    chonk_metal_buf_arg_t all_ptabs_arg = { m->mtp.kv_page_table_buf, 0 };
+    chonk_metal_buf_arg_t exps_pool_arg = { m->mtp.exps_buf, 0 };
+    chonk_metal_buf_arg_t exps_offs_arg = { m->mtp.exp_offsets_buf, 0 };
+
+    const uint64_t k_off = 0u;
+    const uint64_t v_off = m->kv_k_bytes_per_layer;
+    const uint64_t i_off = v_off + m->kv_v_bytes_per_layer;
+
+    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(m->metal, false);
+    if (!cmd) return -1;
+
+    /* 1) eh_proj(concat(rmsnorm(embed(tok), enorm), rmsnorm(h_in, hnorm))) -> x */
+    if (!chonk_ops_embed_q8_0(m->ops, cmd, m->sc.tok_ids, m->token_embd.arg, m->sc.cur, T, D)) goto fail;
+    if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.cur, m->mtp.enorm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
+    if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_h_in, m->mtp.hnorm.arg, m->mtp.sc_h_in, T, D, hp->rms_eps)) goto fail;
+    if (!chonk_ops_concat2(m->ops, cmd, m->sc.cur, m->mtp.sc_h_in, m->mtp.sc_eh_cat, T, D)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->mtp.sc_eh_cat, &m->mtp.eh_proj, m->mtp.sc_x, T, D, 2u * D)) goto fail;
+
+    /* 2) Sparse MQA + Lightning Indexer on blk.40's dedicated KV pool. */
+    if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_x, l->attn_norm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
+    if (!kv_only) {
+        if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wq, m->sc.q_buf, T, H_q * D_kv, D)) goto fail;
+    }
+    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.k_buf,  T, D_kv,  D)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.v_buf,  T, D_kv,  D)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_attn_k, m->sc.idx_k0, T, D_idx, D)) goto fail;
+    if (!chonk_ops_layernorm(m->ops, cmd, m->sc.idx_k0, l->idx_k_norm.arg, l->idx_k_norm_b.arg,
+                             m->sc.idx_k, T, D_idx, hp->norm_eps)) goto fail;
+    if (!chonk_ops_kv_store_q8_slots(m->ops, cmd, m->sc.k_buf, m->sc.v_buf, m->sc.idx_k,
+                                     slab_ptrs_arg, all_ptabs_arg, m->sc.slot_ids, m->sc.slot_pos,
+                                     k_off, v_off, i_off, T, m->kv_max_pages, D_kv, D_idx)) goto fail;
+
+    if (kv_only) {
+        double gpu_ms = 0.0;
+        if (!chonk_metal_cmd_commit_sync(cmd, &gpu_ms)) goto fail;
+        chonk_metal_cmd_free(cmd);
+        if (prof) prof->moe_exps_ms += gpu_ms;
+        return 0;
+    }
+
+    if (max_n_kv > topk) {
+        if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur, l->idx_q_norm.arg, l->idx_q_norm_b.arg,
+                                 m->sc.idx_q_ln, T, D, hp->norm_eps)) goto fail;
+        if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_proj, m->sc.idx_w, T, H_idx, D)) goto fail;
+        if (!linear_auto(m->ops, cmd, m->sc.idx_q_ln, &l->idx_attn_q_b, m->sc.idx_q, T, H_idx * D_idx, D)) goto fail;
+        uint32_t b_step = CHONK_IDX_SCORES_CAP_FLOATS / max_n_kv;
+        if (b_step == 0) b_step = 1;
+        if (b_step > T) b_step = T;
+        for (uint32_t bs = 0; bs < T; bs += b_step) {
+            uint32_t bn = (T - bs < b_step) ? (T - bs) : b_step;
+            chonk_metal_buf_arg_t q_sub = m->sc.idx_q;
+            q_sub.offset += (size_t)bs * H_idx * D_idx * sizeof(float);
+            chonk_metal_buf_arg_t w_sub = m->sc.idx_w;
+            w_sub.offset += (size_t)bs * H_idx * sizeof(float);
+            chonk_metal_buf_arg_t sid_sub = m->sc.slot_ids;
+            sid_sub.offset += (size_t)bs * sizeof(uint32_t);
+            chonk_metal_buf_arg_t pos_sub = m->sc.slot_pos;
+            pos_sub.offset += (size_t)bs * sizeof(uint32_t);
+            chonk_metal_buf_arg_t tk_sub = m->sc.idx_topk;
+            tk_sub.offset += (size_t)bs * topk * sizeof(int32_t);
+            if (!chonk_ops_lightning_indexer_slots(m->ops, cmd, q_sub, slab_ptrs_arg, all_ptabs_arg,
+                                                   sid_sub, pos_sub, w_sub, m->sc.idx_scores, tk_sub,
+                                                   i_off, bn, m->kv_max_pages, max_n_kv,
+                                                   H_idx, D_idx, topk)) goto fail;
+        }
+    }
+    if (!chonk_ops_mqa_attn_slots(m->ops, cmd, m->sc.q_buf, slab_ptrs_arg, all_ptabs_arg,
+                                  m->sc.slot_ids, m->sc.slot_pos, m->sc.idx_topk, m->sc.mqa_out,
+                                  k_off, v_off, T, m->kv_max_pages, H_q, D_kv, topk)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.mqa_out, &l->wo, m->sc.attn_out, T, D, H_q * D_kv)) goto fail;
+    if (!chonk_ops_add(m->ops, cmd, m->mtp.sc_x, m->sc.attn_out, m->mtp.sc_res, T * D)) goto fail;
+
+    /* 3) Shortcut Latent MoE (all 512 experts pinned => ZERO CPU sync!). */
+    if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_res, l->ffn_norm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
+    if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_x, l->ffn_pre_exp_norm.arg, m->sc.routed_in, T, D, hp->rms_eps)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.routed_in, &l->ffn_gate_inp, m->sc.router_logits, T, n_exp, D)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.routed_in, &l->ffn_latent_down, m->sc.x_lat, T, D_lat, D)) goto fail;
+    if (!chonk_ops_moe_route(m->ops, cmd, m->sc.router_logits, l->exp_probs_b.arg,
+                             m->sc.topk_ids, m->sc.topk_w, T, n_exp, k_exp,
+                             hp->expert_weights_scale)) goto fail;
+    if (!linear_auto_relu_sqr(m->ops, cmd, m->sc.cur, &l->ffn_up_shexp, m->sc.sh_mid, T, d_ff_exp, D, 16.0f)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.sh_mid, &l->ffn_down_shexp, m->sc.sh_out, T, D, d_ff_exp)) goto fail;
+    if (!chonk_ops_moe_mxfp4_up(m->ops, cmd, m->sc.x_lat, exps_pool_arg, exps_offs_arg,
+                                m->sc.topk_ids, m->sc.moe_mid, T, k_exp, D_lat, d_ff_exp, 16.0f)) goto fail;
+    if (!chonk_ops_moe_mxfp4_down_acc(m->ops, cmd, m->sc.moe_mid, exps_pool_arg, exps_offs_arg,
+                                      m->sc.topk_ids, m->sc.topk_w, m->sc.lat_out,
+                                      T, k_exp, D_lat, d_ff_exp, m->mtp.up_bytes)) goto fail;
+    if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.lat_out, l->ffn_routed_norm.arg, m->sc.lat_out, T, D_lat, hp->rms_eps)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.lat_out, &l->ffn_latent_up, m->sc.routed_out, T, D, D_lat)) goto fail;
+    if (!chonk_ops_add(m->ops, cmd, m->sc.sh_out, m->sc.routed_out, m->sc.routed_out, T * D)) goto fail;
+    if (!chonk_ops_add(m->ops, cmd, m->mtp.sc_res, m->sc.routed_out, m->mtp.sc_res, T * D)) goto fail;
+
+    /* 4) shared_head_norm + single output.weight read across all T slots! */
+    if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_res, m->mtp.shared_head_norm.arg,
+                           m->sc.result_norm, T, D, hp->rms_eps)) goto fail;
+    if (compute_logits) {
+        if (!linear_auto(m->ops, cmd, m->sc.result_norm, &m->output_weight,
+                         m->sc.logits_out, T, hp->vocab_size, D)) goto fail;
+    }
+
+    double gpu_ms = 0.0;
+    if (!chonk_metal_cmd_commit_sync(cmd, &gpu_ms)) goto fail;
+    chonk_metal_cmd_free(cmd);
+    if (prof) prof->moe_exps_ms += gpu_ms;
+
+    if (out_h) {
+        memcpy(out_h, arg_host_ptr(m->sc.result_norm), (size_t)T * D * sizeof(float));
+    }
+    return 0;
+fail:
+    if (cmd) chonk_metal_cmd_free(cmd);
+    return -1;
+}
+
+int chonk_model_mtp_draft_batch(chonk_model_t         *m,
+                                const uint32_t        *slot_ids,
+                                const int32_t         *id_last,
+                                const uint32_t        *k_req,
+                                const float           *temp,
+                                float                  p_min,
+                                uint64_t              *rng_states,
+                                uint32_t               B,
+                                int32_t               *out_draft_ids,
+                                uint32_t              *out_n_draft,
+                                uint8_t               *out_did_step0,
+                                float                 *out_draft_probs_flat,
+                                uint32_t              *out_prob_off,
+                                chonk_model_profile_t *prof) {
+    if (!m || !m->mtp.enabled || !slot_ids || !id_last || !k_req || !temp ||
+        !out_draft_ids || !out_n_draft || !out_did_step0 ||
+        B == 0 || B > CHONK_MAX_SLOTS) {
+        return -1;
+    }
+    const uint32_t D = m->hp.n_embd;
+    const uint32_t V = m->hp.vocab_size;
+
+    uint32_t sum_k = 0, max_k = 0;
+    uint32_t prob_off_local[CHONK_MAX_SLOTS];
+    uint32_t pos0_arr[CHONK_MAX_SLOTS];
+    int32_t  cur_tok[CHONK_MAX_SLOTS];
+    bool     active[CHONK_MAX_SLOTS];
+
+    for (uint32_t b = 0; b < B; b++) {
+        uint32_t s = slot_ids[b];
+        if (s >= m->n_slots || k_req[b] > CHONK_MTP_MAX_K) return -1;
+        prob_off_local[b] = sum_k;
+        if (out_prob_off) out_prob_off[b] = sum_k;
+        sum_k += k_req[b];
+        if (k_req[b] > max_k) max_k = k_req[b];
+        pos0_arr[b]      = m->slot_seq_pos[s];
+        cur_tok[b]       = id_last[b];
+        out_n_draft[b]   = 0u;
+        out_did_step0[b] = 0u;
+        active[b]        = (k_req[b] > 0u);
+    }
+    if (sum_k > CHONK_MTP_MAX_K || B + sum_k > CHONK_MTP_BATCH_MAX_T) return -1;
+    if (max_k == 0u) return 0;
+
+    float *cur_h = (float *)malloc((size_t)B * D * sizeof(float));
+    float *bat_h = (float *)malloc((size_t)B * D * sizeof(float));
+    float *nxt_h = (float *)malloc((size_t)B * D * sizeof(float));
+    if (!cur_h || !bat_h || !nxt_h) { free(cur_h); free(bat_h); free(nxt_h); return -1; }
+    for (uint32_t b = 0; b < B; b++) {
+        if (active[b]) {
+            memcpy(cur_h + (size_t)b * D, m->mtp.pending_h + (size_t)slot_ids[b] * D,
+                   (size_t)D * sizeof(float));
+        }
+    }
+
+    for (uint32_t k = 0; k < max_k; k++) {
+        uint32_t act_idx[CHONK_MAX_SLOTS];
+        uint32_t act_sids[CHONK_MAX_SLOTS];
+        uint32_t act_pos[CHONK_MAX_SLOTS];
+        int32_t  act_toks[CHONK_MAX_SLOTS];
+        uint32_t n_act = 0;
+
+        for (uint32_t b = 0; b < B; b++) {
+            if (!active[b] || k >= k_req[b]) continue;
+            if (pos0_arr[b] + k >= m->max_seq_len) { active[b] = false; continue; }
+            act_idx[n_act]  = b;
+            act_sids[n_act] = slot_ids[b];
+            act_pos[n_act]  = pos0_arr[b] + k;
+            act_toks[n_act] = cur_tok[b];
+            memcpy(bat_h + (size_t)n_act * D, cur_h + (size_t)b * D, (size_t)D * sizeof(float));
+            n_act++;
+        }
+        if (n_act == 0u) break;
+
+        if (mtp_forward_slots(m, act_sids, act_pos, act_toks, bat_h, n_act,
+                              false /* kv_only */, true /* compute_logits */,
+                              nxt_h, prof) != 0) {
+            free(cur_h); free(bat_h); free(nxt_h);
+            return -1;
+        }
+        const float *lg_all = (const float *)arg_host_ptr(m->sc.logits_out);
+
+        for (uint32_t a = 0; a < n_act; a++) {
+            uint32_t b = act_idx[a];
+            if (k == 0u) out_did_step0[b] = 1u;
+            const float *lg = lg_all + (size_t)a * V;
+            float t_b = temp[b];
+
+            uint32_t best = 0;
+            float max_l = lg[0];
+            for (uint32_t i = 1; i < V; i++) {
+                if (lg[i] > max_l) { max_l = lg[i]; best = i; }
+            }
+
+            int32_t picked = (int32_t)best;
+            if (t_b > 0.0f) {
+                float inv_t = 1.0f / t_b;
+                float *probs = out_draft_probs_flat
+                                   ? (out_draft_probs_flat + (size_t)(prob_off_local[b] + k) * V)
+                                   : NULL;
+                double sum = 0.0;
+                for (uint32_t i = 0; i < V; i++) {
+                    float e = expf((lg[i] - max_l) * inv_t);
+                    if (probs) probs[i] = e;
+                    sum += (double)e;
+                }
+                float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 0.0f;
+                float top_p = inv_sum;
+                if (p_min > 0.0f && top_p < p_min) { active[b] = false; continue; }
+                if (probs) {
+                    for (uint32_t i = 0; i < V; i++) probs[i] *= inv_sum;
+                }
+                double u = (double)(mtp_rng_next(&rng_states[b]) >> 11) * (1.0 / 9007199254740992.0);
+                double cdf = 0.0;
+                picked = (int32_t)(V - 1u);
+                for (uint32_t i = 0; i < V; i++) {
+                    cdf += probs ? (double)probs[i] : (double)(expf((lg[i] - max_l) * inv_t) * inv_sum);
+                    if (cdf >= u) { picked = (int32_t)i; break; }
+                }
+            } else if (p_min > 0.0f) {
+                double sum = 0.0;
+                for (uint32_t i = 0; i < V; i++) sum += (double)expf(lg[i] - max_l);
+                if ((float)(1.0 / sum) < p_min) { active[b] = false; continue; }
+            }
+
+            out_draft_ids[(size_t)b * CHONK_MTP_MAX_K + out_n_draft[b]] = picked;
+            out_n_draft[b]++;
+            cur_tok[b] = picked;
+            memcpy(cur_h + (size_t)b * D, nxt_h + (size_t)a * D, (size_t)D * sizeof(float));
+        }
+    }
+
+    free(cur_h);
+    free(bat_h);
+    free(nxt_h);
+    return 0;
+}
+
+int chonk_model_mtp_verify_batch(chonk_model_t         *m,
+                                 const uint32_t        *slot_ids,
+                                 const int32_t         *id_last,
+                                 const int32_t         *draft_ids_flat,
+                                 const uint32_t        *n_draft,
+                                 uint32_t               B,
+                                 float                 *out_logits_all,
+                                 uint32_t              *out_row_off,
+                                 chonk_model_profile_t *prof) {
+    if (!m || !m->mtp.enabled || !slot_ids || !id_last || !n_draft ||
+        B == 0 || B > CHONK_MAX_SLOTS) {
+        return -1;
+    }
+    int32_t  toks[CHONK_MTP_BATCH_MAX_T];
+    uint32_t row_cnt[CHONK_MAX_SLOTS];
+    uint32_t r_acc = 0, s_acc = 0;
+
+    m->mtp.verify_b_count = B;
+    for (uint32_t b = 0; b < B; b++) {
+        uint32_t s  = slot_ids[b];
+        uint32_t nd = n_draft[b];
+        if (s >= m->n_slots || nd > CHONK_MTP_MAX_K) return -1;
+        uint32_t cnt = nd + 1u;
+        if (r_acc + cnt > CHONK_MTP_BATCH_MAX_T || s_acc + nd > CHONK_MTP_MAX_K) return -1;
+
+        m->mtp.verify_b_slots[b]    = s;
+        m->mtp.verify_b_pos0[b]     = m->slot_seq_pos[s];
+        m->mtp.verify_b_row_off[b]  = r_acc;
+        m->mtp.verify_b_n_draft[b]  = nd;
+        m->mtp.verify_b_snap_off[b] = s_acc;
+        if (out_row_off) out_row_off[b] = r_acc;
+        row_cnt[b] = cnt;
+
+        toks[r_acc] = id_last[b];
+        for (uint32_t j = 0; j < nd; j++) {
+            toks[r_acc + 1u + j] = draft_ids_flat[(size_t)b * CHONK_MTP_MAX_K + j];
+        }
+        r_acc += cnt;
+        s_acc += nd;
+    }
+
+    return forward_chunk_ex(m, slot_ids[0], slot_ids, B, row_cnt, toks, NULL, r_acc,
+                            true /* compute_logits */,
+                            true /* all_rows_hidden */,
+                            true /* all_rows_logits */,
+                            (s_acc > 0u) /* save_gdp_snaps */,
+                            out_logits_all,
+                            m->mtp.verify_h,
+                            NULL, NULL, prof, NULL, 0u, 0.0, NULL);
+}
+
+int chonk_model_mtp_commit_batch(chonk_model_t         *m,
+                                 const uint32_t        *slot_ids,
+                                 const int32_t         *id_last,
+                                 const int32_t         *draft_ids_flat,
+                                 const uint32_t        *n_acc,
+                                 const uint8_t         *did_step0,
+                                 const uint8_t         *sync_mask,
+                                 uint32_t               B,
+                                 chonk_model_profile_t *prof) {
+    if (!m || !m->mtp.enabled || !slot_ids || !id_last || !n_acc || !did_step0 ||
+        !sync_mask || B == 0 || B != m->mtp.verify_b_count) {
+        return -1;
+    }
+    const uint32_t D = m->hp.n_embd;
+
+    uint32_t kv_sids[CHONK_MTP_BATCH_MAX_T];
+    uint32_t kv_pos[CHONK_MTP_BATCH_MAX_T];
+    int32_t  kv_toks[CHONK_MTP_BATCH_MAX_T];
+    float   *kv_h = (float *)malloc((size_t)CHONK_MTP_BATCH_MAX_T * D * sizeof(float));
+    if (!kv_h) return -1;
+    uint32_t n_kv_rows = 0;
+
+    for (uint32_t b = 0; b < B; b++) {
+        uint32_t s = slot_ids[b];
+        if (s != m->mtp.verify_b_slots[b] || n_acc[b] > m->mtp.verify_b_n_draft[b]) {
+            free(kv_h);
+            return -1;
+        }
+        /* Zero-replay GDP rollback for any slot with rejected draft(s). */
+        if (n_acc[b] < m->mtp.verify_b_n_draft[b]) {
+            const size_t gdp_slot_off = (size_t)s * m->gdp_slot_stride_bytes;
+            const size_t snap_idx     = (size_t)m->mtp.verify_b_snap_off[b] + n_acc[b];
+            for (uint32_t i = 0; i < m->n_recr_layers; i++) {
+                const uint8_t *src_c = (const uint8_t *)arg_host_ptr(m->mtp.gdp_conv_snaps[i]) +
+                                       snap_idx * m->mtp.conv_layer_bytes;
+                const uint8_t *src_s = (const uint8_t *)arg_host_ptr(m->mtp.gdp_state_snaps[i]) +
+                                       snap_idx * m->mtp.state_layer_bytes;
+                memcpy((uint8_t *)arg_host_ptr(m->gdp_conv[i]) + gdp_slot_off,
+                       src_c, m->mtp.conv_layer_bytes);
+                memcpy((uint8_t *)arg_host_ptr(m->gdp_state[i]) + gdp_slot_off,
+                       src_s, m->mtp.state_layer_bytes);
+            }
+        }
+        m->slot_seq_pos[s] = m->mtp.verify_b_pos0[b] + n_acc[b] + 1u;
+
+        if (sync_mask[b]) {
+            uint32_t r0 = m->mtp.verify_b_row_off[b];
+            if (!did_step0[b]) {
+                /* Slot piggybacked without Layer-40 step 0: write exact KV at pos0 now! */
+                kv_sids[n_kv_rows] = s;
+                kv_pos[n_kv_rows]  = m->mtp.verify_b_pos0[b];
+                kv_toks[n_kv_rows] = id_last[b];
+                memcpy(kv_h + (size_t)n_kv_rows * D, m->mtp.pending_h + (size_t)s * D,
+                       (size_t)D * sizeof(float));
+                n_kv_rows++;
+            } else if (n_acc[b] > 0u) {
+                /* Refresh Layer-40 KV at pos0+1..pos0+n_acc with exact trunk verify_h! */
+                for (uint32_t j = 0; j < n_acc[b]; j++) {
+                    kv_sids[n_kv_rows] = s;
+                    kv_pos[n_kv_rows]  = m->mtp.verify_b_pos0[b] + 1u + j;
+                    kv_toks[n_kv_rows] = draft_ids_flat[(size_t)b * CHONK_MTP_MAX_K + j];
+                    memcpy(kv_h + (size_t)n_kv_rows * D,
+                           m->mtp.verify_h + (size_t)(r0 + j) * D, (size_t)D * sizeof(float));
+                    n_kv_rows++;
+                }
+            }
+            /* Next round starts from (bonus, verify_h[r0 + n_acc[b]]). */
+            memcpy(m->mtp.pending_h + (size_t)s * D,
+                   m->mtp.verify_h + (size_t)(r0 + n_acc[b]) * D, (size_t)D * sizeof(float));
+        }
+    }
+
+    int rc = 0;
+    if (n_kv_rows > 0u) {
+        rc = mtp_forward_slots(m, kv_sids, kv_pos, kv_toks, kv_h, n_kv_rows,
+                               true /* kv_only */, false, NULL, prof);
+    }
+    free(kv_h);
+    return rc;
 }
 
 int chonk_model_slot_get_mtp_ckpt(const chonk_model_t *m, uint32_t slot,

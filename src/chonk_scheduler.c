@@ -107,8 +107,9 @@ struct chonk_sched {
     uint8_t               *mask_buf;        /* [vocab]                         */
     void                  *tmp_gdp;         /* [gdp_state_bytes]               */
 
-    /* Round-robin prefill cursor, layer-preemptible prefill state & stats. */
+    /* Round-robin prefill/MTP cursors, layer-preemptible prefill state & stats. */
     uint32_t               prefill_rr;
+    uint32_t               mtp_rr;
     double                 pf_debt_ms;
     int32_t                pf_active_slot;  /* -1 if none, else slot owning pf_streams */
     uint32_t               pf_active_chunk;
@@ -209,6 +210,33 @@ static int mbe_mtp_sync_after_batch(void *ctx, const uint32_t *slot_ids,
                                     uint32_t B) {
     return chonk_model_mtp_sync_after_batch((chonk_model_t *)ctx, slot_ids, tokens,
                                             sync_mask, B);
+}
+static int mbe_mtp_draft_batch(void *ctx, const uint32_t *slot_ids,
+                               const int32_t *id_last, const uint32_t *k_req,
+                               const float *temp, float p_min, uint64_t *rng_states,
+                               uint32_t B, int32_t *out_draft_ids,
+                               uint32_t *out_n_draft, uint8_t *out_did_step0,
+                               float *out_draft_probs_flat, uint32_t *out_prob_off) {
+    return chonk_model_mtp_draft_batch((chonk_model_t *)ctx, slot_ids, id_last, k_req,
+                                       temp, p_min, rng_states, B, out_draft_ids,
+                                       out_n_draft, out_did_step0, out_draft_probs_flat,
+                                       out_prob_off, NULL);
+}
+static int mbe_mtp_verify_batch(void *ctx, const uint32_t *slot_ids,
+                                const int32_t *id_last, const int32_t *draft_ids_flat,
+                                const uint32_t *n_draft, uint32_t B,
+                                float *out_logits_all, uint32_t *out_row_off) {
+    return chonk_model_mtp_verify_batch((chonk_model_t *)ctx, slot_ids, id_last,
+                                        draft_ids_flat, n_draft, B, out_logits_all,
+                                        out_row_off, NULL);
+}
+static int mbe_mtp_commit_batch(void *ctx, const uint32_t *slot_ids,
+                                const int32_t *id_last, const int32_t *draft_ids_flat,
+                                const uint32_t *n_acc, const uint8_t *did_step0,
+                                const uint8_t *sync_mask, uint32_t B) {
+    return chonk_model_mtp_commit_batch((chonk_model_t *)ctx, slot_ids, id_last,
+                                        draft_ids_flat, n_acc, did_step0, sync_mask,
+                                        B, NULL);
 }
 static int mbe_get_mtp_ckpt(void *ctx, uint32_t slot, uint32_t *out_ppages,
                             uint32_t max_pages, uint32_t *out_n_full,
@@ -523,7 +551,7 @@ chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *back
 
     s->ckpt_cap = s->cfg.max_ram_ckpts;
     s->ckpts = (ram_ckpt_t *)calloc(s->ckpt_cap, sizeof(ram_ckpt_t));
-    uint32_t max_rows = s->n_slots > (CHONK_MTP_MAX_K + 1u) ? s->n_slots : (CHONK_MTP_MAX_K + 1u);
+    uint32_t max_rows = s->n_slots > CHONK_MTP_BATCH_MAX_T ? s->n_slots : CHONK_MTP_BATCH_MAX_T;
     s->logits_buf      = (float *)malloc((size_t)max_rows * s->be.vocab_size * sizeof(float));
     s->draft_probs_buf = (float *)malloc((size_t)CHONK_MTP_MAX_K * s->be.vocab_size * sizeof(float));
     s->tgt_probs_buf   = (float *)malloc((size_t)s->be.vocab_size * sizeof(float));
@@ -572,6 +600,9 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .mtp_verify           = mbe_mtp_verify,
         .mtp_commit           = mbe_mtp_commit,
         .mtp_sync_after_batch = mbe_mtp_sync_after_batch,
+        .mtp_draft_batch      = mbe_mtp_draft_batch,
+        .mtp_verify_batch     = mbe_mtp_verify_batch,
+        .mtp_commit_batch     = mbe_mtp_commit_batch,
         .get_mtp_ckpt         = mbe_get_mtp_ckpt,
         .attach_mtp_ckpt      = mbe_attach_mtp_ckpt,
     };
@@ -956,6 +987,53 @@ int chonk_sched_step(chonk_sched_t *s) {
                         s->be.mtp_draft && s->be.mtp_verify && s->be.mtp_commit &&
                         s->stats.mtp_accept_ema >= 0.30);
 
+        bool try_mtp_batch = false;
+        uint32_t batch_k_req[CHONK_MAX_SLOTS] = {0};
+        if (!try_mtp && n_dec >= 2u && n_dec < CHONK_MTP_BATCH_MAX_T &&
+            s->cfg.enable_mtp && s->be.has_mtp &&
+            s->be.mtp_draft_batch && s->be.mtp_verify_batch && s->be.mtp_commit_batch &&
+            s->stats.mtp_accept_ema >= 0.30) {
+            uint32_t elig[CHONK_MAX_SLOTS];
+            uint32_t n_elig = 0;
+            for (uint32_t b = 0; b < n_dec; b++) {
+                sched_slot_t *sl = &s->slots[dec_slots[b]];
+                uint32_t rem = sl->req->max_tokens - sl->req->generated;
+                if (sl->lane == CHONK_LANE_MAIN && sl->req->mtp_synced &&
+                    !sl->req->mask_fn && rem > 1u) {
+                    elig[n_elig++] = b;
+                }
+            }
+            if (n_elig > 0u) {
+                uint32_t budget = CHONK_MTP_BATCH_MAX_T - n_dec;
+                if (budget > CHONK_MTP_MAX_K) budget = CHONK_MTP_MAX_K;
+                uint32_t k_per = budget / n_elig;
+                if (k_per > s->cfg.mtp_k) k_per = s->cfg.mtp_k;
+                /* For >=2 speculative slots, K=1 keeps Layer-40 to ONE draft pass
+                 * and keeps B=2 verify in the fast T<=4 NR=2 kernel regime! */
+                if (n_elig >= 2u && k_per > 1u) k_per = 1u;
+                uint32_t sum_k = 0;
+                if (k_per >= 1u) {
+                    for (uint32_t e = 0; e < n_elig; e++) {
+                        uint32_t b = elig[e];
+                        sched_req_item_t *r = s->slots[dec_slots[b]].req;
+                        uint32_t rem = r->max_tokens - r->generated;
+                        uint32_t kb = k_per;
+                        if (kb >= rem) kb = rem - 1u;
+                        batch_k_req[b] = kb;
+                        sum_k += kb;
+                    }
+                } else {
+                    uint32_t start = s->mtp_rr++ % n_elig;
+                    for (uint32_t i = 0; i < budget && i < n_elig; i++) {
+                        uint32_t b = elig[(start + i) % n_elig];
+                        batch_k_req[b] = 1u;
+                        sum_k++;
+                    }
+                }
+                if (sum_k > 0u) try_mtp_batch = true;
+            }
+        }
+
         if (try_mtp) {
             sched_req_item_t *r = sl0->req;
             uint32_t rem = r->max_tokens - r->generated;
@@ -1014,6 +1092,125 @@ int chonk_sched_step(chonk_sched_t *s) {
             }
             if (!done) {
                 (void)emit_sampled_token(s, sl0, bonus);
+            }
+        } else if (try_mtp_batch) {
+            /* Ragged batched multi-slot MTP (B = 2..5, sum(k_req) <= 4, T <= 8):
+             * drafts all eligible main slots in ONE batched Layer-40 pass, verifies
+             * all slots + 1-token utility/grammar piggybacks in ONE trunk pass! */
+            int32_t  id_last[CHONK_MAX_SLOTS];
+            float    temps[CHONK_MAX_SLOTS];
+            uint64_t rngs[CHONK_MAX_SLOTS];
+            uint8_t  sync_mask[CHONK_MAX_SLOTS];
+            int32_t  drafts_flat[CHONK_MAX_SLOTS * CHONK_MTP_MAX_K];
+            uint32_t n_draft[CHONK_MAX_SLOTS] = {0};
+            uint8_t  did_step0[CHONK_MAX_SLOTS] = {0};
+            uint32_t prob_off[CHONK_MAX_SLOTS] = {0};
+            uint32_t row_off[CHONK_MAX_SLOTS] = {0};
+            bool     any_temp = false;
+
+            for (uint32_t b = 0; b < n_dec; b++) {
+                sched_slot_t *sl = &s->slots[dec_slots[b]];
+                id_last[b]   = sl->req->next_input_tok;
+                temps[b]     = sl->req->sampler.temp;
+                rngs[b]      = sl->req->mtp_rng;
+                sync_mask[b] = sl->req->mtp_synced ? 1u : 0u;
+                if (batch_k_req[b] > 0u && temps[b] > 0.0f) any_temp = true;
+            }
+
+            if (s->be.mtp_draft_batch(s->be.ctx, dec_slots, id_last, batch_k_req,
+                                      temps, s->cfg.mtp_p_min, rngs, n_dec,
+                                      drafts_flat, n_draft, did_step0,
+                                      any_temp ? s->draft_probs_buf : NULL,
+                                      prob_off) != 0) {
+                for (uint32_t b = 0; b < n_dec; b++) {
+                    finish_slot(s, &s->slots[dec_slots[b]], CHONK_FINISH_ERROR);
+                }
+                return 1;
+            }
+            for (uint32_t b = 0; b < n_dec; b++) {
+                s->slots[dec_slots[b]].req->mtp_rng = rngs[b];
+            }
+
+            /* Ensure KV pool has enough free pages if any slot crosses a page boundary. */
+            chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
+            if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < n_dec) {
+                chonk_prefix_evict_pages(s->ptree, n_dec, on_ptree_evict_ckpt, s);
+            }
+
+            if (s->be.mtp_verify_batch(s->be.ctx, dec_slots, id_last, drafts_flat,
+                                       n_draft, n_dec, s->logits_buf, row_off) != 0) {
+                for (uint32_t b = 0; b < n_dec; b++) {
+                    finish_slot(s, &s->slots[dec_slots[b]], CHONK_FINISH_ERROR);
+                }
+                return 1;
+            }
+
+            const uint32_t V = s->be.vocab_size;
+            uint32_t n_acc[CHONK_MAX_SLOTS] = {0};
+            int32_t  bonus[CHONK_MAX_SLOTS] = {0};
+            uint32_t sum_nd = 0, sum_acc = 0;
+
+            for (uint32_t b = 0; b < n_dec; b++) {
+                sched_slot_t     *sl = &s->slots[dec_slots[b]];
+                sched_req_item_t *r  = sl->req;
+                const uint32_t    nd = n_draft[b];
+                const int32_t    *dr = drafts_flat + (size_t)b * CHONK_MTP_MAX_K;
+                uint32_t          acc_b = 0;
+                int32_t           bon_b = 0;
+
+                for (uint32_t j = 0; j < nd; j++) {
+                    const float *row_lg = s->logits_buf + (size_t)(row_off[b] + j) * V;
+                    if (r->sampler.temp <= 0.0f) {
+                        int32_t tgt = sample_for_req(s, r, row_lg);
+                        if (tgt == dr[j]) { acc_b++; }
+                        else { bon_b = tgt; break; }
+                    } else {
+                        chonk_sampler_probs(row_lg, (int32_t)V, &r->sampler,
+                                            r->hist, r->n_hist, NULL, s->tgt_probs_buf);
+                        int32_t corr = 0;
+                        int ok = chonk_sampler_spec_verify(
+                            s->tgt_probs_buf,
+                            s->draft_probs_buf + (size_t)(prob_off[b] + j) * V,
+                            (int32_t)V, dr[j], &r->rng, &corr);
+                        if (ok == 1) { acc_b++; }
+                        else { bon_b = corr; break; }
+                    }
+                }
+                if (acc_b == nd) {
+                    bon_b = sample_for_req(s, r, s->logits_buf + (size_t)(row_off[b] + nd) * V);
+                }
+                n_acc[b] = acc_b;
+                bonus[b] = bon_b;
+                sum_nd  += nd;
+                sum_acc += acc_b;
+            }
+
+            if (s->be.mtp_commit_batch(s->be.ctx, dec_slots, id_last, drafts_flat,
+                                       n_acc, did_step0, sync_mask, n_dec) != 0) {
+                for (uint32_t b = 0; b < n_dec; b++) {
+                    finish_slot(s, &s->slots[dec_slots[b]], CHONK_FINISH_ERROR);
+                }
+                return 1;
+            }
+
+            s->stats.mtp_rounds++;
+            s->stats.mtp_drafted  += (uint64_t)sum_nd;
+            s->stats.mtp_accepted += (uint64_t)sum_acc;
+            if (sum_nd > 0u) {
+                double rate = (double)sum_acc / (double)sum_nd;
+                s->stats.mtp_accept_ema = 0.85 * s->stats.mtp_accept_ema + 0.15 * rate;
+            }
+
+            for (uint32_t b = 0; b < n_dec; b++) {
+                sched_slot_t  *sl = &s->slots[dec_slots[b]];
+                const int32_t *dr = drafts_flat + (size_t)b * CHONK_MTP_MAX_K;
+                bool done = false;
+                for (uint32_t j = 0; j < n_acc[b] && !done; j++) {
+                    done = emit_sampled_token(s, sl, dr[j]);
+                }
+                if (!done) {
+                    (void)emit_sampled_token(s, sl, bonus[b]);
+                }
             }
         } else {
             /* Clean ragged multi-slot decode_batch (B = 1..5, includes 1-token

@@ -834,6 +834,133 @@ static int verify_batch(chonk_model_t *m, const char *gdir, uint32_t n_steps, bo
         }
     }
 
+    /* 7) R3-3 Batched Multi-Slot MTP Greedy Parity & Throughput (when --mtp loaded). */
+    if (chonk_model_has_mtp(m)) {
+        printf("\n=== R3-3 Batched Multi-Slot MTP Parity & Throughput ===\n");
+        const uint32_t N_CHECK = 24u;
+        int32_t ref_seq[4][32];
+        float *mtp_lg = (float *)malloc((size_t)CHONK_MTP_BATCH_MAX_T * V * sizeof(float));
+        if (!mtp_lg) { free(solo_logits); free(bat_logits); free(rev_logits); free(prompt_ids); return 1; }
+
+        /* 7a) Generate exact base greedy reference for 4 slots (24 tokens each). */
+        chonk_model_reset_state(m);
+        uint32_t sids4[4] = { 0u, 1u, 2u, 3u };
+        int32_t cur4[4];
+        for (uint32_t b = 0; b < 4u; b++) {
+            if (chonk_model_slot_forward_prefill(m, b, prompt_ids, lens[b], true,
+                                                 bat_logits + (size_t)b * V, NULL) != 0)
+                { free(mtp_lg); return 1; }
+            cur4[b] = argmax_f32(bat_logits + (size_t)b * V, V);
+            ref_seq[b][0] = cur4[b];
+        }
+        for (uint32_t step = 1u; step < N_CHECK; step++) {
+            if (chonk_model_decode_batch(m, sids4, cur4, 4u, bat_logits, NULL) != 0)
+                { free(mtp_lg); return 1; }
+            for (uint32_t b = 0; b < 4u; b++) {
+                cur4[b] = argmax_f32(bat_logits + (size_t)b * V, V);
+                ref_seq[b][step] = cur4[b];
+            }
+        }
+
+        /* 7b) Run batched MTP configs: (B=2, K=1/1), (B=2, K=2/2), (B=2 main+util K=2/0), (B=4, K=1/1/1/1) */
+        const struct { const char *name; uint32_t B; uint32_t k[4]; } cfgs[] = {
+            { "B=2 main+util (2,0)", 2u, { 2u, 0u, 0u, 0u } },
+            { "B=2 K=1 (1,1)",       2u, { 1u, 1u, 0u, 0u } },
+            { "B=2 K=2 (2,2)",       2u, { 2u, 2u, 0u, 0u } },
+            { "B=4 K=1 (1,1,1,1)",   4u, { 1u, 1u, 1u, 1u } },
+        };
+        for (size_t ci = 0; ci < sizeof(cfgs) / sizeof(cfgs[0]); ci++) {
+            uint32_t B = cfgs[ci].B;
+            chonk_model_reset_state(m);
+            uint32_t sids[4];
+            int32_t  id_last[4];
+            int32_t  got_seq[4][64];
+            uint32_t got_n[4] = {0};
+            uint8_t  sync_m[4] = {0};
+            for (uint32_t b = 0; b < B; b++) {
+                sids[b] = b;
+                sync_m[b] = (cfgs[ci].k[b] > 0u) ? 1u : 0u;
+                if (sync_m[b]) {
+                    if (chonk_model_slot_mtp_prefill(m, b, prompt_ids, lens[b],
+                                                     mtp_lg + (size_t)b * V, NULL) != 0)
+                        { free(mtp_lg); return 1; }
+                } else {
+                    if (chonk_model_slot_forward_prefill(m, b, prompt_ids, lens[b], true,
+                                                         mtp_lg + (size_t)b * V, NULL) != 0)
+                        { free(mtp_lg); return 1; }
+                }
+                id_last[b] = argmax_f32(mtp_lg + (size_t)b * V, V);
+                got_seq[b][got_n[b]++] = id_last[b];
+            }
+
+            uint32_t tot_draft = 0, tot_acc = 0, tot_toks = 0, rounds = 0;
+            double t0 = now_ms();
+            for (;;) {
+                bool all_done = true;
+                uint32_t k_req[4] = {0};
+                float temps[4] = {0};
+                uint64_t rngs[4] = { 42, 43, 44, 45 };
+                for (uint32_t b = 0; b < B; b++) {
+                    if (got_n[b] < N_CHECK) all_done = false;
+                    uint32_t rem = (got_n[b] < N_CHECK) ? (N_CHECK - got_n[b]) : 0u;
+                    k_req[b] = (rem > 1u) ? (cfgs[ci].k[b] < rem - 1u ? cfgs[ci].k[b] : rem - 1u) : 0u;
+                }
+                if (all_done) break;
+                int32_t  drafts[4 * CHONK_MTP_MAX_K];
+                uint32_t nd[4] = {0}, poff[4] = {0}, roff[4] = {0}, n_acc[4] = {0};
+                uint8_t  step0[4] = {0};
+                if (chonk_model_mtp_draft_batch(m, sids, id_last, k_req, temps, 0.0f, rngs, B,
+                                                drafts, nd, step0, NULL, poff, NULL) != 0)
+                    { free(mtp_lg); return 1; }
+                if (chonk_model_mtp_verify_batch(m, sids, id_last, drafts, nd, B,
+                                                 mtp_lg, roff, NULL) != 0)
+                    { free(mtp_lg); return 1; }
+                int32_t bonus[4] = {0};
+                for (uint32_t b = 0; b < B; b++) {
+                    uint32_t acc_b = 0;
+                    for (uint32_t j = 0; j < nd[b]; j++) {
+                        int32_t tgt = argmax_f32(mtp_lg + (size_t)(roff[b] + j) * V, V);
+                        if (tgt == drafts[(size_t)b * CHONK_MTP_MAX_K + j]) acc_b++;
+                        else { bonus[b] = tgt; break; }
+                    }
+                    if (acc_b == nd[b]) {
+                        bonus[b] = argmax_f32(mtp_lg + (size_t)(roff[b] + nd[b]) * V, V);
+                    }
+                    n_acc[b] = acc_b;
+                    tot_draft += nd[b];
+                    tot_acc   += acc_b;
+                }
+                if (chonk_model_mtp_commit_batch(m, sids, id_last, drafts, n_acc, step0, sync_m, B, NULL) != 0)
+                    { free(mtp_lg); return 1; }
+                for (uint32_t b = 0; b < B; b++) {
+                    for (uint32_t j = 0; j < n_acc[b]; j++) {
+                        int32_t tk = drafts[(size_t)b * CHONK_MTP_MAX_K + j];
+                        if (got_n[b] < N_CHECK) got_seq[b][got_n[b]++] = tk;
+                        tot_toks++;
+                    }
+                    if (got_n[b] < N_CHECK) got_seq[b][got_n[b]++] = bonus[b];
+                    id_last[b] = bonus[b];
+                    tot_toks++;
+                }
+                rounds++;
+            }
+            double ms = now_ms() - t0;
+            uint32_t match = 0, total_chk = B * N_CHECK;
+            for (uint32_t b = 0; b < B; b++) {
+                for (uint32_t j = 0; j < N_CHECK; j++) {
+                    if (got_seq[b][j] == ref_seq[b][j]) match++;
+                }
+            }
+            double agg_tps = (double)tot_toks / (ms / 1000.0);
+            double acc_pct = tot_draft ? (100.0 * (double)tot_acc / (double)tot_draft) : 0.0;
+            printf("  [%-20s] parity=%u/%u %s | %u tok in %.1f ms (%u rnds, acc=%.1f%%) => %.2f tok/s agg (%.2f/user)\n",
+                   cfgs[ci].name, match, total_chk, match == total_chk ? "EXACT" : "DIFF",
+                   tot_toks, ms, rounds, acc_pct, agg_tps, agg_tps / (double)B);
+            if (match != total_chk) pass = 0;
+        }
+        free(mtp_lg);
+    }
+
     printf("=== MULTI-SESSION BATCH VERIFICATION: %s ===\n", pass ? "PASSED" : "FAILED");
     free(solo_logits); free(bat_logits); free(rev_logits); free(prompt_ids);
     return pass ? 0 : 1;

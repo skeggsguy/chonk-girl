@@ -54,6 +54,8 @@ enum {
     K_MQA_ATTN_PAGED_PREFILL,
     K_GDP_CONV_SLOTS,
     K_GDP_STEP_SLOTS,
+    K_GDP_CONV_RAGGED_SNAP,
+    K_GDP_STEP_RAGGED_SNAP,
     K_GDP_POST_NORM,
     K_KV_STORE_Q8_SLOTS,
     K_INDEXER_SCORE_SLOTS,
@@ -101,6 +103,8 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_mqa_attn_paged_prefill",
     "chonk_ops_gdp_conv1d_silu_slots",
     "chonk_ops_gdp_step_slots",
+    "chonk_ops_gdp_conv1d_silu_ragged_snap",
+    "chonk_ops_gdp_step_ragged_snap",
     "chonk_ops_gdp_post_norm",
     "chonk_ops_kv_store_q8_slots",
     "chonk_ops_indexer_score_slots",
@@ -796,6 +800,66 @@ bool chonk_ops_gdp_step_slots(chonk_ops_ctx        *ops,
     chonk_args_gdp_t nargs = { B, H, D, V, R, rms_eps };
     const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
     return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &nargs, sizeof(nargs), H, B);
+}
+
+bool chonk_ops_gdp_conv1d_silu_ragged_snap(chonk_ops_ctx        *ops,
+                                           chonk_metal_cmd       *cmd,
+                                           chonk_metal_buf_arg_t  q,
+                                           chonk_metal_buf_arg_t  k,
+                                           chonk_metal_buf_arg_t  v,
+                                           chonk_metal_buf_arg_t  conv_base,
+                                           chonk_metal_buf_arg_t  conv_w,
+                                           chonk_metal_buf_arg_t  out_mixed,
+                                           chonk_metal_buf_arg_t  snaps,
+                                           chonk_metal_buf_arg_t  slot_ids,
+                                           chonk_metal_buf_arg_t  row_off,
+                                           chonk_metal_buf_arg_t  row_cnt,
+                                           chonk_metal_buf_arg_t  snap_off,
+                                           uint32_t B, uint32_t H, uint32_t D,
+                                           uint32_t V, uint32_t R,
+                                           uint64_t slot_stride_floats) {
+    chonk_args_gdp_slots_t args = { B, H, D, V, R, 0.0f, slot_stride_floats };
+    const chonk_metal_buf_arg_t bufs[11] = {
+        q, k, v, conv_base, conv_w, out_mixed, snaps,
+        slot_ids, row_off, row_cnt, snap_off
+    };
+    const uint32_t C = H * (D + R * (D + V));
+    return dispatch(ops, K_GDP_CONV_RAGGED_SNAP, cmd, bufs, 11, &args, sizeof(args),
+                    GRID_DIV(C), B);
+}
+
+bool chonk_ops_gdp_step_ragged_snap(chonk_ops_ctx        *ops,
+                                    chonk_metal_cmd       *cmd,
+                                    chonk_metal_buf_arg_t  mixed,
+                                    chonk_metal_buf_arg_t  alpha_raw,
+                                    chonk_metal_buf_arg_t  beta_raw,
+                                    chonk_metal_buf_arg_t  gate_raw,
+                                    chonk_metal_buf_arg_t  ssm_a,
+                                    chonk_metal_buf_arg_t  ssm_dt_b,
+                                    chonk_metal_buf_arg_t  ssm_norm,
+                                    chonk_metal_buf_arg_t  state_base,
+                                    chonk_metal_buf_arg_t  out,
+                                    chonk_metal_buf_arg_t  snaps,
+                                    chonk_metal_buf_arg_t  slot_ids,
+                                    chonk_metal_buf_arg_t  row_off,
+                                    chonk_metal_buf_arg_t  row_cnt,
+                                    chonk_metal_buf_arg_t  snap_off,
+                                    uint32_t B, uint32_t T_total,
+                                    uint32_t H, uint32_t D, uint32_t V,
+                                    uint32_t R, float rms_eps,
+                                    uint64_t slot_stride_floats) {
+    chonk_args_gdp_slots_t args = { B, H, D, V, R, rms_eps, slot_stride_floats };
+    const chonk_metal_buf_arg_t bufs[14] = {
+        mixed, alpha_raw, beta_raw, gate_raw, ssm_a, ssm_dt_b, ssm_norm,
+        state_base, out, snaps, slot_ids, row_off, row_cnt, snap_off
+    };
+    if (!dispatch(ops, K_GDP_STEP_RAGGED_SNAP, cmd, bufs, 14, &args, sizeof(args),
+                  (V + 3u) / 4u, H * B))
+        return false;
+    chonk_metal_cmd_barrier(cmd);
+    chonk_args_gdp_t nargs = { T_total, H, D, V, R, rms_eps };
+    const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
+    return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &nargs, sizeof(nargs), H, T_total);
 }
 
 bool chonk_ops_kv_store_q8_slots(chonk_ops_ctx        *ops,

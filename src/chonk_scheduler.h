@@ -126,6 +126,20 @@ typedef struct chonk_sched_backend {
     int  (*mtp_sync_after_batch)(void *ctx, const uint32_t *slot_ids,
                                  const int32_t *tokens, const uint8_t *sync_mask,
                                  uint32_t B);
+    int  (*mtp_draft_batch)(void *ctx, const uint32_t *slot_ids,
+                            const int32_t *id_last, const uint32_t *k_req,
+                            const float *temp, float p_min, uint64_t *rng_states,
+                            uint32_t B, int32_t *out_draft_ids,
+                            uint32_t *out_n_draft, uint8_t *out_did_step0,
+                            float *out_draft_probs_flat, uint32_t *out_prob_off);
+    int  (*mtp_verify_batch)(void *ctx, const uint32_t *slot_ids,
+                             const int32_t *id_last, const int32_t *draft_ids_flat,
+                             const uint32_t *n_draft, uint32_t B,
+                             float *out_logits_all, uint32_t *out_row_off);
+    int  (*mtp_commit_batch)(void *ctx, const uint32_t *slot_ids,
+                             const int32_t *id_last, const int32_t *draft_ids_flat,
+                             const uint32_t *n_acc, const uint8_t *did_step0,
+                             const uint8_t *sync_mask, uint32_t B);
     int  (*get_mtp_ckpt)(void *ctx, uint32_t slot, uint32_t *out_ppages,
                          uint32_t max_pages, uint32_t *out_n_full,
                          float *out_pending_h);

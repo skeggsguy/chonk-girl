@@ -28,6 +28,9 @@ typedef struct {
     uint32_t         mtp_verify_pos0;
     uint32_t         mtp_verify_nd;
     uint32_t         mtp_verify_hashes[CHONK_MTP_MAX_K + 1u];
+    uint32_t         mtp_b_pos0[CHONK_MAX_SLOTS];
+    uint32_t         mtp_b_hashes[CHONK_MAX_SLOTS][CHONK_MTP_MAX_K + 1u];
+    bool             mtp_corrupt_draft; /* force partial rejection to test rollback! */
     uint32_t         max_batch_seen;
 } mock_be_t;
 
@@ -214,6 +217,66 @@ static int mb_mtp_commit(void *ctx, uint32_t slot, uint32_t n_acc, const int32_t
 static int mb_mtp_sync_after_batch(void *ctx, const uint32_t *sids, const int32_t *toks,
                                    const uint8_t *mask, uint32_t B) {
     (void)ctx; (void)sids; (void)toks; (void)mask; (void)B;
+    return 0;
+}
+static int mb_mtp_draft_batch(void *ctx, const uint32_t *sids, const int32_t *id_last,
+                              const uint32_t *k_req, const float *temp, float p_min,
+                              uint64_t *rng, uint32_t B, int32_t *out_ids,
+                              uint32_t *out_nd, uint8_t *out_step0,
+                              float *out_probs, uint32_t *out_poff) {
+    (void)temp; (void)p_min; (void)rng; (void)out_probs;
+    mock_be_t *m = (mock_be_t *)ctx;
+    uint32_t poff = 0;
+    for (uint32_t b = 0; b < B; b++) {
+        out_poff[b] = poff;
+        poff += k_req[b];
+        out_nd[b] = k_req[b];
+        out_step0[b] = (k_req[b] > 0u) ? 1u : 0u;
+        if (k_req[b] == 0u) continue;
+        uint32_t h = hash_step(m->gdp_hash[sids[b]], id_last[b]);
+        for (uint32_t k = 0; k < k_req[b]; k++) {
+            int32_t pred = (int32_t)(10u + (h % 40u));
+            /* On slot 1 when corrupt flag set, intentionally miss draft[0] to exercise rollback! */
+            if (m->mtp_corrupt_draft && b == 1u && k == 0u) pred = 55;
+            out_ids[(size_t)b * CHONK_MTP_MAX_K + k] = pred;
+            h = hash_step(h, pred);
+        }
+    }
+    return 0;
+}
+static int mb_mtp_verify_batch(void *ctx, const uint32_t *sids, const int32_t *id_last,
+                               const int32_t *drafts, const uint32_t *nd, uint32_t B,
+                               float *out_lg, uint32_t *out_roff) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    if (B > m->max_batch_seen) m->max_batch_seen = B;
+    uint32_t r = 0;
+    for (uint32_t b = 0; b < B; b++) {
+        uint32_t s = sids[b];
+        out_roff[b] = r;
+        m->mtp_b_pos0[b] = m->seq_pos[s];
+        uint32_t h = m->gdp_hash[s];
+        for (uint32_t j = 0; j <= nd[b]; j++) {
+            int32_t tok = (j == 0u) ? id_last[b] : drafts[(size_t)b * CHONK_MTP_MAX_K + (j - 1u)];
+            h = hash_step(h, tok);
+            m->mtp_b_hashes[b][j] = h;
+            fill_det_logits(h, out_lg + (size_t)(r + j) * MOCK_VOCAB);
+        }
+        r += nd[b] + 1u;
+    }
+    return 0;
+}
+static int mb_mtp_commit_batch(void *ctx, const uint32_t *sids, const int32_t *id_last,
+                               const int32_t *drafts, const uint32_t *n_acc,
+                               const uint8_t *did_step0, const uint8_t *sync_mask,
+                               uint32_t B) {
+    (void)id_last; (void)drafts; (void)did_step0; (void)sync_mask;
+    mock_be_t *m = (mock_be_t *)ctx;
+    for (uint32_t b = 0; b < B; b++) {
+        uint32_t s = sids[b];
+        m->gdp_hash[s] = m->mtp_b_hashes[b][n_acc[b]];
+        m->seq_pos[s]  = m->mtp_b_pos0[b] + n_acc[b] + 1u;
+        if (mb_ensure_pages(m, s, m->seq_pos[s]) != 0) return -1;
+    }
     return 0;
 }
 
@@ -524,6 +587,96 @@ int main(void) {
                g_slice_yields, dec_toks_before_pf_first);
     }
 
-    printf("test_scheduler: ALL 7 SCENARIOS PASSED\n");
+    /* S8: Ragged batched multi-slot MTP (B=4 main + utility piggyback + partial rollback)
+     *     produces 100% token-for-token identical output to non-MTP decode_batch! */
+    {
+        int32_t p_m[4][32], p_u[24];
+        for (uint32_t s = 0; s < 4u; s++) {
+            for (uint32_t i = 0; i < 32u; i++) p_m[s][i] = (int32_t)(300 + s * 50 + i);
+        }
+        for (uint32_t i = 0; i < 24u; i++) p_u[i] = 700 + (int32_t)i;
+
+        rec_t ref_m[4] = {0}, ref_u = {0};
+        rec_t mtp_m[4] = {0}, mtp_u = {0};
+
+        /* Reference run without MTP */
+        mock_be_t mb_ref; chonk_sched_backend_t be_ref;
+        init_mock(&mb_ref, &be_ref, 5u, false);
+        chonk_sched_cfg_t cfg_ref = { .n_main_slots = 4u, .enable_utility_lane = true, .enable_mtp = false };
+        chonk_sched_t *sc_ref = chonk_sched_create_with_backend(&be_ref, &cfg_ref);
+        assert(sc_ref != NULL);
+        for (uint32_t s = 0; s < 4u; s++) {
+            chonk_sched_req_t rq = {
+                .prompt_tokens = p_m[s], .n_prompt = 32u, .max_tokens = 20u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &ref_m[s],
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc_ref, &rq, NULL) == CHONK_SCHED_OK);
+        }
+        {
+            chonk_sched_req_t rqu = {
+                .prompt_tokens = p_u, .n_prompt = 24u, .max_tokens = 14u,
+                .lane = CHONK_LANE_UTILITY, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &ref_u,
+            };
+            rqu.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc_ref, &rqu, NULL) == CHONK_SCHED_OK);
+        }
+        while (chonk_sched_step(sc_ref) > 0) {}
+        chonk_sched_destroy(sc_ref);
+        chonk_kv_pool_destroy(mb_ref.kv_pool);
+
+        /* Batched MTP run with deliberate partial draft rejection on slot 1 */
+        mock_be_t mb_m; chonk_sched_backend_t be_m;
+        init_mock(&mb_m, &be_m, 5u, true);
+        be_m.mtp_draft_batch  = mb_mtp_draft_batch;
+        be_m.mtp_verify_batch = mb_mtp_verify_batch;
+        be_m.mtp_commit_batch = mb_mtp_commit_batch;
+        mb_m.mtp_corrupt_draft = true;
+        chonk_sched_cfg_t cfg_m = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .enable_mtp = true, .mtp_k = 2u, .mtp_p_min = 0.4f,
+        };
+        chonk_sched_t *sc_m = chonk_sched_create_with_backend(&be_m, &cfg_m);
+        assert(sc_m != NULL);
+        for (uint32_t s = 0; s < 4u; s++) {
+            chonk_sched_req_t rq = {
+                .prompt_tokens = p_m[s], .n_prompt = 32u, .max_tokens = 20u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &mtp_m[s],
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc_m, &rq, NULL) == CHONK_SCHED_OK);
+        }
+        {
+            chonk_sched_req_t rqu = {
+                .prompt_tokens = p_u, .n_prompt = 24u, .max_tokens = 14u,
+                .lane = CHONK_LANE_UTILITY, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &mtp_u,
+            };
+            rqu.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc_m, &rqu, NULL) == CHONK_SCHED_OK);
+        }
+        while (chonk_sched_step(sc_m) > 0) {}
+        chonk_sched_stats_t stm;
+        chonk_sched_get_stats(sc_m, &stm);
+        assert(stm.mtp_rounds > 0 && stm.mtp_accepted > 0);
+        assert(mb_m.max_batch_seen == 5u);
+        for (uint32_t s = 0; s < 4u; s++) {
+            assert(mtp_m[s].done && mtp_m[s].n_toks == ref_m[s].n_toks);
+            assert(memcmp(mtp_m[s].toks, ref_m[s].toks, ref_m[s].n_toks * sizeof(int32_t)) == 0);
+        }
+        assert(mtp_u.done && mtp_u.n_toks == ref_u.n_toks);
+        assert(memcmp(mtp_u.toks, ref_u.toks, ref_u.n_toks * sizeof(int32_t)) == 0);
+
+        chonk_sched_destroy(sc_m);
+        chonk_kv_pool_destroy(mb_m.kv_pool);
+        printf("  [PASS] S8: batched multi-slot MTP B=5 (4 main + 1 util, partial rollback exact; rounds=%llu acc=%llu/%llu)\n",
+               (unsigned long long)stm.mtp_rounds, (unsigned long long)stm.mtp_accepted,
+               (unsigned long long)stm.mtp_drafted);
+    }
+
+    printf("test_scheduler: ALL 8 SCENARIOS PASSED\n");
     return 0;
 }

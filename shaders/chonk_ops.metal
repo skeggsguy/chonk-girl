@@ -3581,6 +3581,160 @@ kernel void chonk_ops_gdp_step_slots(
     if (d0 < D) *(device float4 *)(Sj + d0) = s;
 }
 
+// 26b) chonk_ops_gdp_conv1d_silu_ragged_snap — ragged multi-slot MTP verify
+//      conv1d + silu + zero-replay snapshot save. Slot b processes row_cnt[b]
+//      contiguous rows starting at row_off[b] and saves row_cnt[b]-1 post-step
+//      conv states at snaps[snap_off[b] + dt, 3, C] (exact memcmp==0 vs solo!).
+//      Grid (ceil(C/128), B, 1), TG (128, 1, 1).
+kernel void chonk_ops_gdp_conv1d_silu_ragged_snap(
+        device const float           *q          [[buffer(0)]],
+        device const float           *k          [[buffer(1)]],
+        device const float           *v          [[buffer(2)]],
+        device float                 *conv_base  [[buffer(3)]],
+        device const float           *conv_w     [[buffer(4)]],
+        device float                 *out_mixed  [[buffer(5)]],
+        device float                 *snaps      [[buffer(6)]], // [S_total, 3, C]
+        device const uint32_t        *slot_ids   [[buffer(7)]], // [B]
+        device const uint32_t        *row_off    [[buffer(8)]], // [B]
+        device const uint32_t        *row_cnt    [[buffer(9)]], // [B]
+        device const uint32_t        *snap_off   [[buffer(10)]], // [B]
+        constant chonk_args_gdp_slots &args      [[buffer(11)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint H = args.H, D = args.D, V = args.V, R = args.R;
+    const uint qsize = H * D;
+    const uint ksize = H * D * R;
+    const uint vsize = H * V * R;
+    const uint C     = qsize + ksize + vsize;
+    const uint c = gid.x;
+    const uint b = gid.y;
+    if (c >= C || b >= args.B) return;
+
+    const uint slot = slot_ids[b];
+    const uint r0   = row_off[b];
+    const uint rc   = row_cnt[b];
+    const uint s0   = snap_off[b];
+    device float *cs = conv_base + uint64_t(slot) * args.slot_stride_floats;
+
+    float w0 = cs[0u * C + c];
+    float w1 = cs[1u * C + c];
+    float w2 = cs[2u * C + c];
+    const float cw0 = conv_w[c * 4u + 0u];
+    const float cw1 = conv_w[c * 4u + 1u];
+    const float cw2 = conv_w[c * 4u + 2u];
+    const float cw3 = conv_w[c * 4u + 3u];
+
+    for (uint dt = 0u; dt < rc; dt++) {
+        const uint t = r0 + dt;
+        float xt;
+        if (c < qsize)              xt = q[uint64_t(t) * qsize + c];
+        else if (c < qsize + ksize) xt = k[uint64_t(t) * ksize + (c - qsize)];
+        else                        xt = v[uint64_t(t) * vsize + (c - qsize - ksize)];
+
+        float acc = cw0 * w0;
+        acc = fma(cw1, w1, acc);
+        acc = fma(cw2, w2, acc);
+        acc = fma(cw3, xt, acc);
+
+        out_mixed[uint64_t(t) * C + c] = chonk_silu(acc);
+
+        w0 = w1; w1 = w2; w2 = xt;
+        if (dt + 1u < rc) {
+            device float *dst = snaps + uint64_t(s0 + dt) * 3u * C;
+            dst[0u * C + c] = w0;
+            dst[1u * C + c] = w1;
+            dst[2u * C + c] = w2;
+        }
+    }
+
+    cs[0u * C + c] = w0;
+    cs[1u * C + c] = w1;
+    cs[2u * C + c] = w2;
+}
+
+// 27b) chonk_ops_gdp_step_ragged_snap — register-resident 1-simdgroup-per-row
+//      ragged multi-slot MTP verify GDP recurrence + snapshot save.
+//      Grid (ceil(V/4), H * B, 1), TG (128, 1, 1).
+kernel void chonk_ops_gdp_step_ragged_snap(
+        device const float           *mixed      [[buffer(0)]],
+        device const float           *alpha_raw  [[buffer(1)]],
+        device const float           *beta_raw   [[buffer(2)]],
+        device const float           *gate_raw   [[buffer(3)]],
+        device const float           *ssm_a      [[buffer(4)]],
+        device const float           *ssm_dt_b   [[buffer(5)]],
+        device const float           *ssm_norm   [[buffer(6)]],
+        device float                 *state_base [[buffer(7)]],
+        device float                 *out        [[buffer(8)]],
+        device float                 *snaps      [[buffer(9)]],  // [S_total, H, V, D]
+        device const uint32_t        *slot_ids   [[buffer(10)]], // [B]
+        device const uint32_t        *row_off    [[buffer(11)]], // [B]
+        device const uint32_t        *row_cnt    [[buffer(12)]], // [B]
+        device const uint32_t        *snap_off   [[buffer(13)]], // [B]
+        constant chonk_args_gdp_slots &args      [[buffer(14)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    (void)ssm_norm;
+    const uint H = args.H, D = args.D, V = args.V, R = args.R;
+    const uint j  = tgid.x * 4u + sg;
+    const uint hb = tgid.y;
+    const uint b  = hb / H;
+    const uint h  = hb % H;
+    if (j >= V || b >= args.B) return;
+
+    const uint lane  = tid & 31u;
+    const uint d0    = lane * 4u;
+    const uint qsize = H * D;
+    const uint ksize = H * D * R;
+    const uint voff  = qsize + ksize;
+    const uint C     = voff + H * V * R;
+    const float inv_sqrt_D = 1.0f / sqrt((float)D);
+    const float a_h  = ssm_a[h];
+    const float dt_h = ssm_dt_b[h];
+
+    const uint slot = slot_ids[b];
+    const uint r0   = row_off[b];
+    const uint rc   = row_cnt[b];
+    const uint s0   = snap_off[b];
+    device float *Sj = state_base + uint64_t(slot) * args.slot_stride_floats
+                                  + (uint64_t(h) * V + j) * D;
+    float4 s = (d0 < D) ? *(device float4 *)(Sj + d0) : float4(0.0f);
+
+    for (uint dt = 0u; dt < rc; dt++) {
+        const uint t = r0 + dt;
+        device const float *qr = mixed + uint64_t(t) * C + h * D;
+        float4 qv = (d0 < D) ? *(device const float4 *)(qr + d0) : float4(0.0f);
+        const float qsc = chonk_l2_scale(simd_sum(dot(qv, qv)), 1e-6f);
+        qv *= qsc;
+
+        const float g = chonk_softplus(alpha_raw[uint64_t(t) * H + h] + dt_h) * a_h;
+        s *= exp(g);
+
+        for (uint r = 0u; r < R; r++) {
+            device const float *kr = mixed + uint64_t(t) * C + qsize + (r * H + h) * D;
+            device const float *vr = mixed + uint64_t(t) * C + voff  + (r * H + h) * V;
+            float4 kv = (d0 < D) ? *(device const float4 *)(kr + d0) : float4(0.0f);
+            const float ksc = chonk_l2_scale(simd_sum(dot(kv, kv)), 1e-6f);
+            kv *= ksc;
+            const float beta  = chonk_sigmoid(beta_raw[uint64_t(t) * (H * R) + r * H + h]);
+            const float pred  = simd_sum(dot(s, kv));
+            const float delta = (vr[j] - pred) * beta;
+            s = fma(float4(delta), kv, s);
+        }
+
+        const float y_val = simd_sum(dot(s, qv)) * inv_sqrt_D;
+        if (lane == 0u) {
+            const uint64_t oidx = uint64_t(t) * (H * V) + h * V + j;
+            out[oidx] = y_val * chonk_silu(gate_raw[oidx]);
+        }
+        if (dt + 1u < rc && d0 < D) {
+            device float *dst = snaps + ((uint64_t(s0 + dt) * H + h) * V + j) * D;
+            *(device float4 *)(dst + d0) = s;
+        }
+    }
+
+    if (d0 < D) *(device float4 *)(Sj + d0) = s;
+}
+
 // 28) chonk_ops_kv_store_q8_slots — ragged multi-slot Q8_0 K/V/Indexer store.
 kernel void chonk_ops_kv_store_q8_slots(
         device const float          *k           [[buffer(0)]],

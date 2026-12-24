@@ -33,8 +33,9 @@ extern "C" {
 
 typedef struct chonk_model chonk_model_t;
 
-#define CHONK_MTP_MAX_K  4u
-#define CHONK_MAX_SLOTS  8u
+#define CHONK_MTP_MAX_K        4u
+#define CHONK_MTP_BATCH_MAX_T  8u
+#define CHONK_MAX_SLOTS        8u
 
 typedef struct chonk_model_cfg {
     const char *model_path;       /* required: shard 1 (or single) GGUF path */
@@ -147,6 +148,43 @@ int chonk_model_mtp_sync_after_batch(chonk_model_t  *m,
                                      const int32_t  *tokens,
                                      const uint8_t  *sync_mask,
                                      uint32_t        B);
+
+/* Batched multi-slot Native MTP API (B = 1..CHONK_MAX_SLOTS, sum(k_req) <= 4,
+ * T_total = sum(n_draft + 1) <= CHONK_MTP_BATCH_MAX_T = 8). Non-speculative
+ * slots (utility lane, grammar-constrained, etc.) pass k_req[b] = 0 and
+ * piggyback as 1-token decode rows in the exact same trunk verify pass! */
+int chonk_model_mtp_draft_batch(chonk_model_t         *m,
+                                const uint32_t        *slot_ids,
+                                const int32_t         *id_last,
+                                const uint32_t        *k_req,
+                                const float           *temp,
+                                float                  p_min,
+                                uint64_t              *rng_states,
+                                uint32_t               B,
+                                int32_t               *out_draft_ids,
+                                uint32_t              *out_n_draft,
+                                uint8_t               *out_did_step0,
+                                float                 *out_draft_probs_flat,
+                                uint32_t              *out_prob_off,
+                                chonk_model_profile_t *prof);
+int chonk_model_mtp_verify_batch(chonk_model_t         *m,
+                                 const uint32_t        *slot_ids,
+                                 const int32_t         *id_last,
+                                 const int32_t         *draft_ids_flat,
+                                 const uint32_t        *n_draft,
+                                 uint32_t               B,
+                                 float                 *out_logits_all,
+                                 uint32_t              *out_row_off,
+                                 chonk_model_profile_t *prof);
+int chonk_model_mtp_commit_batch(chonk_model_t         *m,
+                                 const uint32_t        *slot_ids,
+                                 const int32_t         *id_last,
+                                 const int32_t         *draft_ids_flat,
+                                 const uint32_t        *n_acc,
+                                 const uint8_t         *did_step0,
+                                 const uint8_t         *sync_mask,
+                                 uint32_t               B,
+                                 chonk_model_profile_t *prof);
 
 /* Zero-copy CoW MTP Layer 40 checkpoint helpers (L1 prefix cache hits keep MTP!). */
 int chonk_model_slot_get_mtp_ckpt(const chonk_model_t *m, uint32_t slot,

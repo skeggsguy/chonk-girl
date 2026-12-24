@@ -623,7 +623,11 @@ int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
     out_plan->layer = layer;
 
     pthread_mutex_lock(&desk->mtx);
-    const int use_mru = (n_unique >= 32u) ? 1 : 0;
+    /* Prefill sweep (n_unique >= 96 on 512-expert models, or >= 50% of experts
+     * on tiny test tables) uses MRU eviction while decode/batched-MTP (T<=8,
+     * n_unique <= 80) stays on pure LRU and marks experts decode-hot! */
+    const int use_mru = (n_unique >= 96u ||
+                         (n_unique >= 32u && n_unique * 2u >= desk->n_experts_per_layer)) ? 1 : 0;
     const int is_decode = !use_mru;
     if (is_decode) {
         desk->decode_gen++;
