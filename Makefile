@@ -27,6 +27,7 @@ TEST_METAL_BIN := $(BUILD)/bin/test_metal_smoke
 
 METAL_HEADERS := src/chonk_metal.h src/chonk_types.h shaders/chonk_smoke.metal
 METAL_FRAMEWORKS := -framework Metal -framework Foundation
+VISION_FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics
 
 # --- Chunk 3: hardware microbenchmark tool + gate unit test ---
 
@@ -56,6 +57,8 @@ CHAT_OBJ    := $(BUILD)/obj/chonk_chat.o
 CHAT_BIN    := $(BUILD)/bin/test_chat
 GRAM_OBJ    := $(BUILD)/obj/chonk_grammar.o
 GRAM_BIN    := $(BUILD)/bin/test_grammar
+VISION_OBJ  := $(BUILD)/obj/chonk_vision.o
+VISION_BIN  := $(BUILD)/bin/test_vision
 CLI_BIN     := $(BUILD)/bin/chonky-cli
 
 .PHONY: all test
@@ -64,7 +67,7 @@ all: $(LIB_OBJ) $(CLI_BIN)
 
 # Tier 1 tests: build then run (must stay < 256 MiB RAM and exit 0).
 # hw-bench and chonky-cli are BUILT here; only Tier 1 tests run here.
-test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CHAT_BIN) $(GRAM_BIN) $(CLI_BIN)
+test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CHAT_BIN) $(GRAM_BIN) $(VISION_BIN) $(CLI_BIN)
 	./$(TEST_BIN)
 	./$(TEST_METAL_BIN)
 	./$(SHELF_BIN)
@@ -76,6 +79,7 @@ test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) 
 	./$(SCHED_BIN)
 	./$(CHAT_BIN)
 	./$(GRAM_BIN)
+	./$(VISION_BIN)
 	bash tests/test_gate.sh
 
 $(LIB_OBJ): $(LIB_SRC) $(HEADERS) | $(BUILD)/obj
@@ -157,6 +161,12 @@ $(GRAM_OBJ): src/chonk_grammar.c src/chonk_grammar.h | $(BUILD)/obj
 
 $(GRAM_BIN): $(GRAM_OBJ) tests/test_grammar.c | $(BUILD)/bin
 	$(CC) $(CFLAGS) $(GRAM_OBJ) tests/test_grammar.c -L/opt/homebrew/opt/json-c/lib -ljson-c -o $@
+
+$(VISION_OBJ): src/chonk_vision.m src/chonk_vision.h src/chonk_gguf.h shaders/chonk_vision.metal | $(BUILD)/obj
+	$(CC) $(OBJCFLAGS) -c $< -o $@
+
+$(VISION_BIN): $(VISION_OBJ) $(LIB_OBJ) tests/test_vision.c | $(BUILD)/bin
+	$(CC) $(CFLAGS) $(VISION_OBJ) $(LIB_OBJ) tests/test_vision.c -lm -o $@ $(VISION_FRAMEWORKS)
 
 $(MODEL_OBJ): src/chonk_model.c src/chonk_model.h src/chonk_ops.h src/chonk_metal.h src/chonk_desk.h src/chonk_gguf.h src/chonk_kv_pool.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@

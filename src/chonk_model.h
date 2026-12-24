@@ -170,6 +170,16 @@ int chonk_model_slot_forward_prefill(chonk_model_t         *m,
                                      float                 *out_logits_last,
                                      chonk_model_profile_t *prof);
 
+/* Prefill pre-computed FP32 embeddings [n_tokens, D] directly into `slot`
+ * (used for multimodal vision token injection after chonk_vision_encode). */
+int chonk_model_slot_forward_prefill_embd(chonk_model_t         *m,
+                                          uint32_t               slot,
+                                          const float           *embds,
+                                          uint32_t               n_tokens,
+                                          bool                   compute_logits,
+                                          float                 *out_logits_last,
+                                          chonk_model_profile_t *prof);
+
 /* Ragged batched decode: 1 token per active slot in slot_ids[0..B-1]
  * (1 <= B <= n_slots, distinct slots). Writes [B, vocab_size] FP32 logits into
  * out_logits_flat and advances each slot's seq_pos by 1.

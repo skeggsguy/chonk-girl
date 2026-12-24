@@ -1405,6 +1405,7 @@ static int forward_chunk(chonk_model_t         *m,
                          uint32_t               slot,
                          const uint32_t        *ragged_slot_ids, /* NULL => single-slot T; non-NULL => B=T ragged */
                          const int32_t         *tokens,
+                         const float           *embd_override,   /* optional [T, D] for multimodal vision */
                          uint32_t               T,
                          bool                   compute_logits,
                          bool                   all_rows_hidden,
@@ -1486,7 +1487,11 @@ static int forward_chunk(chonk_model_t         *m,
     }
 
     double t_chunk0 = now_ms();
-    memcpy(arg_host_ptr(m->sc.tok_ids), tokens, (size_t)T * sizeof(int32_t));
+    if (embd_override) {
+        memcpy(arg_host_ptr(m->sc.embd), embd_override, (size_t)T * D * sizeof(float));
+    } else {
+        memcpy(arg_host_ptr(m->sc.tok_ids), tokens, (size_t)T * sizeof(int32_t));
+    }
 
     chonk_metal_buf_arg_t slab_ptrs_arg = { m->kv_slab_ptrs_buf, 0 };
     chonk_metal_buf_arg_t all_ptabs_arg = { m->kv_page_table_buf, 0 };
@@ -1501,11 +1506,13 @@ static int forward_chunk(chonk_model_t         *m,
     chonk_metal_cmd *cmd = chonk_metal_cmd_begin(m->metal, false);
     if (!cmd) return -1;
 
-    /* Embedding + HC 3-stream init. */
-    if (!chonk_ops_embed_q8_0(m->ops, cmd, m->sc.tok_ids, m->token_embd.arg,
-                              m->sc.embd, T, D))
-        goto fail;
-    chonk_metal_cmd_barrier(cmd);
+    /* Embedding (skipped when multimodal embd_override provided) + HC 3-stream init. */
+    if (!embd_override) {
+        if (!chonk_ops_embed_q8_0(m->ops, cmd, m->sc.tok_ids, m->token_embd.arg,
+                                  m->sc.embd, T, D))
+            goto fail;
+        chonk_metal_cmd_barrier(cmd);
+    }
     if (probe) {
         if (!sync_and_reset_cmd(m, &cmd, prof ? &prof->embed_ms : NULL)) goto fail;
         probe("embd", (const float *)arg_host_ptr(m->sc.embd), NULL, T * D, probe_user);
@@ -2170,7 +2177,33 @@ int chonk_model_slot_forward_prefill(chonk_model_t         *m,
         uint32_t chunk = n_tokens - off;
         if (chunk > m->max_batch_tokens) chunk = m->max_batch_tokens;
         bool is_last = (off + chunk == n_tokens);
-        if (forward_chunk(m, slot, NULL, tokens + off, chunk,
+        if (forward_chunk(m, slot, NULL, tokens + off, NULL, chunk,
+                          is_last && compute_logits,
+                          false, false, false,
+                          (is_last && compute_logits) ? out_logits_last : NULL, NULL,
+                          NULL, NULL, prof) != 0) {
+            return -1;
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
+int chonk_model_slot_forward_prefill_embd(chonk_model_t         *m,
+                                          uint32_t               slot,
+                                          const float           *embds,
+                                          uint32_t               n_tokens,
+                                          bool                   compute_logits,
+                                          float                 *out_logits_last,
+                                          chonk_model_profile_t *prof) {
+    if (!m || slot >= m->n_slots || !embds || n_tokens == 0) return -1;
+    const uint32_t D = m->hp.n_embd;
+    uint32_t off = 0;
+    while (off < n_tokens) {
+        uint32_t chunk = n_tokens - off;
+        if (chunk > m->max_batch_tokens) chunk = m->max_batch_tokens;
+        bool is_last = (off + chunk == n_tokens);
+        if (forward_chunk(m, slot, NULL, NULL, embds + (size_t)off * D, chunk,
                           is_last && compute_logits,
                           false, false, false,
                           (is_last && compute_logits) ? out_logits_last : NULL, NULL,
@@ -2190,11 +2223,11 @@ int chonk_model_decode_batch(chonk_model_t         *m,
                              chonk_model_profile_t *prof) {
     if (!m || !slot_ids || !tokens || B == 0 || B > m->n_slots) return -1;
     if (B == 1u) {
-        return forward_chunk(m, slot_ids[0], NULL, tokens, 1u,
+        return forward_chunk(m, slot_ids[0], NULL, tokens, NULL, 1u,
                              true, false, false, false,
                              out_logits_flat, NULL, NULL, NULL, prof);
     }
-    return forward_chunk(m, slot_ids[0], slot_ids, tokens, B,
+    return forward_chunk(m, slot_ids[0], slot_ids, tokens, NULL, B,
                          true, true /* all_rows_hidden */, true /* all_rows_logits */,
                          false, out_logits_flat, NULL, NULL, NULL, prof);
 }
@@ -2212,7 +2245,7 @@ int chonk_model_forward(chonk_model_t         *m,
         uint32_t chunk = n_tokens - off;
         if (chunk > m->max_batch_tokens) chunk = m->max_batch_tokens;
         bool is_last = (off + chunk == n_tokens);
-        if (forward_chunk(m, 0u, NULL, tokens + off, chunk, is_last,
+        if (forward_chunk(m, 0u, NULL, tokens + off, NULL, chunk, is_last,
                           false, false, false,
                           is_last ? out_logits_last : NULL, NULL,
                           probe, probe_user, prof) != 0) {
@@ -2401,7 +2434,7 @@ int chonk_model_forward_mtp_prefill(chonk_model_t         *m,
         bool is_last = (off + chunk == n_tokens);
         uint32_t pos0 = m->slot_seq_pos[0];
 
-        if (forward_chunk(m, 0u, NULL, tokens + off, chunk, is_last,
+        if (forward_chunk(m, 0u, NULL, tokens + off, NULL, chunk, is_last,
                           true /* all_rows_hidden */, false, false,
                           is_last ? out_logits_last : NULL, h_chunk,
                           NULL, NULL, prof) != 0) {
@@ -2534,7 +2567,7 @@ int chonk_model_mtp_verify(chonk_model_t         *m,
     m->mtp.verify_n_draft = n_draft;
     const uint32_t T = n_draft + 1u;
 
-    return forward_chunk(m, 0u, NULL, toks, T,
+    return forward_chunk(m, 0u, NULL, toks, NULL, T,
                          true  /* compute_logits */,
                          true  /* all_rows_hidden */,
                          true  /* all_rows_logits */,
