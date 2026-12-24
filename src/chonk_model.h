@@ -273,6 +273,23 @@ int chonk_model_slot_prefill_slice(chonk_model_t         *m,
                                    float                 *out_logits_last,
                                    chonk_model_profile_t *prof);
 
+/* Layer-preemptible ragged multi-slot concurrent prefill: packs B slots
+ * (1 <= B <= CHONK_MAX_SLOTS, sum(row_cnt) <= max_batch_tokens) into ONE trunk
+ * pass so SSD routed experts & dense weights are read ONCE across all slots!
+ * out_logits_flat (if non-NULL) is [B, vocab_size]; only slots with
+ * compute_logits[b] != 0 are written at out_logits_flat + b * vocab_size.
+ * Returns 0 = completed, 1 = yielded mid-layer-stack, -1 = error. */
+int chonk_model_prefill_batch_slice(chonk_model_t         *m,
+                                    const uint32_t        *slot_ids,
+                                    const int32_t         *tokens_flat,
+                                    const uint32_t        *row_cnt,
+                                    uint32_t               B,
+                                    const uint8_t         *compute_logits,
+                                    const uint8_t         *with_mtp,
+                                    double                 budget_ms,
+                                    float                 *out_logits_flat,
+                                    chonk_model_profile_t *prof);
+
 /* Prefill pre-computed FP32 embeddings [n_tokens, D] directly into `slot`
  * (used for multimodal vision token injection after chonk_vision_encode). */
 int chonk_model_slot_forward_prefill_embd(chonk_model_t         *m,

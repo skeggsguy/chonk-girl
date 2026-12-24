@@ -98,6 +98,12 @@ typedef struct chonk_sched_backend {
                                uint32_t n_tokens, bool compute_logits,
                                bool with_mtp, double budget_ms,
                                float *out_logits_last);
+    /* Optional layer-preemptible ragged multi-slot concurrent prefill batch. */
+    int  (*prefill_batch_slice)(void *ctx, const uint32_t *slot_ids,
+                                const int32_t *tokens_flat, const uint32_t *row_cnt,
+                                uint32_t B, const uint8_t *compute_logits,
+                                const uint8_t *with_mtp, double budget_ms,
+                                float *out_logits_flat);
     int  (*slot_prefill_embd)(void *ctx, uint32_t slot, const float *embds,
                               uint32_t n_tokens, bool compute_logits,
                               float *out_logits_last);

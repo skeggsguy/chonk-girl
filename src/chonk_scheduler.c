@@ -111,10 +111,14 @@ struct chonk_sched {
     uint32_t               prefill_rr;
     uint32_t               mtp_rr;
     double                 pf_debt_ms;
-    int32_t                pf_active_slot;  /* -1 if none, else slot owning pf_streams */
-    uint32_t               pf_active_chunk;
-    bool                   pf_active_last;
-    bool                   pf_active_mtp;
+    int32_t                pf_active_slot;  /* -1 if none, else primary slot (or >=0 when pf_active_n > 0) */
+    uint32_t               pf_active_n;     /* 0 = none, 1 = solo, 2..5 = ragged multi-slot batch */
+    uint32_t               pf_active_slots[CHONK_MAX_SLOTS];
+    uint32_t               pf_active_chunks[CHONK_MAX_SLOTS];
+    uint8_t                pf_active_last[CHONK_MAX_SLOTS];
+    uint8_t                pf_active_mtp[CHONK_MAX_SLOTS];
+    int32_t               *pf_tok_buf;      /* [pf_tok_cap] packed tokens for ragged prefill */
+    uint32_t               pf_tok_cap;
     chonk_sched_stats_t    stats;
 };
 
@@ -148,6 +152,15 @@ static int mbe_slot_prefill_slice(void *ctx, uint32_t slot, const int32_t *token
     return chonk_model_slot_prefill_slice((chonk_model_t *)ctx, slot, tokens,
                                           n_tokens, compute_logits, with_mtp,
                                           budget_ms, out_logits_last, NULL);
+}
+static int mbe_prefill_batch_slice(void *ctx, const uint32_t *slot_ids,
+                                   const int32_t *tokens_flat, const uint32_t *row_cnt,
+                                   uint32_t B, const uint8_t *compute_logits,
+                                   const uint8_t *with_mtp, double budget_ms,
+                                   float *out_logits_flat) {
+    return chonk_model_prefill_batch_slice((chonk_model_t *)ctx, slot_ids, tokens_flat,
+                                           row_cnt, B, compute_logits, with_mtp,
+                                           budget_ms, out_logits_flat, NULL);
 }
 static int mbe_slot_prefill_embd(void *ctx, uint32_t slot, const float *embds,
                                  uint32_t n_tokens, bool compute_logits,
@@ -481,8 +494,14 @@ static void finish_slot(chonk_sched_t *s, sched_slot_t *sl, chonk_finish_reason_
     uint32_t cache_rd = r->cache_read_tokens;
     chonk_cache_source_t csrc = r->cache_source;
 
-    if (s->pf_active_slot == (int32_t)sl->slot_id) {
-        s->pf_active_slot = -1;
+    if (s->pf_active_n > 0u) {
+        for (uint32_t i = 0; i < s->pf_active_n; i++) {
+            if (s->pf_active_slots[i] == sl->slot_id) {
+                s->pf_active_n    = 0u;
+                s->pf_active_slot = -1;
+                break;
+            }
+        }
     }
     s->be.slot_reset(s->be.ctx, sl->slot_id);
     sl->req = NULL;
@@ -564,6 +583,13 @@ chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *back
     }
 
     s->pf_active_slot = -1;
+    s->pf_active_n    = 0u;
+    s->pf_tok_cap     = s->cfg.prefill_chunk_idle > 2048u ? s->cfg.prefill_chunk_idle : 2048u;
+    s->pf_tok_buf     = (int32_t *)malloc((size_t)s->pf_tok_cap * sizeof(int32_t));
+    if (!s->pf_tok_buf) {
+        chonk_sched_destroy(s);
+        return NULL;
+    }
     s->stats.mtp_accept_ema = 0.70;
     pthread_mutex_init(&s->mu, NULL);
     return s;
@@ -585,9 +611,10 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .mtp_kv_pool     = mbe_mtp_kv_pool,
         .slot_reset      = mbe_slot_reset,
         .slot_seq_pos    = mbe_slot_seq_pos,
-        .slot_prefill       = mbe_slot_prefill,
-        .slot_prefill_slice = mbe_slot_prefill_slice,
-        .slot_prefill_embd  = mbe_slot_prefill_embd,
+        .slot_prefill        = mbe_slot_prefill,
+        .slot_prefill_slice  = mbe_slot_prefill_slice,
+        .prefill_batch_slice = mbe_prefill_batch_slice,
+        .slot_prefill_embd   = mbe_slot_prefill_embd,
         .decode_batch    = mbe_decode_batch,
         .export_gdp      = mbe_export_gdp,
         .import_gdp      = mbe_import_gdp,
@@ -630,6 +657,7 @@ void chonk_sched_destroy(chonk_sched_t *s) {
     free(s->tgt_probs_buf);
     free(s->mask_buf);
     free(s->tmp_gdp);
+    free(s->pf_tok_buf);
     pthread_mutex_destroy(&s->mu);
     free(s);
 }
@@ -762,8 +790,14 @@ int chonk_sched_cancel(chonk_sched_t *s, uint64_t req_id) {
 /* ------------------------------------------------------------------ */
 
 static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t *r) {
-    if (s->pf_active_slot == (int32_t)sl->slot_id) {
-        s->pf_active_slot = -1;
+    if (s->pf_active_n > 0u) {
+        for (uint32_t i = 0; i < s->pf_active_n; i++) {
+            if (s->pf_active_slots[i] == sl->slot_id) {
+                s->pf_active_n    = 0u;
+                s->pf_active_slot = -1;
+                break;
+            }
+        }
     }
     s->be.slot_reset(s->be.ctx, sl->slot_id);
     sl->req = r;
@@ -868,10 +902,19 @@ static void drain_cancellations_and_admit(chonk_sched_t *s) {
     }
     s->q_util_len = w;
 
-    /* Finish any cancelled active slots. */
+    /* Finish any cancelled active slots (defer if participating in a paused multi-slot
+     * prefill batch until that chunk finishes so peer slots stay cleanly synced). */
     for (uint32_t i = 0; i < s->n_slots; i++) {
         if (s->slots[i].req && s->slots[i].req->cancelled) {
-            finish_slot(s, &s->slots[i], CHONK_FINISH_CANCELLED);
+            bool in_multi_pf = false;
+            if (s->pf_active_n > 1u) {
+                for (uint32_t k = 0; k < s->pf_active_n; k++) {
+                    if (s->pf_active_slots[k] == i) { in_multi_pf = true; break; }
+                }
+            }
+            if (!in_multi_pf) {
+                finish_slot(s, &s->slots[i], CHONK_FINISH_CANCELLED);
+            }
         }
     }
 
@@ -1269,7 +1312,7 @@ int chonk_sched_step(chonk_sched_t *s) {
         }
     }
 
-    /* 2) Run ONE chunked (or layer-preempted) prefill slice. */
+    /* 2) Run ONE chunked (or layer-preempted, or ragged multi-slot) prefill slice. */
     if (n_pf > 0) {
         bool utility_fast_bypass = false;
         uint32_t pick_idx = pf_slots[s->prefill_rr % n_pf];
@@ -1278,22 +1321,221 @@ int chonk_sched_step(chonk_sched_t *s) {
         /* Fast bypass: if a utility slot has a tiny prompt (<= 64 tok) while a
          * main slot has a paused layer-preempted prefill, run the tiny utility
          * prompt on sc.streams without disturbing pf_streams_buf! */
-        if (s->pf_active_slot >= 0) {
+        if (s->pf_active_n > 0u) {
             for (uint32_t i = 0; i < n_pf; i++) {
                 sched_slot_t *cand = &s->slots[pf_slots[i]];
                 if (cand->lane == CHONK_LANE_UTILITY && cand->req &&
                     cand->req->n_image_spans == 0 &&
                     (cand->req->n_prompt - cand->req->prefill_done) <= 64u) {
-                    pick_idx = pf_slots[i];
-                    utility_fast_bypass = true;
-                    break;
+                    bool already_in_pf = false;
+                    for (uint32_t k = 0; k < s->pf_active_n; k++) {
+                        if (s->pf_active_slots[k] == pf_slots[i]) { already_in_pf = true; break; }
+                    }
+                    if (!already_in_pf) {
+                        pick_idx = pf_slots[i];
+                        utility_fast_bypass = true;
+                        break;
+                    }
                 }
             }
             if (!utility_fast_bypass) {
-                pick_idx = (uint32_t)s->pf_active_slot;
+                pick_idx = s->pf_active_slots[0];
                 resuming_pf = true;
             }
-        } else {
+        }
+
+        /* R3-6: Ragged multi-slot concurrent prefill batching!
+         * Packs 2..5 text-only prefilling slots into ONE U <= prefill_chunk_idle
+         * forward pass so SSD routed experts & dense weights are read ONCE across
+         * all concurrently prefilling sessions (and 64-tok page-aligned lockstep
+         * finishes peer sessions together without mid-prefill decode thrash!). */
+        bool do_batch_pf = false;
+        uint32_t bat_n = 0;
+        uint32_t bat_slots[CHONK_MAX_SLOTS];
+        uint32_t bat_chunks[CHONK_MAX_SLOTS];
+        uint8_t  bat_last[CHONK_MAX_SLOTS];
+        uint8_t  bat_mtp[CHONK_MAX_SLOTS];
+
+        if (resuming_pf && s->pf_active_n > 1u && s->be.prefill_batch_slice) {
+            do_batch_pf = true;
+            bat_n = s->pf_active_n;
+            for (uint32_t b = 0; b < bat_n; b++) {
+                bat_slots[b]  = s->pf_active_slots[b];
+                bat_chunks[b] = s->pf_active_chunks[b];
+                bat_last[b]   = s->pf_active_last[b];
+                bat_mtp[b]    = s->pf_active_mtp[b];
+            }
+        } else if (!resuming_pf && !utility_fast_bypass && n_pf >= 2u &&
+                   s->be.prefill_batch_slice != NULL) {
+            uint32_t cands[CHONK_MAX_SLOTS];
+            uint32_t cmax[CHONK_MAX_SLOTS];
+            uint32_t n_cand = 0;
+            uint32_t sum_cmax = 0;
+            const uint32_t cap_tot = s->cfg.prefill_chunk_idle;
+
+            for (uint32_t i = 0; i < n_pf; i++) {
+                uint32_t sid = pf_slots[i];
+                sched_req_item_t *ri = s->slots[sid].req;
+                if (!ri || ri->n_image_spans > 0) continue;
+                uint32_t rem_i = ri->n_prompt - ri->prefill_done;
+                uint32_t cm = rem_i < cap_tot ? rem_i : cap_tot;
+                uint32_t full_end = (ri->n_prompt / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS;
+                if (ri->align_target > ri->prefill_done && ri->prefill_done + cm > ri->align_target) {
+                    cm = ri->align_target - ri->prefill_done;
+                } else if (full_end > ri->prefill_done && ri->prefill_done + cm > full_end) {
+                    cm = full_end - ri->prefill_done;
+                }
+                if (cm > 0u) {
+                    cands[n_cand] = sid;
+                    cmax[n_cand]  = cm;
+                    sum_cmax     += cm;
+                    n_cand++;
+                }
+            }
+
+            if (n_cand >= 2u) {
+                if (sum_cmax <= cap_tot) {
+                    for (uint32_t b = 0; b < n_cand; b++) {
+                        bat_slots[b]  = cands[b];
+                        bat_chunks[b] = cmax[b];
+                    }
+                    bat_n = n_cand;
+                } else {
+                    /* Fair-share 64-token page-aligned split across all prefilling slots,
+                     * then fill leftover 64-tok blocks round-robin up to cap_tot! */
+                    uint32_t alloc[CHONK_MAX_SLOTS] = {0};
+                    uint32_t share = (cap_tot / n_cand);
+                    if (share >= CHONK_KV_PAGE_TOKENS) {
+                        share = (share / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS;
+                    }
+                    if (share == 0u) share = 1u;
+                    uint32_t used = 0;
+                    for (uint32_t b = 0; b < n_cand; b++) {
+                        uint32_t a = cmax[b] < share ? cmax[b] : share;
+                        alloc[b] = a;
+                        used += a;
+                    }
+                    bool progress = true;
+                    while (used < cap_tot && progress) {
+                        progress = false;
+                        for (uint32_t i = 0; i < n_cand && used < cap_tot; i++) {
+                            uint32_t b = (s->prefill_rr + i) % n_cand;
+                            uint32_t avail = cmax[b] - alloc[b];
+                            if (avail == 0u) continue;
+                            uint32_t room = cap_tot - used;
+                            uint32_t step = CHONK_KV_PAGE_TOKENS;
+                            if (avail < step) step = avail;
+                            if (step > room) step = room;
+                            if (step > 0u) {
+                                alloc[b] += step;
+                                used += step;
+                                progress = true;
+                            }
+                        }
+                    }
+                    s->prefill_rr++;
+                    for (uint32_t b = 0; b < n_cand; b++) {
+                        if (alloc[b] > 0u) {
+                            bat_slots[bat_n]  = cands[b];
+                            bat_chunks[bat_n] = alloc[b];
+                            bat_n++;
+                        }
+                    }
+                }
+                if (bat_n >= 2u) {
+                    do_batch_pf = true;
+                    uint32_t need_p = 0;
+                    for (uint32_t b = 0; b < bat_n; b++) {
+                        sched_slot_t *sb = &s->slots[bat_slots[b]];
+                        sched_req_item_t *rb = sb->req;
+                        bat_last[b] = (rb->prefill_done + bat_chunks[b] == rb->n_prompt) ? 1u : 0u;
+                        bat_mtp[b]  = (sb->lane == CHONK_LANE_MAIN &&
+                                       s->cfg.enable_mtp && s->be.has_mtp && s->be.mtp_prefill &&
+                                       (rb->prefill_done == 0 || rb->mtp_synced) &&
+                                       rb->n_image_spans == 0) ? 1u : 0u;
+                        need_p += (bat_chunks[b] + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
+                    }
+                    chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
+                    if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < need_p) {
+                        chonk_prefix_evict_pages(s->ptree, need_p, on_ptree_evict_ckpt, s);
+                    }
+                }
+            }
+        }
+
+        if (do_batch_pf) {
+            uint32_t t_tot = 0;
+            for (uint32_t b = 0; b < bat_n; b++) t_tot += bat_chunks[b];
+            if (t_tot > s->pf_tok_cap) {
+                int32_t *nb = (int32_t *)realloc(s->pf_tok_buf, (size_t)t_tot * sizeof(int32_t));
+                if (!nb) return CHONK_SCHED_ENOMEM;
+                s->pf_tok_buf = nb;
+                s->pf_tok_cap = t_tot;
+            }
+            uint32_t off = 0;
+            for (uint32_t b = 0; b < bat_n; b++) {
+                sched_req_item_t *rb = s->slots[bat_slots[b]].req;
+                memcpy(s->pf_tok_buf + off, rb->tokens + rb->prefill_done,
+                       (size_t)bat_chunks[b] * sizeof(int32_t));
+                off += bat_chunks[b];
+            }
+
+            double t_pf0 = sched_now_ms();
+            double budget_ms = (n_dec > 0) ? 110.0 : 0.0;
+            int prc = s->be.prefill_batch_slice(s->be.ctx, bat_slots, s->pf_tok_buf,
+                                                bat_chunks, bat_n, bat_last, bat_mtp,
+                                                budget_ms, s->logits_buf);
+            double dt_pf = sched_now_ms() - t_pf0;
+            if (prc == 1) {
+                s->pf_active_n    = bat_n;
+                s->pf_active_slot = (int32_t)bat_slots[0];
+                for (uint32_t b = 0; b < bat_n; b++) {
+                    s->pf_active_slots[b]  = bat_slots[b];
+                    s->pf_active_chunks[b] = bat_chunks[b];
+                    s->pf_active_last[b]   = bat_last[b];
+                    s->pf_active_mtp[b]    = bat_mtp[b];
+                }
+                if (n_dec > 0) {
+                    double debt = dt_pf * 1.25;
+                    if (debt > 280.0) debt = 280.0;
+                    s->pf_debt_ms = debt;
+                }
+                return 1;
+            }
+            s->pf_active_n    = 0u;
+            s->pf_active_slot = -1;
+            if (prc != 0) {
+                for (uint32_t b = 0; b < bat_n; b++) {
+                    finish_slot(s, &s->slots[bat_slots[b]], CHONK_FINISH_ERROR);
+                }
+                return 1;
+            }
+            if (n_dec > 0) {
+                double debt = dt_pf * 1.25;
+                if (debt > 280.0) debt = 280.0;
+                s->pf_debt_ms = debt;
+            }
+            s->stats.prefill_chunks++;
+            const uint32_t V = s->be.vocab_size;
+            for (uint32_t b = 0; b < bat_n; b++) {
+                sched_slot_t *sb = &s->slots[bat_slots[b]];
+                sched_req_item_t *rb = sb->req;
+                if (!rb) continue;
+                if (bat_mtp[b]) rb->mtp_synced = true;
+                rb->prefill_done += bat_chunks[b];
+                if ((rb->prefill_done % CHONK_KV_PAGE_TOKENS) == 0 && rb->prefill_done > 0) {
+                    save_slot_checkpoint(s, sb, false);
+                    if (rb->prefill_done == rb->align_target) rb->align_target = 0;
+                }
+                if (bat_last[b]) {
+                    int32_t first_tok = sample_for_req(s, rb, s->logits_buf + (size_t)b * V);
+                    (void)emit_sampled_token(s, sb, first_tok);
+                }
+            }
+            return 1;
+        }
+
+        if (!resuming_pf && !utility_fast_bypass) {
             s->prefill_rr++;
             for (uint32_t i = 0; i < n_pf; i++) {
                 if (s->slots[pf_slots[i]].lane == CHONK_LANE_UTILITY) {
@@ -1312,9 +1554,9 @@ int chonk_sched_step(chonk_sched_t *s) {
         bool use_mtp_pf = false;
 
         if (resuming_pf) {
-            chunk      = s->pf_active_chunk;
-            is_last    = s->pf_active_last;
-            use_mtp_pf = s->pf_active_mtp;
+            chunk      = s->pf_active_chunks[0];
+            is_last    = s->pf_active_last[0] != 0;
+            use_mtp_pf = s->pf_active_mtp[0] != 0;
         } else {
             uint32_t cap = (can_preempt || n_dec == 0) ? s->cfg.prefill_chunk_idle
                                                        : s->cfg.prefill_chunk_active;
@@ -1358,10 +1600,12 @@ int chonk_sched_step(chonk_sched_t *s) {
             double dt_pf = sched_now_ms() - t_pf0;
             if (prc == 1) {
                 /* Yielded cleanly mid-layer-stack; resume after decode burst! */
-                s->pf_active_slot  = (int32_t)sl->slot_id;
-                s->pf_active_chunk = chunk;
-                s->pf_active_last  = is_last;
-                s->pf_active_mtp   = use_mtp_pf;
+                s->pf_active_n         = 1u;
+                s->pf_active_slot      = (int32_t)sl->slot_id;
+                s->pf_active_slots[0]  = sl->slot_id;
+                s->pf_active_chunks[0] = chunk;
+                s->pf_active_last[0]   = is_last ? 1u : 0u;
+                s->pf_active_mtp[0]    = use_mtp_pf ? 1u : 0u;
                 if (n_dec > 0) {
                     double debt = dt_pf * 1.25;
                     if (debt > 280.0) debt = 280.0;
@@ -1369,6 +1613,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 }
                 return 1;
             }
+            s->pf_active_n    = 0u;
             s->pf_active_slot = -1;
             if (prc == 0) {
                 if (use_mtp_pf) r->mtp_synced = true;

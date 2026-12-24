@@ -794,6 +794,54 @@ static int verify_batch(chonk_model_t *m, const char *gdir, uint32_t n_steps, bo
     printf("  layer-preemptible prefill (%u slices interleaved w/ slot 1 decode): memcmp=%s\n",
            slices, pf_eq ? "0(EXACT)" : "DIFF");
     if (!pf_eq || slices < 2u) pass = 0;
+
+    /* 5c) R3-6 Ragged multi-slot concurrent prefill (3 slots [64, 73, 85] packed + yielded + decode) */
+    {
+        chonk_model_reset_state(m);
+        for (uint32_t s = 0; s < 3u; s++) {
+            if (chonk_model_slot_forward_prefill(m, s, prompt_ids, lens[s], true,
+                                                 solo_logits + (size_t)s * V, NULL) != 0) return 1;
+        }
+        chonk_model_reset_state(m);
+        if (chonk_model_slot_forward_prefill(m, 3u, prompt_ids, 32u, false, NULL, NULL) != 0) return 1;
+        uint32_t pf_sids[3] = { 0u, 1u, 2u };
+        uint32_t pf_rcnt[3] = { lens[0], lens[1], lens[2] };
+        uint8_t  pf_clg[3]  = { 1u, 1u, 1u };
+        uint8_t  pf_mtp[3]  = { 0u, 0u, 0u };
+        uint32_t t_pack = lens[0] + lens[1] + lens[2];
+        int32_t *pf_toks = (int32_t *)malloc((size_t)t_pack * sizeof(int32_t));
+        if (!pf_toks) return 1;
+        memcpy(pf_toks, prompt_ids, lens[0] * sizeof(int32_t));
+        memcpy(pf_toks + lens[0], prompt_ids, lens[1] * sizeof(int32_t));
+        memcpy(pf_toks + lens[0] + lens[1], prompt_ids, lens[2] * sizeof(int32_t));
+        uint32_t bslices = 0;
+        for (;;) {
+            int prc = chonk_model_prefill_batch_slice(m, pf_sids, pf_toks, pf_rcnt, 3u,
+                                                      pf_clg, pf_mtp, 5.0 /* yield mid-stack */,
+                                                      bat_logits, NULL);
+            if (prc < 0) { free(pf_toks); return 1; }
+            bslices++;
+            if (prc == 0) break;
+            uint32_t sid3 = 3u;
+            int32_t dtok = prompt_ids[32u + (bslices % 16u)];
+            if (chonk_model_decode_batch(m, &sid3, &dtok, 1u, rev_logits, NULL) != 0) { free(pf_toks); return 1; }
+        }
+        free(pf_toks);
+        float max_d_rpf = 0.0f;
+        uint32_t argmax_ok = 0;
+        for (uint32_t s = 0; s < 3u; s++) {
+            if (argmax_f32(solo_logits + (size_t)s * V, V) == argmax_f32(bat_logits + (size_t)s * V, V)) {
+                argmax_ok++;
+            }
+            for (uint32_t i = 0; i < V; i++) {
+                float d = fabsf(solo_logits[(size_t)s * V + i] - bat_logits[(size_t)s * V + i]);
+                if (d > max_d_rpf) max_d_rpf = d;
+            }
+        }
+        printf("  ragged concurrent prefill B=3 [%u,%u,%u] (%u slices): argmax=%u/3 max_diff=%.2e\n",
+               lens[0], lens[1], lens[2], bslices, argmax_ok, max_d_rpf);
+        if (argmax_ok != 3u || max_d_rpf > 5e-2f) pass = 0;
+    }
     free(gdp_buf);
     free(kv_buf);
 

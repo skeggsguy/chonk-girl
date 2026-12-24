@@ -170,6 +170,8 @@ static int mb_mtp_prefill(void *ctx, uint32_t slot, const int32_t *toks, uint32_
 
 static uint32_t g_slice_progress = 0;
 static uint32_t g_slice_yields   = 0;
+static uint32_t g_batch_pf_calls = 0;
+static uint32_t g_batch_pf_max_b = 0;
 static int mb_prefill_slice(void *ctx, uint32_t s, const int32_t *toks, uint32_t n,
                             bool compute_lg, bool with_mtp, double budget_ms,
                             float *out_lg) {
@@ -181,6 +183,22 @@ static int mb_prefill_slice(void *ctx, uint32_t s, const int32_t *toks, uint32_t
     }
     g_slice_progress = 0u;
     return mb_prefill(ctx, s, toks, n, compute_lg, out_lg);
+}
+static int mb_prefill_batch_slice(void *ctx, const uint32_t *sids, const int32_t *toks_flat,
+                                  const uint32_t *rcnt, uint32_t B, const uint8_t *comp_lg,
+                                  const uint8_t *with_mtp, double budget_ms, float *out_lg) {
+    (void)with_mtp; (void)budget_ms;
+    g_batch_pf_calls++;
+    if (B > g_batch_pf_max_b) g_batch_pf_max_b = B;
+    uint32_t off = 0;
+    for (uint32_t b = 0; b < B; b++) {
+        if (mb_prefill(ctx, sids[b], toks_flat + off, rcnt[b],
+                       comp_lg[b] != 0, comp_lg[b] ? (out_lg + (size_t)b * MOCK_VOCAB) : NULL) != 0) {
+            return -1;
+        }
+        off += rcnt[b];
+    }
+    return 0;
 }
 static int mb_mtp_draft(void *ctx, uint32_t slot, int32_t id_last, uint32_t K, float temp,
                         float p_min, uint64_t *rng, int32_t *out_ids, float *out_p) {
@@ -677,6 +695,68 @@ int main(void) {
                (unsigned long long)stm.mtp_drafted);
     }
 
-    printf("test_scheduler: ALL 8 SCENARIOS PASSED\n");
+    /* S9: Ragged multi-slot concurrent prefill batching (4 slots, mixed lengths > cap)
+     *     matches solo single-slot prefill + decode token-for-token! */
+    {
+        int32_t p[4][200];
+        uint32_t plens[4] = { 140u, 155u, 170u, 196u };
+        for (uint32_t s = 0; s < 4u; s++) {
+            for (uint32_t i = 0; i < plens[s]; i++) p[s][i] = (int32_t)(800 + s * 250 + i);
+        }
+        rec_t ref_r[4] = {0}, bat_r[4] = {0};
+
+        /* Solo single-slot prefill reference */
+        mock_be_t mb_ref; chonk_sched_backend_t be_ref;
+        init_mock(&mb_ref, &be_ref, 5u, false);
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .prefill_chunk_active = 128u, .prefill_chunk_idle = 256u,
+            .enable_mtp = false,
+        };
+        chonk_sched_t *sc_ref = chonk_sched_create_with_backend(&be_ref, &cfg);
+        assert(sc_ref != NULL);
+        for (uint32_t s = 0; s < 4u; s++) {
+            chonk_sched_req_t rq = {
+                .prompt_tokens = p[s], .n_prompt = plens[s], .max_tokens = 12u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &ref_r[s],
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc_ref, &rq, NULL) == CHONK_SCHED_OK);
+        }
+        while (chonk_sched_step(sc_ref) > 0) {}
+        chonk_sched_destroy(sc_ref);
+        chonk_kv_pool_destroy(mb_ref.kv_pool);
+
+        /* Ragged concurrent prefill batching */
+        mock_be_t mb_b; chonk_sched_backend_t be_b;
+        init_mock(&mb_b, &be_b, 5u, false);
+        be_b.prefill_batch_slice = mb_prefill_batch_slice;
+        g_batch_pf_calls = 0;
+        g_batch_pf_max_b = 0;
+        chonk_sched_t *sc_b = chonk_sched_create_with_backend(&be_b, &cfg);
+        assert(sc_b != NULL);
+        for (uint32_t s = 0; s < 4u; s++) {
+            chonk_sched_req_t rq = {
+                .prompt_tokens = p[s], .n_prompt = plens[s], .max_tokens = 12u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &bat_r[s],
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc_b, &rq, NULL) == CHONK_SCHED_OK);
+        }
+        while (chonk_sched_step(sc_b) > 0) {}
+        assert(g_batch_pf_calls >= 2u && g_batch_pf_max_b == 4u);
+        for (uint32_t s = 0; s < 4u; s++) {
+            assert(bat_r[s].done && bat_r[s].n_toks == ref_r[s].n_toks);
+            assert(memcmp(bat_r[s].toks, ref_r[s].toks, ref_r[s].n_toks * sizeof(int32_t)) == 0);
+        }
+        chonk_sched_destroy(sc_b);
+        chonk_kv_pool_destroy(mb_b.kv_pool);
+        printf("  [PASS] S9: ragged concurrent prefill batching (calls=%u max_B=%u, 4-slot exact)\n",
+               g_batch_pf_calls, g_batch_pf_max_b);
+    }
+
+    printf("test_scheduler: ALL 9 SCENARIOS PASSED\n");
     return 0;
 }
