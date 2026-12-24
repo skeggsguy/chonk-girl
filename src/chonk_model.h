@@ -107,10 +107,56 @@ int chonk_model_forward(chonk_model_t         *m,
                         chonk_model_profile_t *prof);
 
 /* Native MTP Layer 40 speculative decoding API (requires cfg->mtp_path). */
-bool chonk_model_has_mtp(const chonk_model_t *m);
+bool             chonk_model_has_mtp(const chonk_model_t *m);
+chonk_kv_pool_t *chonk_model_mtp_kv_pool(chonk_model_t *m);
 
-/* Prefill trunk AND synchronize MTP Layer 40 KV + pending_h on tokens[0..n_tokens-1].
- * Writes last token's logits into out_logits_last (if non-NULL). */
+/* Per-slot Native MTP API (works on ANY slot 0..n_slots-1). */
+int chonk_model_slot_mtp_prefill(chonk_model_t         *m,
+                                 uint32_t               slot,
+                                 const int32_t         *tokens,
+                                 uint32_t               n_tokens,
+                                 float                 *out_logits_last,
+                                 chonk_model_profile_t *prof);
+int chonk_model_slot_mtp_draft(chonk_model_t         *m,
+                               uint32_t               slot,
+                               int32_t                id_last,
+                               uint32_t               K,
+                               float                  temp,
+                               float                  p_min,
+                               uint64_t              *rng_state,
+                               int32_t               *out_draft_ids,
+                               float                 *out_draft_probs_flat,
+                               chonk_model_profile_t *prof);
+int chonk_model_slot_mtp_verify(chonk_model_t         *m,
+                                uint32_t               slot,
+                                int32_t                id_last,
+                                const int32_t         *draft_ids,
+                                uint32_t               n_draft,
+                                float                 *out_logits_all,
+                                chonk_model_profile_t *prof);
+int chonk_model_slot_mtp_commit(chonk_model_t         *m,
+                                uint32_t               slot,
+                                uint32_t               n_acc,
+                                const int32_t         *draft_ids,
+                                chonk_model_profile_t *prof);
+
+/* Keep Layer 40 KV & pending_h synced for masked slots right after decode_batch
+ * (uses result_norm already produced by decode_batch; KV-only, <0.5 ms). */
+int chonk_model_mtp_sync_after_batch(chonk_model_t  *m,
+                                     const uint32_t *slot_ids,
+                                     const int32_t  *tokens,
+                                     const uint8_t  *sync_mask,
+                                     uint32_t        B);
+
+/* Zero-copy CoW MTP Layer 40 checkpoint helpers (L1 prefix cache hits keep MTP!). */
+int chonk_model_slot_get_mtp_ckpt(const chonk_model_t *m, uint32_t slot,
+                                  uint32_t *out_ppages, uint32_t max_pages,
+                                  uint32_t *out_n_full, float *out_pending_h);
+int chonk_model_slot_attach_mtp_ckpt(chonk_model_t *m, uint32_t slot,
+                                     const uint32_t *ppages, uint32_t n_pages,
+                                     const float *pending_h);
+
+/* Legacy slot-0 convenience wrappers (delegate to slot=0 per-slot API). */
 int chonk_model_forward_mtp_prefill(chonk_model_t         *m,
                                     const int32_t         *tokens,
                                     uint32_t               n_tokens,

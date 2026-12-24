@@ -83,9 +83,11 @@ typedef struct chonk_sched_backend {
     int32_t   eos_token;
     uint32_t  n_slots;
     bool      has_mtp;
+    uint32_t  mtp_h_dim;
     size_t    gdp_state_bytes;
     size_t    kv_page_bytes;
     chonk_kv_pool_t *(*kv_pool)(void *ctx);
+    chonk_kv_pool_t *(*mtp_kv_pool)(void *ctx);
     void (*slot_reset)(void *ctx, uint32_t slot);
     uint32_t (*slot_seq_pos)(void *ctx, uint32_t slot);
     int  (*slot_prefill)(void *ctx, uint32_t slot, const int32_t *tokens,
@@ -110,15 +112,25 @@ typedef struct chonk_sched_backend {
                          uint32_t n_pages, const void *gdp_ckpt);
     int  (*export_kv)(void *ctx, uint32_t slot, uint32_t n_pages, void *out_kv);
     int  (*import_kv)(void *ctx, uint32_t slot, uint32_t n_pages, const void *kv_buf);
-    /* Optional MTP hooks (slot 0 only). */
-    int  (*mtp_prefill)(void *ctx, const int32_t *tokens, uint32_t n_tokens,
-                        float *out_logits_last);
-    int  (*mtp_draft)(void *ctx, int32_t id_last, uint32_t K, float temp,
-                      float p_min, uint64_t *rng_state, int32_t *out_draft_ids,
-                      float *out_draft_probs_flat);
-    int  (*mtp_verify)(void *ctx, int32_t id_last, const int32_t *draft_ids,
-                       uint32_t n_draft, float *out_logits_all);
-    int  (*mtp_commit)(void *ctx, uint32_t n_acc, const int32_t *draft_ids);
+    /* Optional per-slot MTP hooks (slots 0..n_main_slots-1). */
+    int  (*mtp_prefill)(void *ctx, uint32_t slot, const int32_t *tokens,
+                        uint32_t n_tokens, float *out_logits_last);
+    int  (*mtp_draft)(void *ctx, uint32_t slot, int32_t id_last, uint32_t K,
+                      float temp, float p_min, uint64_t *rng_state,
+                      int32_t *out_draft_ids, float *out_draft_probs_flat);
+    int  (*mtp_verify)(void *ctx, uint32_t slot, int32_t id_last,
+                       const int32_t *draft_ids, uint32_t n_draft,
+                       float *out_logits_all);
+    int  (*mtp_commit)(void *ctx, uint32_t slot, uint32_t n_acc,
+                       const int32_t *draft_ids);
+    int  (*mtp_sync_after_batch)(void *ctx, const uint32_t *slot_ids,
+                                 const int32_t *tokens, const uint8_t *sync_mask,
+                                 uint32_t B);
+    int  (*get_mtp_ckpt)(void *ctx, uint32_t slot, uint32_t *out_ppages,
+                         uint32_t max_pages, uint32_t *out_n_full,
+                         float *out_pending_h);
+    int  (*attach_mtp_ckpt)(void *ctx, uint32_t slot, const uint32_t *ppages,
+                            uint32_t n_pages, const float *pending_h);
 } chonk_sched_backend_t;
 
 typedef struct chonk_sched_cfg {

@@ -24,9 +24,11 @@ typedef struct ram_ckpt {
     uint64_t  id;
     uint64_t  lru_stamp;
     uint32_t  n_pages;
-    int32_t  *tokens;   /* [n_pages * 64] exact token prefix */
-    void     *gdp_buf;  /* [gdp_state_bytes] FP32 GDP state  */
-    void     *kv_buf;   /* [n_pages * kv_page_bytes] Q8 KV for shelf spill */
+    int32_t  *tokens;        /* [n_pages * 64] exact token prefix */
+    void     *gdp_buf;       /* [gdp_state_bytes] FP32 GDP state  */
+    void     *kv_buf;        /* [n_pages * kv_page_bytes] Q8 KV for shelf spill */
+    uint32_t *mtp_ppages;    /* optional [n_pages] retained Layer-40 KV pages */
+    float    *mtp_pending_h; /* optional [mtp_h_dim] Layer-40 pending_h       */
 } ram_ckpt_t;
 
 typedef struct sched_img_span {
@@ -122,6 +124,9 @@ struct chonk_sched {
 static chonk_kv_pool_t *mbe_kv_pool(void *ctx) {
     return chonk_model_kv_pool((chonk_model_t *)ctx);
 }
+static chonk_kv_pool_t *mbe_mtp_kv_pool(void *ctx) {
+    return chonk_model_mtp_kv_pool((chonk_model_t *)ctx);
+}
 static void mbe_slot_reset(void *ctx, uint32_t slot) {
     chonk_model_slot_reset((chonk_model_t *)ctx, slot);
 }
@@ -178,24 +183,43 @@ static int mbe_export_kv(void *ctx, uint32_t slot, uint32_t n_pages, void *out_k
 static int mbe_import_kv(void *ctx, uint32_t slot, uint32_t n_pages, const void *kv_buf) {
     return chonk_model_slot_import_kv((chonk_model_t *)ctx, slot, n_pages, kv_buf);
 }
-static int mbe_mtp_prefill(void *ctx, const int32_t *tokens, uint32_t n_tokens,
-                           float *out_logits_last) {
-    return chonk_model_forward_mtp_prefill((chonk_model_t *)ctx, tokens,
-                                           n_tokens, out_logits_last, NULL);
+static int mbe_mtp_prefill(void *ctx, uint32_t slot, const int32_t *tokens,
+                           uint32_t n_tokens, float *out_logits_last) {
+    return chonk_model_slot_mtp_prefill((chonk_model_t *)ctx, slot, tokens,
+                                        n_tokens, out_logits_last, NULL);
 }
-static int mbe_mtp_draft(void *ctx, int32_t id_last, uint32_t K, float temp,
-                         float p_min, uint64_t *rng_state, int32_t *out_draft_ids,
-                         float *out_draft_probs_flat) {
-    return chonk_model_mtp_draft((chonk_model_t *)ctx, id_last, K, temp, p_min,
-                                 rng_state, out_draft_ids, out_draft_probs_flat, NULL);
+static int mbe_mtp_draft(void *ctx, uint32_t slot, int32_t id_last, uint32_t K,
+                         float temp, float p_min, uint64_t *rng_state,
+                         int32_t *out_draft_ids, float *out_draft_probs_flat) {
+    return chonk_model_slot_mtp_draft((chonk_model_t *)ctx, slot, id_last, K, temp, p_min,
+                                      rng_state, out_draft_ids, out_draft_probs_flat, NULL);
 }
-static int mbe_mtp_verify(void *ctx, int32_t id_last, const int32_t *draft_ids,
-                          uint32_t n_draft, float *out_logits_all) {
-    return chonk_model_mtp_verify((chonk_model_t *)ctx, id_last, draft_ids,
-                                  n_draft, out_logits_all, NULL);
+static int mbe_mtp_verify(void *ctx, uint32_t slot, int32_t id_last,
+                          const int32_t *draft_ids, uint32_t n_draft,
+                          float *out_logits_all) {
+    return chonk_model_slot_mtp_verify((chonk_model_t *)ctx, slot, id_last, draft_ids,
+                                       n_draft, out_logits_all, NULL);
 }
-static int mbe_mtp_commit(void *ctx, uint32_t n_acc, const int32_t *draft_ids) {
-    return chonk_model_mtp_commit((chonk_model_t *)ctx, n_acc, draft_ids, NULL);
+static int mbe_mtp_commit(void *ctx, uint32_t slot, uint32_t n_acc,
+                          const int32_t *draft_ids) {
+    return chonk_model_slot_mtp_commit((chonk_model_t *)ctx, slot, n_acc, draft_ids, NULL);
+}
+static int mbe_mtp_sync_after_batch(void *ctx, const uint32_t *slot_ids,
+                                    const int32_t *tokens, const uint8_t *sync_mask,
+                                    uint32_t B) {
+    return chonk_model_mtp_sync_after_batch((chonk_model_t *)ctx, slot_ids, tokens,
+                                            sync_mask, B);
+}
+static int mbe_get_mtp_ckpt(void *ctx, uint32_t slot, uint32_t *out_ppages,
+                            uint32_t max_pages, uint32_t *out_n_full,
+                            float *out_pending_h) {
+    return chonk_model_slot_get_mtp_ckpt((const chonk_model_t *)ctx, slot, out_ppages,
+                                         max_pages, out_n_full, out_pending_h);
+}
+static int mbe_attach_mtp_ckpt(void *ctx, uint32_t slot, const uint32_t *ppages,
+                               uint32_t n_pages, const float *pending_h) {
+    return chonk_model_slot_attach_mtp_ckpt((chonk_model_t *)ctx, slot, ppages,
+                                            n_pages, pending_h);
 }
 
 /* ------------------------------------------------------------------ */
@@ -239,7 +263,18 @@ static bool req_is_stop_token(const sched_req_item_t *r, int32_t tok, int32_t eo
     return false;
 }
 
-static void ckpt_free_entry(ram_ckpt_t *c) {
+static void ckpt_free_entry(chonk_sched_t *s, ram_ckpt_t *c) {
+    if (c->mtp_ppages && s && s->be.mtp_kv_pool) {
+        chonk_kv_pool_t *mkvp = s->be.mtp_kv_pool(s->be.ctx);
+        if (mkvp) {
+            for (uint32_t p = 0; p < c->n_pages; p++) {
+                chonk_kv_pool_release(mkvp, c->mtp_ppages[p]);
+            }
+            (void)chonk_kv_pool_shrink_idle_slabs(mkvp);
+        }
+    }
+    free(c->mtp_ppages);
+    free(c->mtp_pending_h);
     free(c->tokens);
     free(c->gdp_buf);
     free(c->kv_buf);
@@ -273,7 +308,7 @@ static void ckpt_evict_by_id(chonk_sched_t *s, uint64_t id, bool spill) {
     for (uint32_t i = 0; i < s->ckpt_count; i++) {
         if (s->ckpts[i].id == id) {
             if (spill) ckpt_spill_to_shelf(s, &s->ckpts[i]);
-            ckpt_free_entry(&s->ckpts[i]);
+            ckpt_free_entry(s, &s->ckpts[i]);
             if (i + 1u < s->ckpt_count) {
                 s->ckpts[i] = s->ckpts[s->ckpt_count - 1u];
             }
@@ -335,7 +370,7 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
             if (s->ckpts[i].lru_stamp < s->ckpts[oldest].lru_stamp) oldest = i;
         }
         ckpt_spill_to_shelf(s, &s->ckpts[oldest]);
-        ckpt_free_entry(&s->ckpts[oldest]);
+        ckpt_free_entry(s, &s->ckpts[oldest]);
         if (oldest + 1u < s->ckpt_count) {
             s->ckpts[oldest] = s->ckpts[s->ckpt_count - 1u];
         }
@@ -353,7 +388,7 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
 
     if (!entry.tokens || !entry.gdp_buf ||
         s->be.export_gdp(s->be.ctx, sl->slot_id, entry.gdp_buf) != 0) {
-        ckpt_free_entry(&entry);
+        ckpt_free_entry(s, &entry);
         free(ppages); free(img_pages);
         return;
     }
@@ -362,6 +397,27 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
         if (s->be.export_kv(s->be.ctx, sl->slot_id, n_full, entry.kv_buf) != 0) {
             free(entry.kv_buf);
             entry.kv_buf = NULL;
+        }
+    }
+
+    /* Zero-copy CoW retention of Layer-40 MTP KV pages + pending_h so L1 prefix
+     * cache hits on Turn 2+ keep Native MTP active at full speed! */
+    if (r->mtp_synced && s->be.get_mtp_ckpt &&
+        s->be.mtp_kv_pool && s->be.mtp_h_dim > 0) {
+        chonk_kv_pool_t *mkvp = s->be.mtp_kv_pool(s->be.ctx);
+        uint32_t *mpp = (uint32_t *)malloc((size_t)n_full * sizeof(uint32_t));
+        float *mph = (float *)malloc((size_t)s->be.mtp_h_dim * sizeof(float));
+        uint32_t got_m = 0;
+        if (mkvp && mpp && mph &&
+            s->be.get_mtp_ckpt(s->be.ctx, sl->slot_id, mpp, n_full, &got_m, mph) == 0 &&
+            got_m == n_full) {
+            for (uint32_t p = 0; p < n_full; p++) {
+                chonk_kv_pool_retain(mkvp, mpp[p]);
+            }
+            entry.mtp_ppages    = mpp;
+            entry.mtp_pending_h = mph;
+        } else {
+            free(mpp); free(mph);
         }
     }
 
@@ -374,7 +430,7 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
         s->ckpt_count < s->ckpt_cap) {
         s->ckpts[s->ckpt_count++] = entry;
     } else {
-        ckpt_free_entry(&entry);
+        ckpt_free_entry(s, &entry);
     }
 
     free(ppages);
@@ -494,9 +550,11 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .eos_token       = eos_token,
         .n_slots         = chonk_model_n_slots(model),
         .has_mtp         = chonk_model_has_mtp(model),
+        .mtp_h_dim       = chonk_model_hparams(model)->n_embd,
         .gdp_state_bytes = chonk_model_gdp_state_size(model),
         .kv_page_bytes   = chonk_model_kv_page_bytes(model),
         .kv_pool         = mbe_kv_pool,
+        .mtp_kv_pool     = mbe_mtp_kv_pool,
         .slot_reset      = mbe_slot_reset,
         .slot_seq_pos    = mbe_slot_seq_pos,
         .slot_prefill       = mbe_slot_prefill,
@@ -509,10 +567,13 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .attach_pages    = mbe_attach_pages,
         .export_kv       = mbe_export_kv,
         .import_kv       = mbe_import_kv,
-        .mtp_prefill     = mbe_mtp_prefill,
-        .mtp_draft       = mbe_mtp_draft,
-        .mtp_verify      = mbe_mtp_verify,
-        .mtp_commit      = mbe_mtp_commit,
+        .mtp_prefill          = mbe_mtp_prefill,
+        .mtp_draft            = mbe_mtp_draft,
+        .mtp_verify           = mbe_mtp_verify,
+        .mtp_commit           = mbe_mtp_commit,
+        .mtp_sync_after_batch = mbe_mtp_sync_after_batch,
+        .get_mtp_ckpt         = mbe_get_mtp_ckpt,
+        .attach_mtp_ckpt      = mbe_attach_mtp_ckpt,
     };
     return chonk_sched_create_with_backend(&be, cfg);
 }
@@ -529,7 +590,7 @@ void chonk_sched_destroy(chonk_sched_t *s) {
     for (uint32_t i = 0; i < s->q_main_len; i++) req_item_free(s->q_main[i]);
     for (uint32_t i = 0; i < s->q_util_len; i++) req_item_free(s->q_util[i]);
     if (s->ckpts) {
-        for (uint32_t i = 0; i < s->ckpt_count; i++) ckpt_free_entry(&s->ckpts[i]);
+        for (uint32_t i = 0; i < s->ckpt_count; i++) ckpt_free_entry(s, &s->ckpts[i]);
         free(s->ckpts);
     }
     if (s->ptree) chonk_prefix_tree_destroy(s->ptree);
@@ -698,6 +759,15 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
                     r->cache_source      = CHONK_CACHE_L1_RAM;
                     s->stats.l1_ram_hits++;
                     restored = true;
+                    if (sl->lane == CHONK_LANE_MAIN &&
+                        ck->mtp_ppages && ck->mtp_pending_h &&
+                        ck->n_pages >= pm.best_ckpt_pages &&
+                        s->be.attach_mtp_ckpt &&
+                        s->be.attach_mtp_ckpt(s->be.ctx, sl->slot_id,
+                                              ck->mtp_ppages, pm.best_ckpt_pages,
+                                              ck->mtp_pending_h) == 0) {
+                        r->mtp_synced = true;
+                    }
                 }
             }
             chonk_prefix_match_free(&pm);
@@ -876,11 +946,10 @@ int chonk_sched_step(chonk_sched_t *s) {
     /* 1) Decode step FIRST (decode-priority + time-sliced bursts protect p99 ITL!). */
     if (n_dec > 0) {
         double t_dec0 = sched_now_ms();
-        /* Batch-adaptive MTP: active ONLY when B == 1 on slot 0 (main lane),
-         * MTP is enabled & synced, unconstrained (or grammar step handles below),
-         * and rolling acceptance EMA >= 0.30. */
+        /* Batch-adaptive MTP: active when B == 1 on ANY main slot (all slots 0..3
+         * carry per-slot Layer-40 KV & pending_h!), unconstrained, EMA >= 0.30. */
         sched_slot_t *sl0 = &s->slots[dec_slots[0]];
-        bool try_mtp = (n_dec == 1u && sl0->slot_id == 0u &&
+        bool try_mtp = (n_dec == 1u &&
                         sl0->lane == CHONK_LANE_MAIN &&
                         s->cfg.enable_mtp && s->be.has_mtp &&
                         sl0->req->mtp_synced && !sl0->req->mask_fn &&
@@ -895,12 +964,12 @@ int chonk_sched_step(chonk_sched_t *s) {
             int32_t draft[CHONK_MTP_MAX_K];
             int nd = 0;
             if (k_req > 0) {
-                nd = s->be.mtp_draft(s->be.ctx, r->next_input_tok, k_req,
+                nd = s->be.mtp_draft(s->be.ctx, sl0->slot_id, r->next_input_tok, k_req,
                                      r->sampler.temp, s->cfg.mtp_p_min, &r->mtp_rng,
                                      draft, r->sampler.temp > 0.0f ? s->draft_probs_buf : NULL);
                 if (nd < 0) { finish_slot(s, sl0, CHONK_FINISH_ERROR); return 1; }
             }
-            if (s->be.mtp_verify(s->be.ctx, r->next_input_tok, draft, (uint32_t)nd,
+            if (s->be.mtp_verify(s->be.ctx, sl0->slot_id, r->next_input_tok, draft, (uint32_t)nd,
                                  s->logits_buf) != 0) {
                 finish_slot(s, sl0, CHONK_FINISH_ERROR);
                 return 1;
@@ -928,7 +997,7 @@ int chonk_sched_step(chonk_sched_t *s) {
             if ((int)n_acc == nd) {
                 bonus = sample_for_req(s, r, s->logits_buf + (size_t)nd * V);
             }
-            if (s->be.mtp_commit(s->be.ctx, n_acc, draft) != 0) {
+            if (s->be.mtp_commit(s->be.ctx, sl0->slot_id, n_acc, draft) != 0) {
                 finish_slot(s, sl0, CHONK_FINISH_ERROR);
                 return 1;
             }
@@ -948,12 +1017,21 @@ int chonk_sched_step(chonk_sched_t *s) {
             }
         } else {
             /* Clean ragged multi-slot decode_batch (B = 1..5, includes 1-token
-             * non-speculative utility piggyback!). */
+             * non-speculative utility piggyback!). Keep Layer-40 MTP KV synced
+             * via <0.5 ms KV-only sync so MTP resumes immediately when B returns to 1! */
             int32_t in_toks[CHONK_MAX_SLOTS];
+            uint8_t sync_mask[CHONK_MAX_SLOTS];
+            bool any_sync = false;
             for (uint32_t b = 0; b < n_dec; b++) {
                 sched_slot_t *sl = &s->slots[dec_slots[b]];
                 in_toks[b] = sl->req->next_input_tok;
-                sl->req->mtp_synced = false; /* MTP KV not updated during B>=2 batch */
+                if (sl->req->mtp_synced && s->be.mtp_sync_after_batch) {
+                    sync_mask[b] = 1u;
+                    any_sync = true;
+                } else {
+                    sync_mask[b] = 0u;
+                    sl->req->mtp_synced = false;
+                }
             }
             /* Ensure KV pool has >= n_dec free pages if any slot crosses page boundary. */
             chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
@@ -965,6 +1043,14 @@ int chonk_sched_step(chonk_sched_t *s) {
                     finish_slot(s, &s->slots[dec_slots[b]], CHONK_FINISH_ERROR);
                 }
                 return 1;
+            }
+            if (any_sync) {
+                if (s->be.mtp_sync_after_batch(s->be.ctx, dec_slots, in_toks,
+                                               sync_mask, n_dec) != 0) {
+                    for (uint32_t b = 0; b < n_dec; b++) {
+                        if (sync_mask[b]) s->slots[dec_slots[b]].req->mtp_synced = false;
+                    }
+                }
             }
             s->stats.decode_batches++;
             const uint32_t V = s->be.vocab_size;
@@ -1056,10 +1142,9 @@ int chonk_sched_step(chonk_sched_t *s) {
                 chonk_prefix_evict_pages(s->ptree, need_p, on_ptree_evict_ckpt, s);
             }
 
-            /* If slot 0 starts from 0 with MTP enabled (no vision embd spans),
-             * keep Layer 40 KV synced incrementally across ALL prefill chunks so
-             * prompts > 512/1024 tokens also get full Native MTP K=2 decode! */
-            use_mtp_pf = (sl->slot_id == 0u && sl->lane == CHONK_LANE_MAIN &&
+            /* Keep Layer 40 KV synced incrementally across ALL main slots & prefill chunks
+             * (including L1 prefix cache hits where r->mtp_synced was restored!). */
+            use_mtp_pf = (sl->lane == CHONK_LANE_MAIN &&
                           s->cfg.enable_mtp && s->be.has_mtp && s->be.mtp_prefill &&
                           (r->prefill_done == 0 || r->mtp_synced) &&
                           r->n_image_spans == 0);
@@ -1097,7 +1182,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 }
             }
         } else if (use_mtp_pf) {
-            prc = s->be.mtp_prefill(s->be.ctx, r->tokens + r->prefill_done, chunk,
+            prc = s->be.mtp_prefill(s->be.ctx, sl->slot_id, r->tokens + r->prefill_done, chunk,
                                     is_last ? s->logits_buf : NULL);
             if (prc == 0) r->mtp_synced = true;
         } else if (r->n_image_spans == 0 || !s->be.slot_prefill_embd) {

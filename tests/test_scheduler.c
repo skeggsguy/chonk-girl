@@ -160,9 +160,9 @@ static int mb_import_kv(void *ctx, uint32_t s, uint32_t np, const void *in) {
     return 0;
 }
 
-/* Mock MTP hooks: predicts exact deterministic next token! */
-static int mb_mtp_prefill(void *ctx, const int32_t *toks, uint32_t n, float *out_lg) {
-    return mb_prefill(ctx, 0u, toks, n, true, out_lg);
+/* Mock MTP hooks: predicts exact deterministic next token on ANY slot! */
+static int mb_mtp_prefill(void *ctx, uint32_t slot, const int32_t *toks, uint32_t n, float *out_lg) {
+    return mb_prefill(ctx, slot, toks, n, true, out_lg);
 }
 
 static uint32_t g_slice_progress = 0;
@@ -179,11 +179,11 @@ static int mb_prefill_slice(void *ctx, uint32_t s, const int32_t *toks, uint32_t
     g_slice_progress = 0u;
     return mb_prefill(ctx, s, toks, n, compute_lg, out_lg);
 }
-static int mb_mtp_draft(void *ctx, int32_t id_last, uint32_t K, float temp,
+static int mb_mtp_draft(void *ctx, uint32_t slot, int32_t id_last, uint32_t K, float temp,
                         float p_min, uint64_t *rng, int32_t *out_ids, float *out_p) {
     (void)temp; (void)p_min; (void)rng; (void)out_p;
     mock_be_t *m = (mock_be_t *)ctx;
-    uint32_t h = hash_step(m->gdp_hash[0], id_last);
+    uint32_t h = hash_step(m->gdp_hash[slot], id_last);
     for (uint32_t k = 0; k < K; k++) {
         int32_t pred = (int32_t)(10u + (h % 40u));
         out_ids[k] = pred;
@@ -191,11 +191,11 @@ static int mb_mtp_draft(void *ctx, int32_t id_last, uint32_t K, float temp,
     }
     return (int)K;
 }
-static int mb_mtp_verify(void *ctx, int32_t id_last, const int32_t *d, uint32_t nd, float *out_lg) {
+static int mb_mtp_verify(void *ctx, uint32_t slot, int32_t id_last, const int32_t *d, uint32_t nd, float *out_lg) {
     mock_be_t *m = (mock_be_t *)ctx;
-    m->mtp_verify_pos0 = m->seq_pos[0];
+    m->mtp_verify_pos0 = m->seq_pos[slot];
     m->mtp_verify_nd   = nd;
-    uint32_t h = m->gdp_hash[0];
+    uint32_t h = m->gdp_hash[slot];
     for (uint32_t i = 0; i <= nd; i++) {
         int32_t tok = (i == 0) ? id_last : d[i - 1];
         h = hash_step(h, tok);
@@ -204,12 +204,17 @@ static int mb_mtp_verify(void *ctx, int32_t id_last, const int32_t *d, uint32_t 
     }
     return 0;
 }
-static int mb_mtp_commit(void *ctx, uint32_t n_acc, const int32_t *d) {
+static int mb_mtp_commit(void *ctx, uint32_t slot, uint32_t n_acc, const int32_t *d) {
     (void)d;
     mock_be_t *m = (mock_be_t *)ctx;
-    m->gdp_hash[0] = m->mtp_verify_hashes[n_acc];
-    m->seq_pos[0]  = m->mtp_verify_pos0 + n_acc + 1u;
-    return mb_ensure_pages(m, 0u, m->seq_pos[0]);
+    m->gdp_hash[slot] = m->mtp_verify_hashes[n_acc];
+    m->seq_pos[slot]  = m->mtp_verify_pos0 + n_acc + 1u;
+    return mb_ensure_pages(m, slot, m->seq_pos[slot]);
+}
+static int mb_mtp_sync_after_batch(void *ctx, const uint32_t *sids, const int32_t *toks,
+                                   const uint8_t *mask, uint32_t B) {
+    (void)ctx; (void)sids; (void)toks; (void)mask; (void)B;
+    return 0;
 }
 
 static void init_mock(mock_be_t *m, chonk_sched_backend_t *be, uint32_t n_slots, bool has_mtp) {
@@ -243,7 +248,8 @@ static void init_mock(mock_be_t *m, chonk_sched_backend_t *be, uint32_t n_slots,
         .mtp_prefill     = has_mtp ? mb_mtp_prefill : NULL,
         .mtp_draft       = has_mtp ? mb_mtp_draft : NULL,
         .mtp_verify      = has_mtp ? mb_mtp_verify : NULL,
-        .mtp_commit      = has_mtp ? mb_mtp_commit : NULL,
+        .mtp_commit           = has_mtp ? mb_mtp_commit : NULL,
+        .mtp_sync_after_batch = has_mtp ? mb_mtp_sync_after_batch : NULL,
     };
 }
 
