@@ -1,0 +1,466 @@
+#include "chonk_metal.h"
+#include "chonk_ops.h"
+#include "chonk_types.h"
+
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint32_t rng_state = 0x12345678u;
+static float frand(void) {
+    uint32_t x = rng_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    rng_state = x;
+    return ((float)(x & 0xFFFFu) / 32768.0f) - 1.0f;
+}
+
+static uint16_t f32_to_f16(float f) {
+    __fp16 h = (__fp16)f;
+    uint16_t bits;
+    memcpy(&bits, &h, 2);
+    return bits;
+}
+
+static void quant_q8(const float *src, chonk_block_q8_0 *dst, size_t n) {
+    assert(n % 32 == 0);
+    for (size_t b = 0; b < n / 32; b++) {
+        float amax = 0.0f;
+        for (size_t i = 0; i < 32; i++) {
+            float a = fabsf(src[b * 32 + i]);
+            if (a > amax) amax = a;
+        }
+        uint16_t dh = f32_to_f16(amax / 127.0f);
+        float d = chonk_fp16_to_f32(dh);
+        float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        dst[b].d = dh;
+        for (size_t i = 0; i < 32; i++) {
+            int q = (int)lrintf(src[b * 32 + i] * id);
+            if (q < -127) q = -127;
+            if (q > 127) q = 127;
+            dst[b].qs[i] = (int8_t)q;
+        }
+    }
+}
+
+static void make_mxfp4(chonk_block_mxfp4 *dst, size_t n_blocks) {
+    for (size_t b = 0; b < n_blocks; b++) {
+        dst[b].e = (uint8_t)(120 + (b % 5)); /* scales 2^-8 .. 2^-4 -> realistic O(1) outputs */
+        for (size_t j = 0; j < 16; j++) {
+            uint8_t lo = (uint8_t)((b * 7 + j * 3) & 0x0Fu);
+            uint8_t hi = (uint8_t)((b * 11 + j * 5 + 1) & 0x0Fu);
+            dst[b].qs[j] = (uint8_t)(lo | (hi << 4));
+        }
+    }
+}
+
+static float max_diff(const float *a, const float *b, size_t n) {
+    float md = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        assert(isfinite(a[i]) && isfinite(b[i]));
+        float d = fabsf(a[i] - b[i]);
+        if (d > md) md = d;
+    }
+    return md;
+}
+
+static chonk_metal_buf_arg_t arg(chonk_metal_buffer *b) {
+    chonk_metal_buf_arg_t r = { b, 0 };
+    return r;
+}
+
+static void test_basic_and_hc(chonk_metal_ctx *ctx, chonk_ops_ctx *ops) {
+    const uint32_t T = 5, D = 96;
+    chonk_metal_buffer *b_ids  = chonk_buf_new(ctx, T * sizeof(int32_t));
+    chonk_metal_buffer *b_emb  = chonk_buf_new(ctx, 16 * (D / 32) * sizeof(chonk_block_q8_0));
+    chonk_metal_buffer *b_x    = chonk_buf_new(ctx, T * D * sizeof(float));
+    chonk_metal_buffer *b_st   = chonk_buf_new(ctx, T * 3 * D * sizeof(float));
+    chonk_metal_buffer *b_wr   = chonk_buf_new(ctx, 3 * sizeof(float));
+    chonk_metal_buffer *b_ww   = chonk_buf_new(ctx, 3 * sizeof(float));
+    chonk_metal_buffer *b_mix  = chonk_buf_new(ctx, 9 * sizeof(float));
+    chonk_metal_buffer *b_nw   = chonk_buf_new(ctx, D * sizeof(float));
+    chonk_metal_buffer *b_nb   = chonk_buf_new(ctx, D * sizeof(float));
+    chonk_metal_buffer *b_out  = chonk_buf_new(ctx, T * D * sizeof(float));
+    chonk_metal_buffer *b_ln   = chonk_buf_new(ctx, T * D * sizeof(float));
+    chonk_metal_buffer *b_act  = chonk_buf_new(ctx, T * D * sizeof(float));
+
+    int32_t *ids = (int32_t *)chonk_buf_ptr(b_ids);
+    for (uint32_t t = 0; t < T; t++) ids[t] = (int32_t)(t * 3);
+    float raw_emb[16 * 96];
+    for (size_t i = 0; i < 16 * 96; i++) raw_emb[i] = frand() * 2.0f;
+    quant_q8(raw_emb, (chonk_block_q8_0 *)chonk_buf_ptr(b_emb), 16 * 96);
+
+    float *wr = (float *)chonk_buf_ptr(b_wr);
+    float *ww = (float *)chonk_buf_ptr(b_ww);
+    float *mix = (float *)chonk_buf_ptr(b_mix);
+    float *nw = (float *)chonk_buf_ptr(b_nw);
+    float *nb = (float *)chonk_buf_ptr(b_nb);
+    wr[0] = 0.5f; wr[1] = 0.3f; wr[2] = 0.2f;
+    ww[0] = 0.4f; ww[1] = -0.2f; ww[2] = 0.7f;
+    for (int i = 0; i < 9; i++) mix[i] = (i % 4 == 0) ? 0.9f : 0.05f;
+    for (uint32_t i = 0; i < D; i++) { nw[i] = 1.0f + 0.1f * frand(); nb[i] = 0.2f * frand(); }
+
+    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(ctx, false);
+    assert(chonk_ops_embed_q8_0(ops, cmd, arg(b_ids), arg(b_emb), arg(b_x), T, D));
+    assert(chonk_ops_hc_init(ops, cmd, arg(b_x), arg(b_st), T, D));
+    assert(chonk_ops_hc_read_rmsnorm(ops, cmd, arg(b_st), arg(b_wr), arg(b_nw), arg(b_out), T, D, 1e-5f));
+    assert(chonk_ops_layernorm(ops, cmd, arg(b_x), arg(b_nw), arg(b_nb), arg(b_ln), T, D, 1e-6f));
+    assert(chonk_ops_relu_sqr_clamp(ops, cmd, arg(b_out), arg(b_act), T * D, 16.0f));
+    assert(chonk_ops_hc_write_mix(ops, cmd, arg(b_st), arg(b_mix), arg(b_ww), arg(b_act), T, D));
+    assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+    chonk_metal_cmd_free(cmd);
+
+    /* CPU ref check for embed, layernorm, hc_read_rmsnorm, relu_sqr_clamp */
+    float x_ref[5 * 96], ln_ref[5 * 96], out_ref[5 * 96], act_ref[5 * 96];
+    const chonk_block_q8_0 *eb = (const chonk_block_q8_0 *)chonk_buf_ptr(b_emb);
+    for (uint32_t t = 0; t < T; t++) {
+        chonk_dequant_q8_0(eb + (size_t)ids[t] * (D / 32), x_ref + t * D, D);
+        float sum = 0.0f, ss = 0.0f;
+        for (uint32_t d = 0; d < D; d++) { sum += x_ref[t * D + d]; ss += x_ref[t * D + d] * x_ref[t * D + d]; }
+        float mean = sum / (float)D, var = 0.0f;
+        for (uint32_t d = 0; d < D; d++) { float z = x_ref[t * D + d] - mean; var += z * z; }
+        float inv_std = 1.0f / sqrtf(var / (float)D + 1e-6f);
+        float rms = 1.0f / sqrtf(ss / (float)D + 1e-5f);
+        for (uint32_t d = 0; d < D; d++) {
+            ln_ref[t * D + d] = (x_ref[t * D + d] - mean) * inv_std * nw[d] + nb[d];
+            out_ref[t * D + d] = x_ref[t * D + d] * rms * nw[d];
+            float r = 16.0f * tanhf(out_ref[t * D + d] / 16.0f);
+            if (r < 0.0f) r = 0.0f;
+            act_ref[t * D + d] = r * r;
+        }
+    }
+    float d_emb = max_diff((const float *)chonk_buf_ptr(b_x), x_ref, T * D);
+    float d_ln  = max_diff((const float *)chonk_buf_ptr(b_ln), ln_ref, T * D);
+    float d_hc  = max_diff((const float *)chonk_buf_ptr(b_out), out_ref, T * D);
+    float d_act = max_diff((const float *)chonk_buf_ptr(b_act), act_ref, T * D);
+    printf("  basic+hc: emb=%.2e ln=%.2e hc_rms=%.2e relu_sqr=%.2e\n", d_emb, d_ln, d_hc, d_act);
+    assert(d_emb < 1e-6f && d_ln < 1e-5f && d_hc < 1e-5f && d_act < 1e-5f);
+
+    chonk_buf_free(b_ids); chonk_buf_free(b_emb); chonk_buf_free(b_x);
+    chonk_buf_free(b_st); chonk_buf_free(b_wr); chonk_buf_free(b_ww);
+    chonk_buf_free(b_mix); chonk_buf_free(b_nw); chonk_buf_free(b_nb);
+    chonk_buf_free(b_out); chonk_buf_free(b_ln); chonk_buf_free(b_act);
+}
+
+static void test_moe(chonk_metal_ctx *ctx, chonk_ops_ctx *ops) {
+    const uint32_t T = 3, E = 32, K = 4, D_lat = 64, D_ff = 128;
+    const uint32_t up_bytes = D_ff * (D_lat / 32) * 17u;
+    const uint32_t dn_bytes = D_lat * (D_ff / 32) * 17u;
+    const uint32_t exp_bytes = up_bytes + dn_bytes;
+
+    chonk_metal_buffer *b_log  = chonk_buf_new(ctx, T * E * sizeof(float));
+    chonk_metal_buffer *b_bias = chonk_buf_new(ctx, E * sizeof(float));
+    chonk_metal_buffer *b_ids  = chonk_buf_new(ctx, T * K * sizeof(int32_t));
+    chonk_metal_buffer *b_w    = chonk_buf_new(ctx, T * K * sizeof(float));
+    chonk_metal_buffer *b_x    = chonk_buf_new(ctx, T * D_lat * sizeof(float));
+    chonk_metal_buffer *b_pool = chonk_buf_new(ctx, (size_t)E * exp_bytes);
+    chonk_metal_buffer *b_offs = chonk_buf_new(ctx, E * sizeof(uint64_t));
+    chonk_metal_buffer *b_mid  = chonk_buf_new(ctx, T * K * D_ff * sizeof(float));
+    chonk_metal_buffer *b_out  = chonk_buf_new(ctx, T * D_lat * sizeof(float));
+
+    float *logits = (float *)chonk_buf_ptr(b_log);
+    float *bias   = (float *)chonk_buf_ptr(b_bias);
+    float *xlat   = (float *)chonk_buf_ptr(b_x);
+    uint64_t *offs = (uint64_t *)chonk_buf_ptr(b_offs);
+    uint8_t *pool = (uint8_t *)chonk_buf_ptr(b_pool);
+    for (uint32_t i = 0; i < T * E; i++) logits[i] = frand() * 2.0f;
+    for (uint32_t i = 0; i < E; i++) {
+        bias[i] = frand() * 0.2f;
+        offs[i] = (uint64_t)i * exp_bytes;
+        make_mxfp4((chonk_block_mxfp4 *)(pool + offs[i]), D_ff * (D_lat / 32));
+        make_mxfp4((chonk_block_mxfp4 *)(pool + offs[i] + up_bytes), D_lat * (D_ff / 32));
+    }
+    for (uint32_t i = 0; i < T * D_lat; i++) xlat[i] = frand() * 0.5f;
+
+    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(ctx, false);
+    assert(chonk_ops_moe_route(ops, cmd, arg(b_log), arg(b_bias), arg(b_ids), arg(b_w), T, E, K, 3.16f));
+    assert(chonk_ops_moe_mxfp4_up(ops, cmd, arg(b_x), arg(b_pool), arg(b_offs), arg(b_ids), arg(b_mid), T, K, D_lat, D_ff, 16.0f));
+    assert(chonk_ops_moe_mxfp4_down_acc(ops, cmd, arg(b_mid), arg(b_pool), arg(b_offs), arg(b_ids), arg(b_w), arg(b_out), T, K, D_lat, D_ff, up_bytes));
+    assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+    chonk_metal_cmd_free(cmd);
+
+    float out_ref[3 * 64];
+    const int32_t *g_ids = (const int32_t *)chonk_buf_ptr(b_ids);
+    const float   *g_w   = (const float *)chonk_buf_ptr(b_w);
+    for (uint32_t t = 0; t < T; t++) {
+        float probs[32], sel[32];
+        int used[32] = {0};
+        int32_t ref_ids[4];
+        float ref_w[4], wsum = 0.0f;
+        for (uint32_t e = 0; e < E; e++) {
+            probs[e] = 1.0f / (1.0f + expf(-logits[t * E + e]));
+            sel[e] = probs[e] + bias[e];
+        }
+        for (uint32_t j = 0; j < K; j++) {
+            int best = -1;
+            for (uint32_t e = 0; e < E; e++) {
+                if (used[e]) continue;
+                if (best < 0 || sel[e] > sel[best]) best = (int)e;
+            }
+            used[best] = 1;
+            ref_ids[j] = best;
+            ref_w[j] = probs[best];
+            wsum += probs[best];
+            assert(g_ids[t * K + j] == best);
+        }
+        if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+        for (uint32_t j = 0; j < K; j++) {
+            ref_w[j] = (ref_w[j] / wsum) * 3.16f;
+            assert(fabsf(g_w[t * K + j] - ref_w[j]) < 1e-5f);
+        }
+        for (uint32_t d = 0; d < D_lat; d++) out_ref[t * D_lat + d] = 0.0f;
+        for (uint32_t j = 0; j < K; j++) {
+            uint64_t base = offs[ref_ids[j]];
+            float mid[128], wrow[128];
+            for (uint32_t f = 0; f < D_ff; f++) {
+                chonk_dequant_mxfp4(pool + base + f * (D_lat / 32) * 17u, wrow, D_lat);
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < D_lat; d++) dot += xlat[t * D_lat + d] * wrow[d];
+                float r = 16.0f * tanhf(dot / 16.0f);
+                if (r < 0.0f) r = 0.0f;
+                mid[f] = r * r;
+            }
+            for (uint32_t d = 0; d < D_lat; d++) {
+                chonk_dequant_mxfp4(pool + base + up_bytes + d * (D_ff / 32) * 17u, wrow, D_ff);
+                float dot = 0.0f;
+                for (uint32_t f = 0; f < D_ff; f++) dot += mid[f] * wrow[f];
+                out_ref[t * D_lat + d] += ref_w[j] * dot;
+            }
+        }
+    }
+    float dm = max_diff((const float *)chonk_buf_ptr(b_out), out_ref, T * D_lat);
+    printf("  moe (route+up+down_acc): max_abs_diff=%.2e\n", dm);
+    assert(dm < 1e-4f);
+
+    chonk_buf_free(b_log); chonk_buf_free(b_bias); chonk_buf_free(b_ids);
+    chonk_buf_free(b_w); chonk_buf_free(b_x); chonk_buf_free(b_pool);
+    chonk_buf_free(b_offs); chonk_buf_free(b_mid); chonk_buf_free(b_out);
+}
+
+static void test_gdp(chonk_metal_ctx *ctx, chonk_ops_ctx *ops) {
+    const uint32_t T = 3, H = 4, D = 128, V = 64, R = 3;
+    const uint32_t C = H * (D + R * (D + V));
+    chonk_metal_buffer *b_q = chonk_buf_new(ctx, T * H * D * sizeof(float));
+    chonk_metal_buffer *b_k = chonk_buf_new(ctx, T * H * D * R * sizeof(float));
+    chonk_metal_buffer *b_v = chonk_buf_new(ctx, T * H * V * R * sizeof(float));
+    chonk_metal_buffer *b_cs = chonk_buf_new(ctx, 3 * C * sizeof(float));
+    chonk_metal_buffer *b_cw = chonk_buf_new(ctx, C * 4 * sizeof(float));
+    chonk_metal_buffer *b_mx = chonk_buf_new(ctx, T * C * sizeof(float));
+    chonk_metal_buffer *b_al = chonk_buf_new(ctx, T * H * sizeof(float));
+    chonk_metal_buffer *b_be = chonk_buf_new(ctx, T * H * R * sizeof(float));
+    chonk_metal_buffer *b_ga = chonk_buf_new(ctx, T * H * V * sizeof(float));
+    chonk_metal_buffer *b_sa = chonk_buf_new(ctx, H * sizeof(float));
+    chonk_metal_buffer *b_dt = chonk_buf_new(ctx, H * sizeof(float));
+    chonk_metal_buffer *b_sn = chonk_buf_new(ctx, H * V * sizeof(float));
+    chonk_metal_buffer *b_st = chonk_buf_new(ctx, H * V * D * sizeof(float));
+    chonk_metal_buffer *b_out = chonk_buf_new(ctx, T * H * V * sizeof(float));
+
+    memset(chonk_buf_ptr(b_cs), 0, 3 * C * sizeof(float));
+    memset(chonk_buf_ptr(b_st), 0, H * V * D * sizeof(float));
+    float *q = (float *)chonk_buf_ptr(b_q), *k = (float *)chonk_buf_ptr(b_k), *v = (float *)chonk_buf_ptr(b_v);
+    float *cw = (float *)chonk_buf_ptr(b_cw), *al = (float *)chonk_buf_ptr(b_al), *be = (float *)chonk_buf_ptr(b_be);
+    float *ga = (float *)chonk_buf_ptr(b_ga), *sa = (float *)chonk_buf_ptr(b_sa), *dt = (float *)chonk_buf_ptr(b_dt), *sn = (float *)chonk_buf_ptr(b_sn);
+    for (uint32_t i = 0; i < T * H * D; i++) q[i] = frand() * 0.5f;
+    for (uint32_t i = 0; i < T * H * D * R; i++) k[i] = frand() * 0.5f;
+    for (uint32_t i = 0; i < T * H * V * R; i++) v[i] = frand() * 0.5f;
+    for (uint32_t i = 0; i < C * 4; i++) cw[i] = frand() * 0.5f;
+    for (uint32_t i = 0; i < T * H; i++) al[i] = frand();
+    for (uint32_t i = 0; i < T * H * R; i++) be[i] = frand();
+    for (uint32_t i = 0; i < T * H * V; i++) ga[i] = frand();
+    for (uint32_t i = 0; i < H; i++) { sa[i] = -0.3f - 0.1f * (float)i; dt[i] = 0.2f * frand(); }
+    for (uint32_t i = 0; i < H * V; i++) sn[i] = 1.0f + 0.1f * frand();
+
+    chonk_metal_cmd *cmd = chonk_metal_cmd_begin(ctx, false);
+    assert(chonk_ops_gdp_conv1d_silu(ops, cmd, arg(b_q), arg(b_k), arg(b_v), arg(b_cs), arg(b_cw), arg(b_mx), T, H, D, V, R));
+    assert(chonk_ops_gdp_step(ops, cmd, arg(b_mx), arg(b_al), arg(b_be), arg(b_ga), arg(b_sa), arg(b_dt), arg(b_sn), arg(b_st), arg(b_out), T, H, D, V, R, 1e-5f));
+    assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+    chonk_metal_cmd_free(cmd);
+
+    /* CPU reference */
+    float *cs_ref = (float *)calloc(3 * C, sizeof(float));
+    float *mx_ref = (float *)calloc(T * C, sizeof(float));
+    float *st_ref = (float *)calloc(H * V * D, sizeof(float));
+    float *out_ref = (float *)calloc(T * H * V, sizeof(float));
+    uint32_t qsz = H * D, ksz = H * D * R, vsz = H * V * R;
+    for (uint32_t c = 0; c < C; c++) {
+        float w0 = 0, w1 = 0, w2 = 0;
+        for (uint32_t t = 0; t < T; t++) {
+            float xt = (c < qsz) ? q[t * qsz + c] : (c < qsz + ksz ? k[t * ksz + (c - qsz)] : v[t * vsz + (c - qsz - ksz)]);
+            float acc = cw[c * 4] * w0 + cw[c * 4 + 1] * w1 + cw[c * 4 + 2] * w2 + cw[c * 4 + 3] * xt;
+            mx_ref[t * C + c] = acc / (1.0f + expf(-acc));
+            w0 = w1; w1 = w2; w2 = xt;
+        }
+        cs_ref[c] = w0; cs_ref[C + c] = w1; cs_ref[2 * C + c] = w2;
+    }
+    for (uint32_t h = 0; h < H; h++) {
+        float *S = st_ref + h * V * D;
+        for (uint32_t t = 0; t < T; t++) {
+            const float *qr = mx_ref + t * C + h * D;
+            float qss = 0; for (uint32_t i = 0; i < D; i++) qss += qr[i] * qr[i];
+            float qsc = 1.0f / sqrtf(qss > 1e-6f ? qss : 1e-6f);
+            float z = al[t * H + h] + dt[h];
+            float g = (z > 20.0f ? z : logf(1.0f + expf(z))) * sa[h];
+            float eg = expf(g);
+            float y[64];
+            for (uint32_t r = 0; r < R; r++) {
+                const float *kr = mx_ref + t * C + qsz + (r * H + h) * D;
+                const float *vr = mx_ref + t * C + qsz + ksz + (r * H + h) * V;
+                float kss = 0; for (uint32_t i = 0; i < D; i++) kss += kr[i] * kr[i];
+                float ksc = 1.0f / sqrtf(kss > 1e-6f ? kss : 1e-6f);
+                float beta = 1.0f / (1.0f + expf(-be[t * H * R + r * H + h]));
+                for (uint32_t j = 0; j < V; j++) {
+                    if (r == 0) for (uint32_t i = 0; i < D; i++) S[j * D + i] *= eg;
+                    float pred = 0; for (uint32_t i = 0; i < D; i++) pred += S[j * D + i] * (ksc * kr[i]);
+                    float dl = (vr[j] - pred) * beta;
+                    for (uint32_t i = 0; i < D; i++) S[j * D + i] += dl * (ksc * kr[i]);
+                    if (r == R - 1) {
+                        float yd = 0; for (uint32_t i = 0; i < D; i++) yd += S[j * D + i] * (qsc * qr[i]);
+                        y[j] = yd / sqrtf((float)D);
+                    }
+                }
+            }
+            float yss = 0;
+            for (uint32_t j = 0; j < V; j++) {
+                float gv = ga[t * H * V + h * V + j];
+                y[j] *= gv / (1.0f + expf(-gv));
+                yss += y[j] * y[j];
+            }
+            float rms = 1.0f / sqrtf(yss / (float)V + 1e-5f);
+            for (uint32_t j = 0; j < V; j++) out_ref[t * H * V + h * V + j] = y[j] * rms * sn[h * V + j];
+        }
+    }
+    float dg = max_diff((const float *)chonk_buf_ptr(b_out), out_ref, T * H * V);
+    float ds = max_diff((const float *)chonk_buf_ptr(b_st), st_ref, H * V * D);
+    printf("  gdp (conv1d+3-step delta): out=%.2e state=%.2e\n", dg, ds);
+    assert(dg < 1e-4f && ds < 1e-4f);
+
+    free(cs_ref); free(mx_ref); free(st_ref); free(out_ref);
+    chonk_buf_free(b_q); chonk_buf_free(b_k); chonk_buf_free(b_v);
+    chonk_buf_free(b_cs); chonk_buf_free(b_cw); chonk_buf_free(b_mx);
+    chonk_buf_free(b_al); chonk_buf_free(b_be); chonk_buf_free(b_ga);
+    chonk_buf_free(b_sa); chonk_buf_free(b_dt); chonk_buf_free(b_sn);
+    chonk_buf_free(b_st); chonk_buf_free(b_out);
+}
+
+static void test_mqa_and_indexer(chonk_metal_ctx *ctx, chonk_ops_ctx *ops) {
+    const uint32_t N_KV = 48, T = 4, POS0 = 44, H_Q = 16, D_KV = 256, H_IDX = 4, D_IDX = 128, TOPK = 16;
+    chonk_metal_buffer *b_k    = chonk_buf_new(ctx, N_KV * D_KV * sizeof(float));
+    chonk_metal_buffer *b_v    = chonk_buf_new(ctx, N_KV * D_KV * sizeof(float));
+    chonk_metal_buffer *b_ki   = chonk_buf_new(ctx, N_KV * D_IDX * sizeof(float));
+    chonk_metal_buffer *b_kvk  = chonk_buf_new(ctx, N_KV * (D_KV / 32) * sizeof(chonk_block_q8_0));
+    chonk_metal_buffer *b_kvv  = chonk_buf_new(ctx, N_KV * (D_KV / 32) * sizeof(chonk_block_q8_0));
+    chonk_metal_buffer *b_kvi  = chonk_buf_new(ctx, N_KV * (D_IDX / 32) * sizeof(chonk_block_q8_0));
+    chonk_metal_buffer *b_q    = chonk_buf_new(ctx, T * H_Q * D_KV * sizeof(float));
+    chonk_metal_buffer *b_qi   = chonk_buf_new(ctx, T * H_IDX * D_IDX * sizeof(float));
+    chonk_metal_buffer *b_wi   = chonk_buf_new(ctx, T * H_IDX * sizeof(float));
+    chonk_metal_buffer *b_sc   = chonk_buf_new(ctx, T * N_KV * sizeof(float));
+    chonk_metal_buffer *b_tk   = chonk_buf_new(ctx, T * TOPK * sizeof(int32_t));
+    chonk_metal_buffer *b_out1 = chonk_buf_new(ctx, T * H_Q * D_KV * sizeof(float));
+    chonk_metal_buffer *b_out2 = chonk_buf_new(ctx, T * H_Q * D_KV * sizeof(float));
+
+    float *kp = (float *)chonk_buf_ptr(b_k), *vp = (float *)chonk_buf_ptr(b_v), *kip = (float *)chonk_buf_ptr(b_ki);
+    float *qp = (float *)chonk_buf_ptr(b_q), *qip = (float *)chonk_buf_ptr(b_qi), *wip = (float *)chonk_buf_ptr(b_wi);
+    for (uint32_t i = 0; i < N_KV * D_KV; i++) { kp[i] = frand(); vp[i] = frand(); }
+    for (uint32_t i = 0; i < N_KV * D_IDX; i++) kip[i] = frand();
+    for (uint32_t i = 0; i < T * H_Q * D_KV; i++) qp[i] = frand();
+    for (uint32_t i = 0; i < T * H_IDX * D_IDX; i++) qip[i] = frand();
+    for (uint32_t i = 0; i < T * H_IDX; i++) wip[i] = 0.5f + 0.5f * frand();
+
+    /* Run twice and verify bit-identity (memcmp == 0) + CPU parity */
+    for (int run = 0; run < 2; run++) {
+        chonk_metal_cmd *cmd = chonk_metal_cmd_begin(ctx, false);
+        assert(chonk_ops_kv_store_q8(ops, cmd, arg(b_k), arg(b_v), arg(b_ki), arg(b_kvk), arg(b_kvv), arg(b_kvi), 0, N_KV, D_KV, D_IDX));
+        assert(chonk_ops_lightning_indexer(ops, cmd, arg(b_qi), arg(b_kvi), arg(b_wi), arg(b_sc), arg(b_tk), POS0, T, N_KV, H_IDX, D_IDX, TOPK));
+        assert(chonk_ops_mqa_attn(ops, cmd, arg(b_q), arg(b_kvk), arg(b_kvv), arg(b_tk), arg(run == 0 ? b_out1 : b_out2), POS0, T, N_KV, H_Q, D_KV, TOPK, 1u));
+        assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+        chonk_metal_cmd_free(cmd);
+    }
+    assert(memcmp(chonk_buf_ptr(b_out1), chonk_buf_ptr(b_out2), T * H_Q * D_KV * sizeof(float)) == 0);
+
+    /* CPU reference over the exact Q8_0 KV blocks */
+    const chonk_block_q8_0 *kvk = (const chonk_block_q8_0 *)chonk_buf_ptr(b_kvk);
+    const chonk_block_q8_0 *kvv = (const chonk_block_q8_0 *)chonk_buf_ptr(b_kvv);
+    const chonk_block_q8_0 *kvi = (const chonk_block_q8_0 *)chonk_buf_ptr(b_kvi);
+    const int32_t *gtk = (const int32_t *)chonk_buf_ptr(b_tk);
+    float *out_ref = (float *)calloc(T * H_Q * D_KV, sizeof(float));
+    float w_scale = 1.0f / sqrtf((float)(H_IDX * D_IDX));
+    for (uint32_t t = 0; t < T; t++) {
+        float sc[48];
+        int used[48] = {0};
+        for (uint32_t ik = 0; ik < N_KV; ik++) {
+            if (ik > POS0 + t) { sc[ik] = -INFINITY; continue; }
+            float kdec[128]; chonk_dequant_q8_0(kvi + ik * (D_IDX / 32), kdec, D_IDX);
+            float tot = 0.0f;
+            for (uint32_t h = 0; h < H_IDX; h++) {
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < D_IDX; d++) dot += qip[(t * H_IDX + h) * D_IDX + d] * kdec[d];
+                tot += (dot > 0.0f ? dot : 0.0f) * wip[t * H_IDX + h] * w_scale;
+            }
+            sc[ik] = tot;
+        }
+        /* Check GPU selected the exact top-TOPK set */
+        int in_ref[48] = {0};
+        for (uint32_t j = 0; j < TOPK; j++) {
+            int best = -1;
+            for (uint32_t ik = 0; ik <= POS0 + t; ik++) {
+                if (used[ik]) continue;
+                if (best < 0 || sc[ik] > sc[best]) best = (int)ik;
+            }
+            used[best] = 1;
+            in_ref[best] = 1;
+        }
+        for (uint32_t j = 0; j < TOPK; j++) {
+            int ik = gtk[t * TOPK + j];
+            assert(ik >= 0 && ik <= (int)(POS0 + t) && in_ref[ik] == 1);
+        }
+        /* Exact sparse attention reference */
+        for (uint32_t h = 0; h < H_Q; h++) {
+            float m = -INFINITY, l = 0.0f, o[256] = {0};
+            for (uint32_t j = 0; j < TOPK; j++) {
+                uint32_t ik = (uint32_t)gtk[t * TOPK + j];
+                float kd[256], vd[256];
+                chonk_dequant_q8_0(kvk + ik * (D_KV / 32), kd, D_KV);
+                chonk_dequant_q8_0(kvv + ik * (D_KV / 32), vd, D_KV);
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < D_KV; d++) dot += qp[(t * H_Q + h) * D_KV + d] * kd[d];
+                dot /= sqrtf((float)D_KV);
+                float mn = dot > m ? dot : m;
+                float a = (m == -INFINITY) ? 0.0f : expf(m - mn);
+                float b = expf(dot - mn);
+                l = l * a + b; m = mn;
+                for (uint32_t d = 0; d < D_KV; d++) o[d] = o[d] * a + b * vd[d];
+            }
+            for (uint32_t d = 0; d < D_KV; d++) out_ref[(t * H_Q + h) * D_KV + d] = o[d] / l;
+        }
+    }
+    float dmqa = max_diff((const float *)chonk_buf_ptr(b_out1), out_ref, T * H_Q * D_KV);
+    printf("  mqa+indexer (Q8 KV + sparse top-16/48, memcmp==0): max_abs_diff=%.2e\n", dmqa);
+    assert(dmqa < 1e-4f);
+
+    free(out_ref);
+    chonk_buf_free(b_k); chonk_buf_free(b_v); chonk_buf_free(b_ki);
+    chonk_buf_free(b_kvk); chonk_buf_free(b_kvv); chonk_buf_free(b_kvi);
+    chonk_buf_free(b_q); chonk_buf_free(b_qi); chonk_buf_free(b_wi);
+    chonk_buf_free(b_sc); chonk_buf_free(b_tk); chonk_buf_free(b_out1); chonk_buf_free(b_out2);
+}
+
+int main(void) {
+    chonk_metal_ctx *ctx = chonk_metal_init();
+    assert(ctx != NULL);
+    chonk_ops_ctx *ops = chonk_ops_init(ctx);
+    assert(ops != NULL);
+
+    printf("[test_ops] running all 20 NemoChonk Metal 4 ops vs CPU FP32 reference...\n");
+    test_basic_and_hc(ctx, ops);
+    test_moe(ctx, ops);
+    test_gdp(ctx, ops);
+    test_mqa_and_indexer(ctx, ops);
+    printf("test_ops: ALL 20 KERNELS PASSED\n");
+
+    chonk_ops_free(ops);
+    chonk_metal_free(ctx);
+    return 0;
+}

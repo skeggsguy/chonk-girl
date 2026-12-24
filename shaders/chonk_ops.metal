@@ -1,0 +1,1158 @@
+// chonk_ops.metal — chonky-girl Step 2 Chunk 1: basic NemoChonk kernels.
+//
+// Compiled at RUNTIME by src/chonk_ops.c via chonk_metal_lib_open with
+// languageVersion = (MTLLanguageVersion)(4u << 16). No offline xcrun metal.
+//
+// FP-contraction policy: ONE file-scope `#pragma clang fp contract(off)`
+// covers every kernel (same policy as chonk_smoke.metal); dot products use
+// explicit fma(). Reductions use DEDICATED threadgroup broadcast scalars —
+// a broadcast slot / partial array is never reused across barriers (see
+// references/determinism-and-races.md). All dispatches use TG (128, 1, 1),
+// i.e. exactly 4 simdgroups.
+
+#include <metal_stdlib>
+using namespace metal;
+
+#pragma clang fp contract(off)
+
+// ---------------------------------------------------------------------------
+// Host-mirrored argument structs (lock-step with src/chonk_ops.h).
+// ---------------------------------------------------------------------------
+
+struct chonk_args_td {
+    uint32_t T, D;
+    uint32_t _pad0, _pad1;
+};
+
+struct chonk_args_norm {
+    uint32_t T, D;
+    float    eps;
+    uint32_t _pad;
+};
+
+struct chonk_args_linear {
+    uint32_t T, N, K;
+    uint32_t _pad;
+};
+
+struct chonk_args_act {
+    uint32_t n;
+    uint32_t _pad0;
+    float    limit;
+    uint32_t _pad1;
+};
+
+struct chonk_args_n {
+    uint32_t n;
+    uint32_t _pad0, _pad1, _pad2;
+};
+
+struct chonk_args_moe_route {
+    uint32_t n_expert, k;
+    float    w_scale;
+    uint32_t _pad;
+};
+
+struct chonk_args_moe_up {
+    uint32_t k, D_lat, D_ff;
+    float    relu_clamp;
+};
+
+struct chonk_args_moe_down {
+    uint32_t k, D_lat, D_ff, up_bytes;
+};
+
+struct chonk_args_gdp {
+    uint32_t T, H, D, V, R;
+    float    rms_eps;
+};
+
+struct chonk_args_kv_store {
+    uint32_t pos0, T, D_kv, D_idx;
+};
+
+struct chonk_args_indexer {
+    uint32_t pos0, T, n_kv, H_idx;
+    uint32_t D_idx, topk;
+    float    w_scale;
+    uint32_t _pad;
+};
+
+struct chonk_args_mqa {
+    uint32_t pos0, T, n_kv, H_q;
+    uint32_t D_kv, topk, use_topk;
+    float    scale;
+};
+
+static_assert(sizeof(chonk_args_kv_store) == 16, "chonk_args_kv_store 16B");
+static_assert(sizeof(chonk_args_indexer) == 32, "chonk_args_indexer 32B");
+static_assert(sizeof(chonk_args_mqa) == 32, "chonk_args_mqa 32B");
+
+static_assert(sizeof(chonk_args_td) == 16,
+              "chonk_args_td must be 16 bytes (host/MSL layout lock)");
+static_assert(sizeof(chonk_args_norm) == 16,
+              "chonk_args_norm must be 16 bytes (host/MSL layout lock)");
+static_assert(sizeof(chonk_args_linear) == 16,
+              "chonk_args_linear must be 16 bytes (host/MSL layout lock)");
+static_assert(sizeof(chonk_args_act) == 16,
+              "chonk_args_act must be 16 bytes (host/MSL layout lock)");
+static_assert(sizeof(chonk_args_n) == 16,
+              "chonk_args_n must be 16 bytes (host/MSL layout lock)");
+static_assert(sizeof(chonk_args_gdp) == 24,
+              "chonk_args_gdp must be 24 bytes (host/MSL layout lock)");
+
+// Q8_0 block (mirror chonk_types.h byte-for-byte).
+typedef struct {
+    uint16_t d;      // float16 scale
+    int8_t   qs[32]; // 32 int8 quants
+} chonk_block_q8_0;
+
+static_assert(sizeof(chonk_block_q8_0) == 34,
+              "chonk_block_q8_0 must be 34 bytes");
+
+// MXFP4 block (mirror chonk_types.h byte-for-byte): 32 elements per 17 B.
+typedef struct {
+    uint8_t e;      // E8M0 shared exponent
+    uint8_t qs[16]; // 32 FP4 (E2M1) nibbles, 2 per byte
+} chonk_block_mxfp4;
+
+static_assert(sizeof(chonk_block_mxfp4) == 17,
+              "chonk_block_mxfp4 must be 17 bytes");
+
+// E2M1 values, doubled (ggml kvalues_fp4 / kvalues_mxfp4).
+constant int8_t kvalues_fp4[16] = {
+     0,  1,  2,  3,  4,  6,  8, 12,
+     0, -1, -2, -3, -4, -6, -8,-12,
+};
+
+// Bit-exact port of ggml_e8m0_to_fp32_half: 0.5 * 2^(x - 127).
+static inline float chonk_e8m0_to_f32_half(uint8_t x) {
+    uint32_t bits;
+    if (x < 2) {
+        bits = 0x00200000u << x;        // 2^-128, 2^-127
+    } else {
+        bits = (uint32_t)(x - 1) << 23; // 2^(x-128)
+    }
+    return as_type<float>(bits);
+}
+
+// Exact router sigmoid (spec formula; deliberately NOT metal's sigmoid()).
+static inline float chonk_sigmoid(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+// softplus (ggml_compute_softplus_f32): z > 20 ? z : log(1 + exp(z)).
+static inline float chonk_softplus(float z) {
+    return (z > 20.0f) ? z : log(1.0f + exp(z));
+}
+
+// silu (spec form x / (1 + exp(-x)); == x * sigmoid(x)).
+static inline float chonk_silu(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+// L2-norm scale. Nemochonk's build_gdn_l2_norm(x, eps) ==
+// ggml_scale(ggml_rms_norm(x, eps/n), 1/sqrt(n)) == x * rsqrt(ss + eps)
+// (the n cancels); ss = sum(x^2). NOT ggml_l2_norm's rsqrt(max(ss,eps^2)).
+static inline float chonk_l2_scale(float ss, float eps) {
+    return rsqrt(ss + eps);
+}
+
+// sum_s w_read[s] * s[s], fixed fma-chain order (matches CPU references).
+static inline float chonk_hc_sum(float s0, float s1, float s2,
+                                 float w0, float w1, float w2) {
+    float sum = w0 * s0;
+    sum = fma(w1, s1, sum);
+    sum = fma(w2, s2, sum);
+    return sum;
+}
+
+// ---------------------------------------------------------------------------
+// 1) chonk_ops_embed_q8_0 — out[t, :] = dequant(tok_embd_q8 row tok_ids[t]).
+//    Grid (ceil(D/128), T, 1). One thread per output element.
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_embed_q8_0(
+        device const int     *tok_ids [[buffer(0)]], // int32[T]
+        device const uint8_t *embd    [[buffer(1)]], // T' rows of (D/32) blocks
+        device float         *out     [[buffer(2)]], // [T, D] fp32
+        constant chonk_args_td &args  [[buffer(3)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint t = gid.y;
+    const uint d = gid.x;
+    if (t >= args.T || d >= args.D) return;
+
+    const uint nblk = args.D / 32u;
+    device const chonk_block_q8_0 *row =
+        (device const chonk_block_q8_0 *)
+            (embd + uint64_t(tok_ids[t]) * nblk * 34u);
+    const uint b = d / 32u;
+    const uint j = d % 32u;
+    const float scale = float(as_type<half>(row[b].d));
+    out[uint64_t(t) * args.D + d] = (float)row[b].qs[j] * scale;
+}
+
+// ---------------------------------------------------------------------------
+// 2) chonk_ops_rmsnorm — out[t, :] = x[t, :] * rsqrt(mean(x^2) + eps) * w.
+//    Grid (T, 1, 1). Deterministic: fixed strided order + explicit fma,
+//    fixed simd_sum tree, single-writer dedicated broadcast slot.
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_rmsnorm(
+        device const float       *x    [[buffer(0)]], // [T, D] fp32
+        device const float       *w    [[buffer(1)]], // [D] fp32
+        device float             *out  [[buffer(2)]], // [T, D] fp32
+        constant chonk_args_norm &args [[buffer(3)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= args.T) return; // uniform across the threadgroup: safe
+    device const float *xr   = x + uint64_t(tgid) * args.D;
+    device float       *orow = out + uint64_t(tgid) * args.D;
+
+    float acc = 0.0f;
+    for (uint i = tid; i < args.D; i += 128u) {
+        acc = fma(xr[i], xr[i], acc);
+    }
+    acc = simd_sum(acc);
+
+    threadgroup float partial[4];
+    if ((tid & 31u) == 0u) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float bcast_inv; // dedicated broadcast scalar (never reused)
+    if (tid == 0u) {
+        const float tot = partial[0] + partial[1] + partial[2] + partial[3];
+        bcast_inv = 1.0f / sqrt(tot / float(args.D) + args.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv = bcast_inv;
+    for (uint i = tid; i < args.D; i += 128u) {
+        orow[i] = xr[i] * inv * w[i]; // ((x * inv) * w), no contraction
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3) chonk_ops_layernorm — out[t, :] = (x - mean) * rsqrt(var + eps) * w + b.
+//    Grid (T, 1, 1). TWO reductions, each with its OWN partial array and
+//    its own dedicated broadcast scalar (bcast_mean / bcast_inv) — no slot
+//    is ever written while other threads may still be reading it.
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_layernorm(
+        device const float       *x    [[buffer(0)]], // [T, D] fp32
+        device const float       *w    [[buffer(1)]], // [D] fp32
+        device const float       *b    [[buffer(2)]], // [D] fp32 bias
+        device float             *out  [[buffer(3)]], // [T, D] fp32
+        constant chonk_args_norm &args [[buffer(4)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= args.T) return;
+    device const float *xr   = x + uint64_t(tgid) * args.D;
+    device float       *orow = out + uint64_t(tgid) * args.D;
+    const float Df = float(args.D);
+
+    // -- mean reduction (dedicated partial_mean / bcast_mean) --
+    float s = 0.0f;
+    for (uint i = tid; i < args.D; i += 128u) s += xr[i];
+    s = simd_sum(s);
+    threadgroup float partial_mean[4];
+    if ((tid & 31u) == 0u) partial_mean[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float bcast_mean; // dedicated broadcast scalar (never reused)
+    if (tid == 0u) {
+        bcast_mean = (partial_mean[0] + partial_mean[1] +
+                      partial_mean[2] + partial_mean[3]) / Df;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // -- variance reduction (dedicated partial_var / bcast_inv) --
+    const float mean = bcast_mean;
+    float acc = 0.0f;
+    for (uint i = tid; i < args.D; i += 128u) {
+        const float v = xr[i] - mean;
+        acc = fma(v, v, acc);
+    }
+    acc = simd_sum(acc);
+    threadgroup float partial_var[4];
+    if ((tid & 31u) == 0u) partial_var[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float bcast_inv; // dedicated broadcast scalar (never reused)
+    if (tid == 0u) {
+        const float tot = partial_var[0] + partial_var[1] +
+                          partial_var[2] + partial_var[3];
+        bcast_inv = 1.0f / sqrt(tot / Df + args.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv = bcast_inv;
+    for (uint i = tid; i < args.D; i += 128u) {
+        orow[i] = (xr[i] - mean) * inv * w[i] + b[i];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4) chonk_ops_hc_init — streams[t, s, d] = x[t, d] for s = 0..2.
+//    streams is [T, 3, D]. Grid (ceil(T*D/128), 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_hc_init(
+        device const float   *x       [[buffer(0)]], // [T, D] fp32
+        device float         *streams [[buffer(1)]], // [T, 3, D] fp32
+        constant chonk_args_td &args  [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.T * args.D) return;
+    const uint t    = gid / args.D;
+    const uint d    = gid % args.D;
+    const uint base = t * 3u * args.D + d;
+    const float v   = x[gid];
+    streams[base]               = v;
+    streams[base + args.D]      = v;
+    streams[base + 2u * args.D] = v;
+}
+
+// ---------------------------------------------------------------------------
+// 5) chonk_ops_hc_read_rmsnorm — sum[t, d] = sum_s w_read[s]*streams[t,s,d];
+//    out[t, :] = RMSNorm(sum[t, :]) * norm_w. Grid (T, 1, 1).
+//    The weighted sum is recomputed after the barrier (no scratch buffer),
+//    keeping the kernel race-free and deterministic. One dedicated partial
+//    array + broadcast scalar for the single reduction.
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_hc_read_rmsnorm(
+        device const float       *streams [[buffer(0)]], // [T, 3, D] fp32
+        device const float       *w_read  [[buffer(1)]], // [3] fp32
+        device const float       *norm_w  [[buffer(2)]], // [D] fp32
+        device float             *out     [[buffer(3)]], // [T, D] fp32
+        constant chonk_args_norm &args    [[buffer(4)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= args.T) return;
+    device const float *st   = streams + uint64_t(tgid) * 3u * args.D;
+    device float       *orow = out + uint64_t(tgid) * args.D;
+    const float w0 = w_read[0], w1 = w_read[1], w2 = w_read[2];
+
+    float acc = 0.0f;
+    for (uint d = tid; d < args.D; d += 128u) {
+        const float sum = chonk_hc_sum(st[d], st[args.D + d],
+                                       st[2u * args.D + d], w0, w1, w2);
+        acc = fma(sum, sum, acc);
+    }
+    acc = simd_sum(acc);
+
+    threadgroup float partial[4];
+    if ((tid & 31u) == 0u) partial[sg] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float bcast_inv; // dedicated broadcast scalar (never reused)
+    if (tid == 0u) {
+        const float tot = partial[0] + partial[1] + partial[2] + partial[3];
+        bcast_inv = 1.0f / sqrt(tot / float(args.D) + args.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv = bcast_inv;
+    for (uint d = tid; d < args.D; d += 128u) {
+        const float sum = chonk_hc_sum(st[d], st[args.D + d],
+                                       st[2u * args.D + d], w0, w1, w2);
+        orow[d] = sum * inv * norm_w[d]; // ((sum * inv) * w), no contraction
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6) chonk_ops_hc_write_mix — in-place per (t, d):
+//    new[i] = sum_j mix[i*3+j]*s[j] + w_write[i]*upd[t, d].
+//    All three old stream values are read into registers before any is
+//    written, so the in-place update is race-free. Grid (ceil(T*D/128), 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_hc_write_mix(
+        device float         *streams [[buffer(0)]], // [T, 3, D] in/out
+        device const float   *mix     [[buffer(1)]], // [3, 3] row-major
+        device const float   *w_write [[buffer(2)]], // [3]
+        device const float   *upd     [[buffer(3)]], // [T, D]
+        constant chonk_args_td &args  [[buffer(4)]],
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.T * args.D) return;
+    const uint t    = gid / args.D;
+    const uint d    = gid % args.D;
+    const uint base = t * 3u * args.D + d;
+
+    const float s0 = streams[base];
+    const float s1 = streams[base + args.D];
+    const float s2 = streams[base + 2u * args.D];
+    const float u  = upd[gid];
+
+    float n0 = mix[0] * s0;
+    n0 = fma(mix[1], s1, n0);
+    n0 = fma(mix[2], s2, n0);
+    n0 = fma(w_write[0], u, n0);
+
+    float n1 = mix[3] * s0;
+    n1 = fma(mix[4], s1, n1);
+    n1 = fma(mix[5], s2, n1);
+    n1 = fma(w_write[1], u, n1);
+
+    float n2 = mix[6] * s0;
+    n2 = fma(mix[7], s1, n2);
+    n2 = fma(mix[8], s2, n2);
+    n2 = fma(w_write[2], u, n2);
+
+    streams[base]               = n0;
+    streams[base + args.D]      = n1;
+    streams[base + 2u * args.D] = n2;
+}
+
+// ---------------------------------------------------------------------------
+// 7) chonk_ops_linear_q8_0 — y[t, n] = dot(x[t, :], dequant(W[n, :])).
+//    W row n = (K/32) consecutive 34-byte Q8_0 blocks. One thread per output
+//    element; explicit fma dot products. Grid (ceil(N/128), T, 1).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_linear_q8_0(
+        device const float       *x    [[buffer(0)]], // [T, K] fp32
+        device const uint8_t     *W    [[buffer(1)]], // N rows of Q8_0 blocks
+        device float             *y    [[buffer(2)]], // [T, N] fp32
+        constant chonk_args_linear &args [[buffer(3)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint n = gid.x;
+    const uint t = gid.y;
+    if (n >= args.N || t >= args.T) return;
+
+    const uint nblk = args.K / 32u;
+    device const chonk_block_q8_0 *wrow =
+        (device const chonk_block_q8_0 *)
+            (W + uint64_t(n) * nblk * 34u);
+    device const float *xrow = x + uint64_t(t) * args.K;
+
+    float acc = 0.0f;
+    for (uint b = 0; b < nblk; b++) {
+        // Hardware half->float is exact for every finite fp16 pattern.
+        const float d = float(as_type<half>(wrow[b].d));
+        for (uint j = 0; j < 32u; j++) {
+            acc = fma(xrow[b * 32u + j], (float)wrow[b].qs[j] * d, acc);
+        }
+    }
+    y[uint64_t(t) * args.N + n] = acc;
+}
+
+// ---------------------------------------------------------------------------
+// 8) chonk_ops_linear_f32 — y[t, n] = dot(x[t, :], W[n, :]), W [N, K] fp32.
+//    One thread per output element; explicit fma. Grid (ceil(N/128), T, 1).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_linear_f32(
+        device const float         *x    [[buffer(0)]], // [T, K] fp32
+        device const float         *W    [[buffer(1)]], // [N, K] fp32
+        device float               *y    [[buffer(2)]], // [T, N] fp32
+        constant chonk_args_linear &args [[buffer(3)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint n = gid.x;
+    const uint t = gid.y;
+    if (n >= args.N || t >= args.T) return;
+
+    device const float *xrow = x + uint64_t(t) * args.K;
+    device const float *wrow = W + uint64_t(n) * args.K;
+
+    float acc = 0.0f;
+    for (uint k = 0; k < args.K; k++) {
+        acc = fma(xrow[k], wrow[k], acc);
+    }
+    y[uint64_t(t) * args.N + n] = acc;
+}
+
+// ---------------------------------------------------------------------------
+// 9) chonk_ops_relu_sqr_clamp — r = max(0, limit * tanh(x / limit)); out = r*r.
+//    Grid (ceil(n/128), 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_relu_sqr_clamp(
+        device const float   *x    [[buffer(0)]],
+        device float         *out  [[buffer(1)]],
+        constant chonk_args_act &args [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.n) return;
+    const float r = max(0.0f, args.limit * tanh(x[gid] / args.limit));
+    out[gid] = r * r;
+}
+
+// ---------------------------------------------------------------------------
+// 10) chonk_ops_add — out[i] = a[i] + b[i]. Grid (ceil(n/128), 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_add(
+        device const float *a   [[buffer(0)]],
+        device const float *b   [[buffer(1)]],
+        device float       *out [[buffer(2)]],
+        constant chonk_args_n &args [[buffer(3)]],
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.n) return;
+    out[gid] = a[gid] + b[gid];
+}
+
+// ---------------------------------------------------------------------------
+// 11) chonk_ops_concat2 — out[t, 0:D] = a[t, :], out[t, D:2D] = b[t, :].
+//     a/b are [T, D], out is [T, 2D]. Grid (ceil(T*D/128), 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_concat2(
+        device const float   *a   [[buffer(0)]], // [T, D] fp32
+        device const float   *b   [[buffer(1)]], // [T, D] fp32
+        device float         *out [[buffer(2)]], // [T, 2D] fp32
+        constant chonk_args_td &args [[buffer(3)]],
+        uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.T * args.D) return;
+    const uint t = gid / args.D;
+    const uint d = gid % args.D;
+    const uint o = t * 2u * args.D + d;
+    out[o]          = a[gid];
+    out[o + args.D] = b[gid];
+}
+
+// ---------------------------------------------------------------------------
+// 12) chonk_ops_moe_route — exact deterministic top-k MoE routing.
+//     p[e] = 1/(1+exp(-logits[e])); sel[e] = p[e] + exp_probs_b[e];
+//     top-k over sel (ties: lowest e wins); w[j] = p[ids[j]] normalized by
+//     max(sum, 6.103515625e-5f), scaled by w_scale. Grid (T, 1, 1): one
+//     threadgroup per token; thread 0 does the small serial selection so the
+//     result is bit-deterministic (strict > keeps the lowest e on ties).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_moe_route(
+        device const float            *logits [[buffer(0)]], // [T, n_expert]
+        device const float            *bias   [[buffer(1)]], // [n_expert]
+        device int                    *ids    [[buffer(2)]], // [T, k]
+        device float                  *w_out  [[buffer(3)]], // [T, k]
+        constant chonk_args_moe_route &args   [[buffer(4)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]]) {
+    if (tid != 0u) return; // single-writer serial selection
+    device const float *lrow  = logits + uint64_t(tgid) * args.n_expert;
+    device int         *idrow = ids    + uint64_t(tgid) * args.k;
+    device float       *wrow  = w_out  + uint64_t(tgid) * args.k;
+
+    for (uint j = 0u; j < args.k; j++) {
+        float best;
+        uint  best_e = 0u;
+        bool  have   = false;
+        for (uint e = 0u; e < args.n_expert; e++) {
+            bool skip = false;
+            for (uint q = 0u; q < j; q++) {
+                if (idrow[q] == (int)e) { skip = true; break; }
+            }
+            if (skip) continue;
+            const float s = chonk_sigmoid(lrow[e]) + bias[e];
+            if (!have || s > best) { best = s; best_e = e; have = true; }
+        }
+        idrow[j] = (int)best_e;
+    }
+
+    float sum = 0.0f; // fixed j = 0..k-1 order
+    for (uint j = 0u; j < args.k; j++) {
+        sum += chonk_sigmoid(lrow[idrow[j]]);
+    }
+    const float s = max(sum, 6.103515625e-5f);
+    for (uint j = 0u; j < args.k; j++) {
+        wrow[j] = (chonk_sigmoid(lrow[idrow[j]]) / s) * args.w_scale;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13) chonk_ops_moe_mxfp4_up — mid[t, j, f] =
+//     relu_sqr_clamp(dot(x_lat[t], dequant_mxfp4(W_up[id][f])), relu_clamp),
+//     id = topk_ids[t, j]. W_up[id] is [D_ff, D_lat] row-major MXFP4 and
+//     starts at expert_byte_offsets[id] + 0 in pool_buf. One thread per
+//     (t, j, f): gid.y = t, gid.x = j * D_ff + f. Exact E8M0 + kvalues_fp4
+//     LUT dequant, explicit fma dot — same instruction sequence as
+//     smoke_gemv_mxfp4 (low nibble feeds element jj, high nibble jj + 16).
+//     Grid (ceil(k * D_ff / 128), T, 1).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_moe_mxfp4_up(
+        device const float         *x_lat [[buffer(0)]], // [T, D_lat] fp32
+        device const uint8_t       *pool  [[buffer(1)]], // expert weight pool
+        device const uint64_t      *offs  [[buffer(2)]], // [n_expert] byte offsets
+        device const int           *ids   [[buffer(3)]], // [T, k]
+        device float               *out   [[buffer(4)]], // [T, k, D_ff]
+        constant chonk_args_moe_up &args  [[buffer(5)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint t = gid.y;
+    const uint x = gid.x;
+    if (x >= args.k * args.D_ff) return;
+    const uint j = x / args.D_ff;
+    const uint f = x % args.D_ff;
+
+    const uint64_t base = offs[ids[uint64_t(t) * args.k + j]]; // up at offset 0
+    const uint nblk = args.D_lat / 32u;
+    device const chonk_block_mxfp4 *wrow =
+        (device const chonk_block_mxfp4 *)
+            (pool + base + uint64_t(f) * nblk * 17u);
+    device const float *xrow = x_lat + uint64_t(t) * args.D_lat;
+
+    float acc = 0.0f;
+    for (uint b = 0; b < nblk; b++) {
+        const float d = chonk_e8m0_to_f32_half(wrow[b].e);
+        for (uint jj = 0; jj < 16u; jj++) {
+            const uint8_t q = wrow[b].qs[jj];
+            const float w0 = (float)kvalues_fp4[q & 0x0Fu] * d;
+            const float w1 = (float)kvalues_fp4[q >> 4] * d;
+            acc = fma(xrow[b * 32u + jj],       w0, acc);
+            acc = fma(xrow[b * 32u + jj + 16u], w1, acc);
+        }
+    }
+    // relu_sqr_clamp (same as kernel 9). NOTE: Apple GPU tanh returns NaN
+    // past |z| ~ 44 (exp overflow), so max() yields 0 for dots > ~44*clamp
+    // — identical behavior to kernel 9; CPU tanhf saturates to +-1 there.
+    const float r = max(0.0f, args.relu_clamp * tanh(acc / args.relu_clamp));
+    out[(uint64_t(t) * args.k + j) * args.D_ff + f] = r * r;
+}
+
+// ---------------------------------------------------------------------------
+// 14) chonk_ops_moe_mxfp4_down_acc — out_lat[t, d] =
+//     sum_{j=0..k-1} topk_w[t, j] * dot(mid[t, j], dequant_mxfp4(W_down[id][d]))
+//     summed in FIXED j order. W_down[id] is [D_lat, D_ff] row-major MXFP4
+//     and starts at expert_byte_offsets[id] + up_bytes. One thread per
+//     (t, d); same dequant/fma sequence as kernel 13.
+//     Grid (ceil(D_lat / 128), T, 1).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_moe_mxfp4_down_acc(
+        device const float          *mid  [[buffer(0)]], // [T, k, D_ff]
+        device const uint8_t        *pool [[buffer(1)]], // expert weight pool
+        device const uint64_t       *offs [[buffer(2)]], // [n_expert] byte offsets
+        device const int            *ids  [[buffer(3)]], // [T, k]
+        device const float          *wk   [[buffer(4)]], // [T, k]
+        device float                *out  [[buffer(5)]], // [T, D_lat]
+        constant chonk_args_moe_down &args [[buffer(6)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint t = gid.y;
+    const uint d = gid.x;
+    if (d >= args.D_lat) return;
+
+    const uint nblk = args.D_ff / 32u;
+    float acc = 0.0f;
+    for (uint j = 0u; j < args.k; j++) { // fixed deterministic order
+        const uint64_t base = offs[ids[uint64_t(t) * args.k + j]] +
+                              uint64_t(args.up_bytes); // down after up
+        device const chonk_block_mxfp4 *wrow =
+            (device const chonk_block_mxfp4 *)
+                (pool + base + uint64_t(d) * nblk * 17u);
+        device const float *mrow =
+            mid + (uint64_t(t) * args.k + j) * args.D_ff;
+
+        float dot = 0.0f;
+        for (uint b = 0; b < nblk; b++) {
+            const float sc = chonk_e8m0_to_f32_half(wrow[b].e);
+            for (uint jj = 0; jj < 16u; jj++) {
+                const uint8_t q = wrow[b].qs[jj];
+                const float w0 = (float)kvalues_fp4[q & 0x0Fu] * sc;
+                const float w1 = (float)kvalues_fp4[q >> 4] * sc;
+                dot = fma(mrow[b * 32u + jj],       w0, dot);
+                dot = fma(mrow[b * 32u + jj + 16u], w1, dot);
+            }
+        }
+        acc = fma(wk[uint64_t(t) * args.k + j], dot, acc);
+    }
+    out[uint64_t(t) * args.D_lat + d] = acc;
+}
+
+// ---------------------------------------------------------------------------
+// 15) chonk_ops_gdp_conv1d_silu — causal depthwise conv1d (k=4) + silu over
+//     the per-token concatenation [q | k | v] => out_mixed[T, C], where
+//     C = H*(D + R*(D+V)). Channel c maps to q (c < H*D), k (c < H*D+H*D*R),
+//     or v (else). conv_w[c*4+0..3] (0=oldest..3=current); conv_state[3, C]
+//     holds each channel's last 3 raw inputs (row 0 = oldest), updated
+//     IN PLACE. One thread per channel steps t sequentially, keeping the
+//     3-tap window in registers and writing it back at the end. Grid
+//     (ceil(C/128), 1, 1). Explicit fma chain; silu = x/(1+exp(-x)).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_gdp_conv1d_silu(
+        device const float   *q          [[buffer(0)]], // [T, H*D]
+        device const float   *k          [[buffer(1)]], // [T, H*D*R]
+        device const float   *v          [[buffer(2)]], // [T, H*V*R]
+        device float         *conv_state [[buffer(3)]], // [3, C] in/out
+        device const float   *conv_w     [[buffer(4)]], // [C, 4]
+        device float         *out_mixed  [[buffer(5)]], // [T, C]
+        constant chonk_args_gdp &args    [[buffer(6)]],
+        uint gid [[thread_position_in_grid]]) {
+    const uint T = args.T, H = args.H, D = args.D, V = args.V, R = args.R;
+    const uint qsize = H * D;
+    const uint ksize = H * D * R;
+    const uint vsize = H * V * R;
+    const uint C     = qsize + ksize + vsize;
+    const uint c = gid;
+    if (c >= C) return;
+
+    // This channel's 3-tap history (oldest..newest) held in registers.
+    float w0 = conv_state[0u * C + c];
+    float w1 = conv_state[1u * C + c];
+    float w2 = conv_state[2u * C + c];
+    const float cw0 = conv_w[c * 4u + 0u];
+    const float cw1 = conv_w[c * 4u + 1u];
+    const float cw2 = conv_w[c * 4u + 2u];
+    const float cw3 = conv_w[c * 4u + 3u];
+
+    for (uint t = 0; t < T; t++) {
+        // Concatenated raw input for channel c at token t.
+        float xt;
+        if (c < qsize)              xt = q[uint64_t(t) * qsize + c];
+        else if (c < qsize + ksize) xt = k[uint64_t(t) * ksize + (c - qsize)];
+        else                        xt = v[uint64_t(t) * vsize + (c - qsize - ksize)];
+
+        // Causal depthwise conv (0=oldest .. 3=current), fixed fma chain.
+        float acc = cw0 * w0;
+        acc = fma(cw1, w1, acc);
+        acc = fma(cw2, w2, acc);
+        acc = fma(cw3, xt, acc);
+
+        out_mixed[uint64_t(t) * C + c] = chonk_silu(acc);
+
+        // Slide the window; the current input becomes the newest tap.
+        w0 = w1; w1 = w2; w2 = xt;
+    }
+
+    conv_state[0u * C + c] = w0; // write the updated state back in place
+    conv_state[1u * C + c] = w1;
+    conv_state[2u * C + c] = w2;
+}
+
+// ---------------------------------------------------------------------------
+// 16) chonk_ops_gdp_step — one threadgroup per head h, stepping t = 0..T-1
+//     over FP32 state [H, V, D] (updated in place). Per token:
+//       q   = L2_norm(mixed[t, h*D .. +D], 1e-6)
+//       g   = softplus(alpha_raw[t,h] + ssm_dt_b[h]) * ssm_a[h]
+//       for r = 0..R-1:
+//         k    = L2_norm(mixed[t, H*D+(r*H+h)*D .. +D], 1e-6)
+//         v    = mixed[t, H*D*(1+R)+(r*H+h)*V .. +V]
+//         beta = sigmoid(beta_raw[t, r*H+h])
+//         r==0:   S *= exp(g)
+//         pred[j] = sum_i S[j,i]*k[i];  delta[j] = (v[j]-pred[j])*beta
+//         S[j,i] += delta[j]*k[i]
+//         r==R-1: y[j] = (sum_i S[j,i]*q[i]) * (1/sqrt(D))
+//       y[j] *= silu(gate_raw[t, h*V+j]); per-head RMSNorm(rms_eps) over j;
+//       out[t, h*V+j] = y_norm[j] * ssm_norm[h*V+j].
+//     Row j of S is owned exclusively by thread j (V <= 128), so the state
+//     updates need no barriers; only the L2/RMS reductions do. Each reduction
+//     broadcasts through a dedicated slot: qscale_tg persists across the
+//     r-loop, bcast_kscale is re-read into a register right after its barrier
+//     before the next r overwrites it, bcast_rms is final. partial[4] is
+//     shared: only tid 0 reads it and only lane-0s write it, separated by the
+//     B2 barrier of the prior reduction. Grid (H, 1, 1), TG (128, 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_gdp_step(
+        device const float   *mixed     [[buffer(0)]], // [T, C]
+        device const float   *alpha_raw [[buffer(1)]], // [T, H]
+        device const float   *beta_raw  [[buffer(2)]], // [T, R*H]
+        device const float   *gate_raw  [[buffer(3)]], // [T, H*V]
+        device const float   *ssm_a     [[buffer(4)]], // [H]
+        device const float   *ssm_dt_b  [[buffer(5)]], // [H]
+        device const float   *ssm_norm  [[buffer(6)]], // [H*V]
+        device float         *state     [[buffer(7)]], // [H, V, D] in/out
+        device float         *out       [[buffer(8)]], // [T, H*V]
+        constant chonk_args_gdp &args   [[buffer(9)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint T = args.T, H = args.H, D = args.D, V = args.V, R = args.R;
+    const float rms_eps = args.rms_eps;
+    const uint h = tgid;
+    if (h >= H) return;
+
+    const uint qsize = H * D;          // q region width
+    const uint ksize = H * D * R;      // k region width
+    const uint voff  = qsize + ksize;  // v region start = H*D*(1+R)
+    const uint C     = voff + H * V * R;
+    const float inv_sqrt_D = 1.0f / sqrt((float)D);
+
+    device float *S = state + uint64_t(h) * V * D; // this head's [V, D] state
+
+    threadgroup float partial[4];
+    threadgroup float qscale_tg;    // q L2 scale (persists across the r-loop)
+    threadgroup float bcast_kscale; // k L2 scale (per r)
+    threadgroup float bcast_rms;    // final RMSNorm scale
+
+    for (uint t = 0; t < T; t++) {
+        device const float *qr = mixed + uint64_t(t) * C + h * D;
+
+        // -- q L2-norm scale (reduction over D) -> qscale_tg --
+        {
+            float acc = 0.0f;
+            for (uint i = tid; i < D; i += 128u) acc = fma(qr[i], qr[i], acc);
+            acc = simd_sum(acc);
+            if ((tid & 31u) == 0u) partial[sg] = acc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u)
+                qscale_tg = chonk_l2_scale(partial[0] + partial[1] +
+                                               partial[2] + partial[3], 1e-6f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // -- decay scalar g = softplus(alpha + dt_b) * ssm_a (uniform) --
+        const float g     = chonk_softplus(alpha_raw[uint64_t(t) * H + h] +
+                                           ssm_dt_b[h]) * ssm_a[h];
+        const float exp_g = exp(g);
+
+        // y_val: this row's GDP output (set at r==R-1); persists to post-GDP
+        float y_val = 0.0f;
+
+        // -- per-Householder-step GDP updates --
+        for (uint r = 0; r < R; r++) {
+            device const float *kr = mixed + uint64_t(t) * C + qsize +
+                                     (r * H + h) * D;
+            device const float *vr = mixed + uint64_t(t) * C + voff +
+                                     (r * H + h) * V;
+
+            // k L2-norm scale -> bcast_kscale (re-read into a register below)
+            {
+                float acc = 0.0f;
+                for (uint i = tid; i < D; i += 128u)
+                    acc = fma(kr[i], kr[i], acc);
+                acc = simd_sum(acc);
+                if ((tid & 31u) == 0u) partial[sg] = acc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u)
+                    bcast_kscale = chonk_l2_scale(partial[0] + partial[1] +
+                                                  partial[2] + partial[3],
+                                                  1e-6f);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const float kscale = bcast_kscale; // into a register before next r reuses it
+            const float beta =
+                chonk_sigmoid(beta_raw[uint64_t(t) * (H * R) + r * H + h]);
+
+            for (uint j = tid; j < V; j += 128u) { // thread j owns row j
+                device float *Sj = S + j * D;
+                if (r == 0u) {
+                    for (uint i = 0; i < D; i++) Sj[i] = Sj[i] * exp_g;
+                }
+                float pred = 0.0f;
+                for (uint i = 0; i < D; i++)
+                    pred = fma(Sj[i], kscale * kr[i], pred);
+                const float delta = (vr[j] - pred) * beta;
+                for (uint i = 0; i < D; i++)
+                    Sj[i] = fma(delta, kscale * kr[i], Sj[i]);
+                if (r == R - 1u) {
+                    const float qsc = qscale_tg;
+                    float ydot = 0.0f;
+                    for (uint i = 0; i < D; i++)
+                        ydot = fma(Sj[i], qsc * qr[i], ydot);
+                    y_val = ydot * inv_sqrt_D;
+                }
+            }
+        }
+
+        // -- post-GDP: gate, per-head RMSNorm over j, output --
+        float yval = y_val;
+        if (tid < V)
+            yval = yval * chonk_silu(gate_raw[uint64_t(t) * (H * V) +
+                                              h * V + tid]);
+
+        float val = (tid < V) ? (yval * yval) : 0.0f;
+        val = simd_sum(val);
+        if ((tid & 31u) == 0u) partial[sg] = val;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = partial[0] + partial[1] + partial[2] + partial[3];
+            bcast_rms = rsqrt(tot / (float)V + rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < V) {
+            const float rms = bcast_rms;
+            out[uint64_t(t) * (H * V) + h * V + tid] =
+                (yval * rms) * ssm_norm[h * V + tid];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17) chonk_ops_kv_store_q8 — quantize k[T, D_kv], v[T, D_kv], k_idx[T, D_idx]
+//     into Q8_0 blocks at cache rows pos0..pos0+T-1.
+// ---------------------------------------------------------------------------
+
+static inline void quant_block_q8_0(device const float *src,
+                                    device chonk_block_q8_0 *dst) {
+    float amax = 0.0f;
+    for (uint i = 0; i < 32u; i++) amax = max(amax, fabs(src[i]));
+    const half d_h = half(amax / 127.0f);
+    const float d  = float(d_h);
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    dst->d = as_type<uint16_t>(d_h);
+    for (uint i = 0; i < 32u; i++) {
+        int q = (int)rint(src[i] * id);
+        if (q < -127) q = -127;
+        if (q >  127) q =  127;
+        dst->qs[i] = (int8_t)q;
+    }
+}
+
+kernel void chonk_ops_kv_store_q8(
+        device const float            *k         [[buffer(0)]],
+        device const float            *v         [[buffer(1)]],
+        device const float            *k_idx     [[buffer(2)]],
+        device chonk_block_q8_0       *kv_k_q8   [[buffer(3)]],
+        device chonk_block_q8_0       *kv_v_q8   [[buffer(4)]],
+        device chonk_block_q8_0       *kv_idx_q8 [[buffer(5)]],
+        constant chonk_args_kv_store  &args      [[buffer(6)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint t = gid.y;
+    const uint b = gid.x;
+    const uint nb_kv  = args.D_kv / 32u;
+    const uint nb_idx = args.D_idx / 32u;
+    const uint pos = args.pos0 + t;
+    if (b < nb_kv) {
+        quant_block_q8_0(k + uint64_t(t) * args.D_kv + b * 32u,
+                         kv_k_q8 + uint64_t(pos) * nb_kv + b);
+    } else if (b < 2u * nb_kv) {
+        const uint bi = b - nb_kv;
+        quant_block_q8_0(v + uint64_t(t) * args.D_kv + bi * 32u,
+                         kv_v_q8 + uint64_t(pos) * nb_kv + bi);
+    } else if (b < 2u * nb_kv + nb_idx) {
+        const uint bi = b - 2u * nb_kv;
+        quant_block_q8_0(k_idx + uint64_t(t) * args.D_idx + bi * 32u,
+                         kv_idx_q8 + uint64_t(pos) * nb_idx + bi);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 18) chonk_ops_indexer_score + chonk_ops_indexer_topk
+//     score(t, ik) = sum_h max(dot(q[t,h], k_idx[ik]), 0) * (w[t,h] * w_scale)
+//     for ik <= pos0+t, else -INFINITY. Top-k uses exact order-preserving
+//     uint32 bitwise threshold search + deterministic ordered compaction
+//     (lowest ik wins ties, zero atomics).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_indexer_score(
+        device const float            *q_idx    [[buffer(0)]], // [T, H_idx, D_idx]
+        device const chonk_block_q8_0 *k_idx_q8 [[buffer(1)]], // [n_kv, D_idx/32]
+        device const float            *w_idx    [[buffer(2)]], // [T, H_idx]
+        device float                  *scores   [[buffer(3)]], // [T, n_kv]
+        constant chonk_args_indexer   &args     [[buffer(4)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint t  = gid.y;
+    const uint ik = gid.x;
+    if (ik >= args.n_kv) return;
+    if (ik > args.pos0 + t) {
+        scores[uint64_t(t) * args.n_kv + ik] = -INFINITY;
+        return;
+    }
+    const uint nb = args.D_idx / 32u;
+    device const chonk_block_q8_0 *krow = k_idx_q8 + uint64_t(ik) * nb;
+    float total = 0.0f;
+    for (uint h = 0; h < args.H_idx; h++) {
+        device const float *qrow =
+            q_idx + (uint64_t(t) * args.H_idx + h) * args.D_idx;
+        float dot = 0.0f;
+        for (uint b = 0; b < nb; b++) {
+            const float d = float(as_type<half>(krow[b].d));
+            float bsum = 0.0f;
+            for (uint j = 0; j < 32u; j++) {
+                bsum = fma(qrow[b * 32u + j], (float)krow[b].qs[j], bsum);
+            }
+            dot = fma(bsum, d, dot);
+        }
+        const float w = w_idx[uint64_t(t) * args.H_idx + h] * args.w_scale;
+        total = fma(max(dot, 0.0f), w, total);
+    }
+    scores[uint64_t(t) * args.n_kv + ik] = total;
+}
+
+static inline uint32_t float_to_ord_u32(float x) {
+    uint32_t u = as_type<uint32_t>(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+kernel void chonk_ops_indexer_topk(
+        device const float          *scores   [[buffer(0)]], // [T, n_kv]
+        device int                  *out_topk [[buffer(1)]], // [T, topk]
+        constant chonk_args_indexer &args     [[buffer(2)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint t = tgid;
+    const uint valid_n = min(args.pos0 + t + 1u, args.n_kv);
+    const uint K = args.topk;
+    device const float *srow = scores + uint64_t(t) * args.n_kv;
+    device int *orow = out_topk + uint64_t(t) * K;
+
+    if (valid_n <= K) {
+        for (uint i = tid; i < K; i += 128u) {
+            orow[i] = (i < valid_n) ? (int)i : -1;
+        }
+        return;
+    }
+
+    threadgroup uint32_t partial[4];
+    threadgroup uint32_t bcast_cnt;
+    threadgroup uint32_t bcast_gt;
+    threadgroup uint32_t sg_base[4];
+    threadgroup uint32_t bcast_write_off;
+
+    // 32-bit exact bitwise threshold search (descending)
+    uint32_t thresh = 0u;
+    for (int bit = 31; bit >= 0; bit--) {
+        uint32_t cand = thresh | (1u << bit);
+        uint32_t cnt = 0u;
+        for (uint ik = tid; ik < valid_n; ik += 128u) {
+            if (float_to_ord_u32(srow[ik]) >= cand) cnt++;
+        }
+        cnt = simd_sum(cnt);
+        if ((tid & 31u) == 0u) partial[sg] = cnt;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) bcast_cnt = partial[0] + partial[1] + partial[2] + partial[3];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (bcast_cnt >= K) thresh = cand;
+    }
+
+    // Count strictly greater than thresh so ties fill remaining slots in lowest-ik order
+    uint32_t gt_cnt = 0u;
+    for (uint ik = tid; ik < valid_n; ik += 128u) {
+        if (float_to_ord_u32(srow[ik]) > thresh) gt_cnt++;
+    }
+    gt_cnt = simd_sum(gt_cnt);
+    if ((tid & 31u) == 0u) partial[sg] = gt_cnt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) bcast_gt = partial[0] + partial[1] + partial[2] + partial[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint32_t eq_budget = (K > bcast_gt) ? (K - bcast_gt) : 0u;
+
+    // Deterministic ordered compaction (chunked across valid_n by 128)
+    uint32_t out_pos = 0u;
+    uint32_t eq_used = 0u;
+    for (uint base = 0u; base < valid_n; base += 128u) {
+        const uint ik = base + tid;
+        bool take_gt = false;
+        bool take_eq = false;
+        if (ik < valid_n) {
+            uint32_t kord = float_to_ord_u32(srow[ik]);
+            take_gt = (kord > thresh);
+            take_eq = (kord == thresh);
+        }
+        // Prefix sum for eq first so lowest ik wins ties deterministically
+        uint32_t eq_u = take_eq ? 1u : 0u;
+        uint32_t eq_ex = simd_prefix_exclusive_sum(eq_u);
+        uint32_t eq_tot = simd_sum(eq_u);
+        if ((tid & 31u) == 0u) partial[sg] = eq_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            sg_base[0] = 0u;
+            sg_base[1] = partial[0];
+            sg_base[2] = partial[0] + partial[1];
+            sg_base[3] = partial[0] + partial[1] + partial[2];
+            bcast_cnt  = sg_base[3] + partial[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint32_t eq_rank = eq_used + sg_base[sg] + eq_ex;
+        bool take = take_gt || (take_eq && (eq_rank < eq_budget));
+        eq_used += bcast_cnt;
+
+        // Prefix sum for all taken indices in this 128-wide tile
+        uint32_t tk_u = take ? 1u : 0u;
+        uint32_t tk_ex = simd_prefix_exclusive_sum(tk_u);
+        uint32_t tk_tot = simd_sum(tk_u);
+        if ((tid & 31u) == 0u) partial[sg] = tk_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            sg_base[0] = 0u;
+            sg_base[1] = partial[0];
+            sg_base[2] = partial[0] + partial[1];
+            sg_base[3] = partial[0] + partial[1] + partial[2];
+            bcast_write_off = sg_base[3] + partial[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (take) {
+            uint32_t dst_i = out_pos + sg_base[sg] + tk_ex;
+            if (dst_i < K) orow[dst_i] = (int)ik;
+        }
+        out_pos += bcast_write_off;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19) chonk_ops_mqa_attn — exact NoPE MQA (16 Q heads, 1 KV head, Q8_0 KV).
+//     Grid (H_q, T, 1), TG (128, 1, 1). Supports D_kv <= 512 (4 dims/thread).
+// ---------------------------------------------------------------------------
+
+kernel void chonk_ops_mqa_attn(
+        device const float            *q        [[buffer(0)]], // [T, H_q, D_kv]
+        device const chonk_block_q8_0 *k_q8     [[buffer(1)]], // [n_kv, D_kv/32]
+        device const chonk_block_q8_0 *v_q8     [[buffer(2)]], // [n_kv, D_kv/32]
+        device const int              *topk_ids [[buffer(3)]], // [T, topk] (ignored if use_topk==0)
+        device float                  *out      [[buffer(4)]], // [T, H_q, D_kv]
+        constant chonk_args_mqa       &args     [[buffer(5)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint h = tgid.x;
+    const uint t = tgid.y;
+    const uint D = args.D_kv;
+    const uint nb = D / 32u;
+    const uint max_pos = min(args.pos0 + t, args.n_kv - 1u);
+
+    device const float *qrow = q + (uint64_t(t) * args.H_q + h) * D;
+    float qreg[4];
+    float oreg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    uint  nreg = 0u;
+    for (uint d = tid; d < D; d += 128u) {
+        qreg[nreg++] = qrow[d];
+    }
+
+    threadgroup float partial[4];
+    threadgroup float bcast_dot;
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    const uint n_steps = args.use_topk ? args.topk : (max_pos + 1u);
+    device const int *trow = topk_ids + uint64_t(t) * args.topk;
+
+    for (uint step = 0u; step < n_steps; step++) {
+        int ik_i = args.use_topk ? trow[step] : (int)step;
+        if (ik_i < 0 || (uint)ik_i > max_pos) continue;
+        const uint ik = (uint)ik_i;
+
+        device const chonk_block_q8_0 *krow = k_q8 + uint64_t(ik) * nb;
+        device const chonk_block_q8_0 *vrow = v_q8 + uint64_t(ik) * nb;
+
+        float dot = 0.0f;
+        uint ri = 0u;
+        for (uint d = tid; d < D; d += 128u) {
+            const uint b = d >> 5;
+            const float kd = float(as_type<half>(krow[b].d));
+            const float kv = (float)krow[b].qs[d & 31u] * kd;
+            dot = fma(qreg[ri++], kv, dot);
+        }
+        dot = simd_sum(dot);
+        if ((tid & 31u) == 0u) partial[sg] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) bcast_dot = (partial[0] + partial[1] + partial[2] + partial[3]) * args.scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float score = bcast_dot;
+        const float m_new = max(m, score);
+        const float alpha = (m == -INFINITY) ? 0.0f : exp(m - m_new);
+        const float beta  = exp(score - m_new);
+        l = fma(l, alpha, beta);
+        m = m_new;
+
+        ri = 0u;
+        for (uint d = tid; d < D; d += 128u) {
+            const uint b = d >> 5;
+            const float vd = float(as_type<half>(vrow[b].d));
+            const float vv = (float)vrow[b].qs[d & 31u] * vd;
+            oreg[ri] = fma(oreg[ri], alpha, beta * vv);
+            ri++;
+        }
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    device float *orow = out + (uint64_t(t) * args.H_q + h) * D;
+    uint ri = 0u;
+    for (uint d = tid; d < D; d += 128u) {
+        orow[d] = oreg[ri++] * inv_l;
+    }
+}
