@@ -41,6 +41,7 @@ SHELF_BIN   := $(BUILD)/bin/test_shelf
 SAMPLER_BIN := $(BUILD)/bin/test_sampler
 DESK_BIN    := $(BUILD)/bin/test_desk
 KV_BIN      := $(BUILD)/bin/test_kv_pool
+TOK_BIN     := $(BUILD)/bin/test_tokenizer
 
 .PHONY: all test
 
@@ -48,13 +49,14 @@ all: $(LIB_OBJ)
 
 # Tier 1 tests: build then run (must stay < 256 MiB RAM and exit 0).
 # hw-bench is BUILT here but not run (it is the Tier-1.5 hardware probe).
-test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN)
+test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN)
 	./$(TEST_BIN)
 	./$(TEST_METAL_BIN)
 	./$(SHELF_BIN)
 	./$(SAMPLER_BIN)
 	./$(DESK_BIN)
 	./$(KV_BIN)
+	./$(TOK_BIN)
 	bash tests/test_gate.sh
 
 $(LIB_OBJ): $(LIB_SRC) $(HEADERS) | $(BUILD)/obj
@@ -94,6 +96,9 @@ $(DESK_BIN): src/chonk_desk.c tests/test_desk.c src/chonk_desk.h | $(BUILD)/bin
 
 $(KV_BIN): src/chonk_kv_pool.c tests/test_kv_pool.c src/chonk_kv_pool.h | $(BUILD)/bin
 	$(CC) $(CFLAGS) src/chonk_kv_pool.c tests/test_kv_pool.c -o $@
+
+$(TOK_BIN): src/chonk_tokenizer.c tests/test_tokenizer.c src/chonk_tokenizer.h | $(BUILD)/bin
+	$(CC) $(CFLAGS) src/chonk_tokenizer.c tests/test_tokenizer.c -L/opt/homebrew/opt/pcre2/lib -lpcre2-8 -o $@
 
 $(BUILD)/obj:
 	mkdir -p $@
