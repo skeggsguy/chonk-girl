@@ -32,12 +32,15 @@ extern "C" {
 
 typedef struct chonk_model chonk_model_t;
 
+#define CHONK_MTP_MAX_K 4u
+
 typedef struct chonk_model_cfg {
     const char *model_path;       /* required: shard 1 (or single) GGUF path */
     const char *mirror_path;      /* optional: 2nd SSD byte-identical copy   */
-    uint32_t    max_seq_len;      /* 0 => default 4096                       */
-    uint32_t    max_batch_tokens; /* 0 => default 256                        */
-    uint32_t    desk_mib;         /* 0 => auto (<= 24576 MiB, >= 16 GiB free)*/
+    const char *mtp_path;         /* optional: native MTP Layer 40 GGUF path */
+    uint32_t    max_seq_len;      /* 0 => default 409600                     */
+    uint32_t    max_batch_tokens; /* 0 => default 512                        */
+    uint32_t    desk_mib;         /* 0 => auto (<= 32768 MiB, >= 16 GiB free)*/
     uint32_t    io_workers;       /* 0 => default 8                          */
     bool        verbose;          /* print memory breakdown & load stats     */
 } chonk_model_cfg_t;
@@ -99,6 +102,52 @@ int chonk_model_forward(chonk_model_t         *m,
                         chonk_model_probe_fn   probe,
                         void                  *probe_user,
                         chonk_model_profile_t *prof);
+
+/* Native MTP Layer 40 speculative decoding API (requires cfg->mtp_path). */
+bool chonk_model_has_mtp(const chonk_model_t *m);
+
+/* Prefill trunk AND synchronize MTP Layer 40 KV + pending_h on tokens[0..n_tokens-1].
+ * Writes last token's logits into out_logits_last (if non-NULL). */
+int chonk_model_forward_mtp_prefill(chonk_model_t         *m,
+                                    const int32_t         *tokens,
+                                    uint32_t               n_tokens,
+                                    float                 *out_logits_last,
+                                    chonk_model_profile_t *prof);
+
+/* Draft up to K (1..CHONK_MTP_MAX_K) tokens from id_last using pinned Layer 40.
+ * If temp <= 0.0f: greedy draft (out_draft_probs_flat ignored).
+ * If temp > 0.0f: samples from softmax(logits/temp) using *rng_state and writes
+ * full draft probability distribution [n_draft, vocab] into out_draft_probs_flat
+ * (if non-NULL) for exact lossless chonk_sampler_spec_verify().
+ * Stops early if top-1 draft probability < p_min (set p_min=0 to always draft K).
+ * Returns number of drafted tokens (0..K), or -1 on error. */
+int chonk_model_mtp_draft(chonk_model_t         *m,
+                          int32_t                id_last,
+                          uint32_t               K,
+                          float                  temp,
+                          float                  p_min,
+                          uint64_t              *rng_state,
+                          int32_t               *out_draft_ids,
+                          float                 *out_draft_probs_flat,
+                          chonk_model_profile_t *prof);
+
+/* Verify [id_last, draft_ids[0..n_draft-1]] in ONE trunk batch (T = n_draft+1),
+ * saving zero-replay GDP snapshots and writing [T, vocab_size] logits to
+ * out_logits_all. Follow with chonk_model_mtp_commit(). */
+int chonk_model_mtp_verify(chonk_model_t         *m,
+                           int32_t                id_last,
+                           const int32_t         *draft_ids,
+                           uint32_t               n_draft,
+                           float                 *out_logits_all,
+                           chonk_model_profile_t *prof);
+
+/* Roll back trunk GDP state (zero replay) and seq_pos to pos0 + n_acc + 1,
+ * refresh MTP Layer 40 KV for accepted drafts (1..n_acc) with true trunk hidden
+ * states, and set pending_h = verify_h[n_acc]. */
+int chonk_model_mtp_commit(chonk_model_t         *m,
+                           uint32_t               n_acc,
+                           const int32_t         *draft_ids,
+                           chonk_model_profile_t *prof);
 
 /* Accessors. */
 const chonk_hparams_t *chonk_model_hparams(const chonk_model_t *m);

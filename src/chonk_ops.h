@@ -370,6 +370,23 @@ bool chonk_ops_gdp_conv1d_silu(chonk_ops_ctx        *ops,
                                uint32_t               V,
                                uint32_t               R);
 
+/* Same as gdp_conv1d_silu, plus writes post-step conv_state after t=0..T-2
+ * into snaps[t, 3, C] for zero-replay MTP verification rollback. */
+bool chonk_ops_gdp_conv1d_silu_snap(chonk_ops_ctx        *ops,
+                                    chonk_metal_cmd       *cmd,
+                                    chonk_metal_buf_arg_t  q,
+                                    chonk_metal_buf_arg_t  k,
+                                    chonk_metal_buf_arg_t  v,
+                                    chonk_metal_buf_arg_t  conv_state,
+                                    chonk_metal_buf_arg_t  conv_w,
+                                    chonk_metal_buf_arg_t  out_mixed,
+                                    chonk_metal_buf_arg_t  snaps,
+                                    uint32_t               T,
+                                    uint32_t               H,
+                                    uint32_t               D,
+                                    uint32_t               V,
+                                    uint32_t               R);
+
 /* One threadgroup per head h, stepping t = 0..T-1 over FP32 state
  * [H, V, D] (updated in place). Per token: q = L2_norm(mixed[t, h*D..],
  * 1e-6); g = softplus(alpha_raw[t,h] + ssm_dt_b[h]) * ssm_a[h]; for each
@@ -397,6 +414,27 @@ bool chonk_ops_gdp_step(chonk_ops_ctx        *ops,
                         uint32_t               V,
                         uint32_t               R,
                         float                  rms_eps);
+
+/* Same as gdp_step, plus writes post-step state S after t=0..T-2 into
+ * snaps[t, H, V, D] for zero-replay MTP verification rollback. */
+bool chonk_ops_gdp_step_snap(chonk_ops_ctx        *ops,
+                             chonk_metal_cmd       *cmd,
+                             chonk_metal_buf_arg_t  mixed,
+                             chonk_metal_buf_arg_t  alpha_raw,
+                             chonk_metal_buf_arg_t  beta_raw,
+                             chonk_metal_buf_arg_t  gate_raw,
+                             chonk_metal_buf_arg_t  ssm_a,
+                             chonk_metal_buf_arg_t  ssm_dt_b,
+                             chonk_metal_buf_arg_t  ssm_norm,
+                             chonk_metal_buf_arg_t  state,
+                             chonk_metal_buf_arg_t  out,
+                             chonk_metal_buf_arg_t  snaps,
+                             uint32_t               T,
+                             uint32_t               H,
+                             uint32_t               D,
+                             uint32_t               V,
+                             uint32_t               R,
+                             float                  rms_eps);
 
 /* ------------------------------------------------------------------ */
 /* Step 2 Chunk 2C: Sparse MQA + Lightning Indexer + Q8_0 KV store.    */

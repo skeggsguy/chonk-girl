@@ -517,8 +517,61 @@ kernel void chonk_ops_linear_q8_0(
 //     Grid (ceil(N/4), 1, 1). Exact same fma + simd_sum sequence => memcmp==0.
 // ---------------------------------------------------------------------------
 
+template <uint NT>
+static inline void linear_q8_0_batch_impl(
+        device const float         *x,
+        device const uint8_t       *W,
+        device float               *y,
+        constant chonk_args_linear &args,
+        uint n, uint lane) {
+    const uint nblk = args.K / 32u;
+    device const chonk_block_q8_0 *wrow =
+        (device const chonk_block_q8_0 *)(W + uint64_t(n) * nblk * 34u);
+
+    float acc[NT];
+    #pragma unroll
+    for (uint t = 0u; t < NT; t++) acc[t] = 0.0f;
+
+    for (uint b = lane; b < nblk; b += 32u) {
+        const float d = float(as_type<half>(wrow[b].d));
+        device const packed_char4 *q4 = (device const packed_char4 *)wrow[b].qs;
+        float bsum[NT];
+        #pragma unroll
+        for (uint t = 0u; t < NT; t++) bsum[t] = 0.0f;
+        for (uint g = 0u; g < 8u; g++) {
+            const packed_char4 qv = q4[g];
+            const float w0 = (float)qv.x;
+            const float w1 = (float)qv.y;
+            const float w2 = (float)qv.z;
+            const float w3 = (float)qv.w;
+            #pragma unroll
+            for (uint t = 0u; t < NT; t++) {
+                const float4 xv = ((device const float4 *)(x + uint64_t(t) * args.K + b * 32u))[g];
+                bsum[t] = fma(xv.x, w0, bsum[t]);
+                bsum[t] = fma(xv.y, w1, bsum[t]);
+                bsum[t] = fma(xv.z, w2, bsum[t]);
+                bsum[t] = fma(xv.w, w3, bsum[t]);
+            }
+        }
+        #pragma unroll
+        for (uint t = 0u; t < NT; t++) {
+            acc[t] = fma(bsum[t], d, acc[t]);
+        }
+    }
+    #pragma unroll
+    for (uint t = 0u; t < NT; t++) {
+        float s = simd_sum(acc[t]);
+        if (lane == 0u) {
+            y[uint64_t(t) * args.N + n] =
+                (args.relu_clamp > 0.0f)
+                    ? chonk_relu_sqr_clamp_val(s, args.relu_clamp)
+                    : s;
+        }
+    }
+}
+
 kernel void chonk_ops_linear_q8_0_batch(
-        device const float         *x    [[buffer(0)]], // [T, K] fp32 (T <= 8)
+        device const float         *x    [[buffer(0)]], // [T, K] fp32 (2 <= T <= 8)
         device const uint8_t       *W    [[buffer(1)]], // N rows of Q8_0 blocks
         device float               *y    [[buffer(2)]], // [T, N] fp32
         constant chonk_args_linear &args [[buffer(3)]],
@@ -527,44 +580,16 @@ kernel void chonk_ops_linear_q8_0_batch(
         uint  sg   [[simdgroup_index_in_threadgroup]]) {
     const uint n = tgid.x * 4u + sg;
     if (n >= args.N) return;
-    const uint T = args.T; // <= 8
-
     const uint lane = tid & 31u;
-    const uint nblk = args.K / 32u;
-    device const chonk_block_q8_0 *wrow =
-        (device const chonk_block_q8_0 *)(W + uint64_t(n) * nblk * 34u);
-
-    float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-    for (uint b = lane; b < nblk; b += 32u) {
-        const float d = float(as_type<half>(wrow[b].d));
-        device const packed_char4 *q4 = (device const packed_char4 *)wrow[b].qs;
-        float4 wq[8];
-        for (uint g = 0u; g < 8u; g++) {
-            const packed_char4 qv = q4[g];
-            wq[g] = float4((float)qv.x, (float)qv.y, (float)qv.z, (float)qv.w);
-        }
-        for (uint t = 0u; t < T; t++) {
-            device const float4 *xb4 = (device const float4 *)(x + uint64_t(t) * args.K + b * 32u);
-            float bsum = 0.0f;
-            for (uint g = 0u; g < 8u; g++) {
-                const float4 xv = xb4[g];
-                const float4 wv = wq[g];
-                bsum = fma(xv.x, wv.x, bsum);
-                bsum = fma(xv.y, wv.y, bsum);
-                bsum = fma(xv.z, wv.z, bsum);
-                bsum = fma(xv.w, wv.w, bsum);
-            }
-            acc[t] = fma(bsum, d, acc[t]);
-        }
-    }
-    for (uint t = 0u; t < T; t++) {
-        float s = simd_sum(acc[t]);
-        if (lane == 0u) {
-            y[uint64_t(t) * args.N + n] =
-                (args.relu_clamp > 0.0f)
-                    ? chonk_relu_sqr_clamp_val(s, args.relu_clamp)
-                    : s;
-        }
+    switch (args.T) {
+        case 2u: linear_q8_0_batch_impl<2u>(x, W, y, args, n, lane); return;
+        case 3u: linear_q8_0_batch_impl<3u>(x, W, y, args, n, lane); return;
+        case 4u: linear_q8_0_batch_impl<4u>(x, W, y, args, n, lane); return;
+        case 5u: linear_q8_0_batch_impl<5u>(x, W, y, args, n, lane); return;
+        case 6u: linear_q8_0_batch_impl<6u>(x, W, y, args, n, lane); return;
+        case 7u: linear_q8_0_batch_impl<7u>(x, W, y, args, n, lane); return;
+        case 8u: linear_q8_0_batch_impl<8u>(x, W, y, args, n, lane); return;
+        default: linear_q8_0_batch_impl<1u>(x, W, y, args, n, lane); return;
     }
 }
 
@@ -1046,6 +1071,62 @@ kernel void chonk_ops_gdp_conv1d_silu(
     conv_state[2u * C + c] = w2;
 }
 
+// 15b) chonk_ops_gdp_conv1d_silu_snap — identical to gdp_conv1d_silu, plus
+//      saves post-step conv_state after each t = 0..T-2 into snaps[t, 3, C]
+//      for zero-replay MTP verification rollback.
+kernel void chonk_ops_gdp_conv1d_silu_snap(
+        device const float   *q          [[buffer(0)]],
+        device const float   *k          [[buffer(1)]],
+        device const float   *v          [[buffer(2)]],
+        device float         *conv_state [[buffer(3)]],
+        device const float   *conv_w     [[buffer(4)]],
+        device float         *out_mixed  [[buffer(5)]],
+        device float         *snaps      [[buffer(6)]], // [T-1, 3, C]
+        constant chonk_args_gdp &args    [[buffer(7)]],
+        uint gid [[thread_position_in_grid]]) {
+    const uint T = args.T, H = args.H, D = args.D, V = args.V, R = args.R;
+    const uint qsize = H * D;
+    const uint ksize = H * D * R;
+    const uint vsize = H * V * R;
+    const uint C     = qsize + ksize + vsize;
+    const uint c = gid;
+    if (c >= C) return;
+
+    float w0 = conv_state[0u * C + c];
+    float w1 = conv_state[1u * C + c];
+    float w2 = conv_state[2u * C + c];
+    const float cw0 = conv_w[c * 4u + 0u];
+    const float cw1 = conv_w[c * 4u + 1u];
+    const float cw2 = conv_w[c * 4u + 2u];
+    const float cw3 = conv_w[c * 4u + 3u];
+
+    for (uint t = 0; t < T; t++) {
+        float xt;
+        if (c < qsize)              xt = q[uint64_t(t) * qsize + c];
+        else if (c < qsize + ksize) xt = k[uint64_t(t) * ksize + (c - qsize)];
+        else                        xt = v[uint64_t(t) * vsize + (c - qsize - ksize)];
+
+        float acc = cw0 * w0;
+        acc = fma(cw1, w1, acc);
+        acc = fma(cw2, w2, acc);
+        acc = fma(cw3, xt, acc);
+
+        out_mixed[uint64_t(t) * C + c] = chonk_silu(acc);
+
+        w0 = w1; w1 = w2; w2 = xt;
+        if (t + 1u < T) {
+            device float *dst = snaps + uint64_t(t) * 3u * C;
+            dst[0u * C + c] = w0;
+            dst[1u * C + c] = w1;
+            dst[2u * C + c] = w2;
+        }
+    }
+
+    conv_state[0u * C + c] = w0;
+    conv_state[1u * C + c] = w1;
+    conv_state[2u * C + c] = w2;
+}
+
 // ---------------------------------------------------------------------------
 // 16) chonk_ops_gdp_step — one threadgroup per head h, stepping t = 0..T-1
 //     over FP32 state [H, V, D] (updated in place). Per token:
@@ -1173,6 +1254,131 @@ kernel void chonk_ops_gdp_step(
         }
 
         // -- post-GDP: gate, per-head RMSNorm over j, output --
+        float yval = y_val;
+        if (tid < V)
+            yval = yval * chonk_silu(gate_raw[uint64_t(t) * (H * V) +
+                                              h * V + tid]);
+
+        float val = (tid < V) ? (yval * yval) : 0.0f;
+        val = simd_sum(val);
+        if ((tid & 31u) == 0u) partial[sg] = val;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float tot = partial[0] + partial[1] + partial[2] + partial[3];
+            bcast_rms = rsqrt(tot / (float)V + rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < V) {
+            const float rms = bcast_rms;
+            out[uint64_t(t) * (H * V) + h * V + tid] =
+                (yval * rms) * ssm_norm[h * V + tid];
+        }
+    }
+}
+
+// 16b) chonk_ops_gdp_step_snap — identical to gdp_step, plus saves post-step
+//      FP32 state S[H, V, D] after each t = 0..T-2 into snaps[t, H, V, D]
+//      for zero-replay MTP verification rollback.
+kernel void chonk_ops_gdp_step_snap(
+        device const float   *mixed     [[buffer(0)]],
+        device const float   *alpha_raw [[buffer(1)]],
+        device const float   *beta_raw  [[buffer(2)]],
+        device const float   *gate_raw  [[buffer(3)]],
+        device const float   *ssm_a     [[buffer(4)]],
+        device const float   *ssm_dt_b  [[buffer(5)]],
+        device const float   *ssm_norm  [[buffer(6)]],
+        device float         *state     [[buffer(7)]],
+        device float         *out       [[buffer(8)]],
+        device float         *snaps     [[buffer(9)]], // [T-1, H, V, D]
+        constant chonk_args_gdp &args   [[buffer(10)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint T = args.T, H = args.H, D = args.D, V = args.V, R = args.R;
+    const float rms_eps = args.rms_eps;
+    const uint h = tgid;
+    if (h >= H) return;
+
+    const uint qsize = H * D;
+    const uint ksize = H * D * R;
+    const uint voff  = qsize + ksize;
+    const uint C     = voff + H * V * R;
+    const float inv_sqrt_D = 1.0f / sqrt((float)D);
+
+    device float *S = state + uint64_t(h) * V * D;
+
+    threadgroup float partial[4];
+    threadgroup float qscale_tg;
+    threadgroup float bcast_kscale;
+    threadgroup float bcast_rms;
+
+    for (uint t = 0; t < T; t++) {
+        device const float *qr = mixed + uint64_t(t) * C + h * D;
+        {
+            float acc = 0.0f;
+            for (uint i = tid; i < D; i += 128u) acc = fma(qr[i], qr[i], acc);
+            acc = simd_sum(acc);
+            if ((tid & 31u) == 0u) partial[sg] = acc;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u)
+                qscale_tg = chonk_l2_scale(partial[0] + partial[1] +
+                                               partial[2] + partial[3], 1e-6f);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const float g     = chonk_softplus(alpha_raw[uint64_t(t) * H + h] +
+                                           ssm_dt_b[h]) * ssm_a[h];
+        const float exp_g = exp(g);
+        float y_val = 0.0f;
+
+        for (uint r = 0; r < R; r++) {
+            device const float *kr = mixed + uint64_t(t) * C + qsize +
+                                     (r * H + h) * D;
+            device const float *vr = mixed + uint64_t(t) * C + voff +
+                                     (r * H + h) * V;
+            {
+                float acc = 0.0f;
+                for (uint i = tid; i < D; i += 128u)
+                    acc = fma(kr[i], kr[i], acc);
+                acc = simd_sum(acc);
+                if ((tid & 31u) == 0u) partial[sg] = acc;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u)
+                    bcast_kscale = chonk_l2_scale(partial[0] + partial[1] +
+                                                  partial[2] + partial[3],
+                                                  1e-6f);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const float kscale = bcast_kscale;
+            const float beta =
+                chonk_sigmoid(beta_raw[uint64_t(t) * (H * R) + r * H + h]);
+
+            for (uint j = tid; j < V; j += 128u) {
+                device float *Sj = S + j * D;
+                if (r == 0u) {
+                    for (uint i = 0; i < D; i++) Sj[i] = Sj[i] * exp_g;
+                }
+                float pred = 0.0f;
+                for (uint i = 0; i < D; i++)
+                    pred = fma(Sj[i], kscale * kr[i], pred);
+                const float delta = (vr[j] - pred) * beta;
+                for (uint i = 0; i < D; i++)
+                    Sj[i] = fma(delta, kscale * kr[i], Sj[i]);
+                if (r == R - 1u) {
+                    const float qsc = qscale_tg;
+                    float ydot = 0.0f;
+                    for (uint i = 0; i < D; i++)
+                        ydot = fma(Sj[i], qsc * qr[i], ydot);
+                    y_val = ydot * inv_sqrt_D;
+                    if (t + 1u < T) {
+                        device float *dst = snaps + (uint64_t(t) * H + h) * V * D + j * D;
+                        for (uint i = 0; i < D; i++) dst[i] = Sj[i];
+                    }
+                }
+            }
+        }
+
         float yval = y_val;
         if (tid < V)
             yval = yval * chonk_silu(gate_raw[uint64_t(t) * (H * V) +
@@ -1522,8 +1728,72 @@ struct chonk_args_mqa_paged {
 };
 static_assert(sizeof(chonk_args_mqa_paged) == 48, "chonk_args_mqa_paged == 48 B");
 
+template <uint NB>
+static inline void moe_up_grp_chunk(
+        device const float             *x_lat,
+        device const chonk_block_mxfp4 *wrow,
+        device const uint32_t          *grp_pairs,
+        device float                   *out_mid,
+        constant chonk_args_moe_grp    &args,
+        uint start, uint off, uint f, uint lane) {
+    const uint nblk = args.D_lat / 32u;
+    uint32_t ts[NB], js[NB];
+    float acc[NB];
+    #pragma unroll
+    for (uint c = 0u; c < NB; c++) {
+        uint32_t p = grp_pairs[start + off + c];
+        ts[c] = p >> 4;
+        js[c] = p & 15u;
+        acc[c] = 0.0f;
+    }
+    for (uint b = lane; b < nblk; b += 32u) {
+        const float d = chonk_e8m0_to_f32_half(wrow[b].e);
+        device const packed_uchar4 *q4 = (device const packed_uchar4 *)wrow[b].qs;
+        float bsum[NB];
+        #pragma unroll
+        for (uint c = 0u; c < NB; c++) bsum[c] = 0.0f;
+        for (uint g = 0u; g < 4u; g++) {
+            const packed_uchar4 qv = q4[g];
+            const float l0 = (float)kvalues_fp4[qv.x & 0x0Fu];
+            const float h0 = (float)kvalues_fp4[qv.x >> 4];
+            const float l1 = (float)kvalues_fp4[qv.y & 0x0Fu];
+            const float h1 = (float)kvalues_fp4[qv.y >> 4];
+            const float l2 = (float)kvalues_fp4[qv.z & 0x0Fu];
+            const float h2 = (float)kvalues_fp4[qv.z >> 4];
+            const float l3 = (float)kvalues_fp4[qv.w & 0x0Fu];
+            const float h3 = (float)kvalues_fp4[qv.w >> 4];
+            #pragma unroll
+            for (uint c = 0u; c < NB; c++) {
+                device const float4 *xb4 = (device const float4 *)(x_lat + uint64_t(ts[c]) * args.D_lat + b * 32u);
+                const float4 xlo = xb4[g];
+                const float4 xhi = xb4[g + 4u];
+                bsum[c] = fma(xlo.x, l0, bsum[c]);
+                bsum[c] = fma(xhi.x, h0, bsum[c]);
+                bsum[c] = fma(xlo.y, l1, bsum[c]);
+                bsum[c] = fma(xhi.y, h1, bsum[c]);
+                bsum[c] = fma(xlo.z, l2, bsum[c]);
+                bsum[c] = fma(xhi.z, h2, bsum[c]);
+                bsum[c] = fma(xlo.w, l3, bsum[c]);
+                bsum[c] = fma(xhi.w, h3, bsum[c]);
+            }
+        }
+        #pragma unroll
+        for (uint c = 0u; c < NB; c++) {
+            acc[c] = fma(bsum[c], d, acc[c]);
+        }
+    }
+    #pragma unroll
+    for (uint c = 0u; c < NB; c++) {
+        float s = simd_sum(acc[c]);
+        if (lane == 0u) {
+            out_mid[(uint64_t(ts[c]) * args.k + js[c]) * args.D_ff + f] =
+                chonk_relu_sqr_clamp_val(s, args.relu_clamp);
+        }
+    }
+}
+
 // 20) chonk_ops_moe_mxfp4_up_grouped — reads each active expert's MXFP4 W_up
-//     ONCE per micro-batch of up to 8 tokens that routed to it.
+//     ONCE per micro-batch of up to 4 tokens (register-specialized NB=1..4!).
 //     Grid (ceil(D_ff/4), n_active, 1), TG (128, 1, 1).
 kernel void chonk_ops_moe_mxfp4_up_grouped(
         device const float          *x_lat     [[buffer(0)]],
@@ -1552,60 +1822,79 @@ kernel void chonk_ops_moe_mxfp4_up_grouped(
     device const chonk_block_mxfp4 *wrow =
         (device const chonk_block_mxfp4 *)(pool + base + uint64_t(f) * nblk * 17u);
 
-    for (uint off = 0u; off < count; off += 8u) {
-        const uint nb = min(8u, count - off);
-        uint32_t ts[8], js[8];
-        float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-        for (uint c = 0u; c < nb; c++) {
-            uint32_t p = grp_pairs[start + off + c];
-            ts[c] = p >> 4;
-            js[c] = p & 15u;
+    for (uint off = 0u; off < count; off += 4u) {
+        const uint nb = min(4u, count - off);
+        if      (nb == 1u) moe_up_grp_chunk<1u>(x_lat, wrow, grp_pairs, out_mid, args, start, off, f, lane);
+        else if (nb == 2u) moe_up_grp_chunk<2u>(x_lat, wrow, grp_pairs, out_mid, args, start, off, f, lane);
+        else if (nb == 3u) moe_up_grp_chunk<3u>(x_lat, wrow, grp_pairs, out_mid, args, start, off, f, lane);
+        else               moe_up_grp_chunk<4u>(x_lat, wrow, grp_pairs, out_mid, args, start, off, f, lane);
+    }
+}
+
+template <uint NB>
+static inline void moe_down_grp_chunk(
+        device const float             *mid,
+        device const chonk_block_mxfp4 *wrow,
+        device const uint32_t          *grp_pairs,
+        device float                   *pair_lat,
+        constant chonk_args_moe_grp    &args,
+        uint start, uint off, uint d, uint lane) {
+    const uint nblk = args.D_ff / 32u;
+    uint32_t tjs[NB];
+    float acc[NB];
+    #pragma unroll
+    for (uint c = 0u; c < NB; c++) {
+        uint32_t p = grp_pairs[start + off + c];
+        tjs[c] = (p >> 4) * args.k + (p & 15u);
+        acc[c] = 0.0f;
+    }
+    for (uint b = lane; b < nblk; b += 32u) {
+        const float sc = chonk_e8m0_to_f32_half(wrow[b].e);
+        device const packed_uchar4 *q4 = (device const packed_uchar4 *)wrow[b].qs;
+        float bsum[NB];
+        #pragma unroll
+        for (uint c = 0u; c < NB; c++) bsum[c] = 0.0f;
+        for (uint g = 0u; g < 4u; g++) {
+            const packed_uchar4 qv = q4[g];
+            const float l0 = (float)kvalues_fp4[qv.x & 0x0Fu];
+            const float h0 = (float)kvalues_fp4[qv.x >> 4];
+            const float l1 = (float)kvalues_fp4[qv.y & 0x0Fu];
+            const float h1 = (float)kvalues_fp4[qv.y >> 4];
+            const float l2 = (float)kvalues_fp4[qv.z & 0x0Fu];
+            const float h2 = (float)kvalues_fp4[qv.z >> 4];
+            const float l3 = (float)kvalues_fp4[qv.w & 0x0Fu];
+            const float h3 = (float)kvalues_fp4[qv.w >> 4];
+            #pragma unroll
+            for (uint c = 0u; c < NB; c++) {
+                device const float4 *mb4 = (device const float4 *)(mid + uint64_t(tjs[c]) * args.D_ff + b * 32u);
+                const float4 mlo = mb4[g];
+                const float4 mhi = mb4[g + 4u];
+                bsum[c] = fma(mlo.x, l0, bsum[c]);
+                bsum[c] = fma(mhi.x, h0, bsum[c]);
+                bsum[c] = fma(mlo.y, l1, bsum[c]);
+                bsum[c] = fma(mhi.y, h1, bsum[c]);
+                bsum[c] = fma(mlo.z, l2, bsum[c]);
+                bsum[c] = fma(mhi.z, h2, bsum[c]);
+                bsum[c] = fma(mlo.w, l3, bsum[c]);
+                bsum[c] = fma(mhi.w, h3, bsum[c]);
+            }
         }
-        for (uint b = lane; b < nblk; b += 32u) {
-            const float d = chonk_e8m0_to_f32_half(wrow[b].e);
-            device const packed_uchar4 *q4 = (device const packed_uchar4 *)wrow[b].qs;
-            float4 wlo[4], whi[4];
-            for (uint g = 0u; g < 4u; g++) {
-                const packed_uchar4 qv = q4[g];
-                wlo[g] = float4((float)kvalues_fp4[qv.x & 0x0Fu],
-                                (float)kvalues_fp4[qv.y & 0x0Fu],
-                                (float)kvalues_fp4[qv.z & 0x0Fu],
-                                (float)kvalues_fp4[qv.w & 0x0Fu]);
-                whi[g] = float4((float)kvalues_fp4[qv.x >> 4],
-                                (float)kvalues_fp4[qv.y >> 4],
-                                (float)kvalues_fp4[qv.z >> 4],
-                                (float)kvalues_fp4[qv.w >> 4]);
-            }
-            for (uint c = 0u; c < nb; c++) {
-                device const float4 *xb4 = (device const float4 *)(x_lat + uint64_t(ts[c]) * args.D_lat + b * 32u);
-                float bsum = 0.0f;
-                for (uint g = 0u; g < 4u; g++) {
-                    const float4 xlo = xb4[g];
-                    const float4 xhi = xb4[g + 4u];
-                    bsum = fma(xlo.x, wlo[g].x, bsum);
-                    bsum = fma(xhi.x, whi[g].x, bsum);
-                    bsum = fma(xlo.y, wlo[g].y, bsum);
-                    bsum = fma(xhi.y, whi[g].y, bsum);
-                    bsum = fma(xlo.z, wlo[g].z, bsum);
-                    bsum = fma(xhi.z, whi[g].z, bsum);
-                    bsum = fma(xlo.w, wlo[g].w, bsum);
-                    bsum = fma(xhi.w, whi[g].w, bsum);
-                }
-                acc[c] = fma(bsum, d, acc[c]);
-            }
+        #pragma unroll
+        for (uint c = 0u; c < NB; c++) {
+            acc[c] = fma(bsum[c], sc, acc[c]);
         }
-        for (uint c = 0u; c < nb; c++) {
-            float s = simd_sum(acc[c]);
-            if (lane == 0u) {
-                out_mid[(uint64_t(ts[c]) * args.k + js[c]) * args.D_ff + f] =
-                    chonk_relu_sqr_clamp_val(s, args.relu_clamp);
-            }
+    }
+    #pragma unroll
+    for (uint c = 0u; c < NB; c++) {
+        float s = simd_sum(acc[c]);
+        if (lane == 0u) {
+            pair_lat[uint64_t(tjs[c]) * args.D_lat + d] = s;
         }
     }
 }
 
 // 21) chonk_ops_moe_mxfp4_down_grouped — reads each active expert's MXFP4
-//     W_down ONCE per micro-batch of up to 8 tokens, writing pair_lat[t, j, d].
+//     W_down ONCE per micro-batch of up to 4 tokens (register-specialized NB=1..4!).
 //     Grid (ceil(D_lat/4), n_active, 1), TG (128, 1, 1).
 kernel void chonk_ops_moe_mxfp4_down_grouped(
         device const float          *mid       [[buffer(0)]], // [T, k, D_ff]
@@ -1636,53 +1925,12 @@ kernel void chonk_ops_moe_mxfp4_down_grouped(
     device const chonk_block_mxfp4 *wrow =
         (device const chonk_block_mxfp4 *)(pool + base + uint64_t(d) * nblk * 17u);
 
-    for (uint off = 0u; off < count; off += 8u) {
-        const uint nb = min(8u, count - off);
-        uint32_t tjs[8];
-        float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-        for (uint c = 0u; c < nb; c++) {
-            uint32_t p = grp_pairs[start + off + c];
-            tjs[c] = (p >> 4) * args.k + (p & 15u);
-        }
-        for (uint b = lane; b < nblk; b += 32u) {
-            const float sc = chonk_e8m0_to_f32_half(wrow[b].e);
-            device const packed_uchar4 *q4 = (device const packed_uchar4 *)wrow[b].qs;
-            float4 wlo[4], whi[4];
-            for (uint g = 0u; g < 4u; g++) {
-                const packed_uchar4 qv = q4[g];
-                wlo[g] = float4((float)kvalues_fp4[qv.x & 0x0Fu],
-                                (float)kvalues_fp4[qv.y & 0x0Fu],
-                                (float)kvalues_fp4[qv.z & 0x0Fu],
-                                (float)kvalues_fp4[qv.w & 0x0Fu]);
-                whi[g] = float4((float)kvalues_fp4[qv.x >> 4],
-                                (float)kvalues_fp4[qv.y >> 4],
-                                (float)kvalues_fp4[qv.z >> 4],
-                                (float)kvalues_fp4[qv.w >> 4]);
-            }
-            for (uint c = 0u; c < nb; c++) {
-                device const float4 *mb4 = (device const float4 *)(mid + uint64_t(tjs[c]) * args.D_ff + b * 32u);
-                float bsum = 0.0f;
-                for (uint g = 0u; g < 4u; g++) {
-                    const float4 mlo = mb4[g];
-                    const float4 mhi = mb4[g + 4u];
-                    bsum = fma(mlo.x, wlo[g].x, bsum);
-                    bsum = fma(mhi.x, whi[g].x, bsum);
-                    bsum = fma(mlo.y, wlo[g].y, bsum);
-                    bsum = fma(mhi.y, whi[g].y, bsum);
-                    bsum = fma(mlo.z, wlo[g].z, bsum);
-                    bsum = fma(mhi.z, whi[g].z, bsum);
-                    bsum = fma(mlo.w, wlo[g].w, bsum);
-                    bsum = fma(mhi.w, whi[g].w, bsum);
-                }
-                acc[c] = fma(bsum, sc, acc[c]);
-            }
-        }
-        for (uint c = 0u; c < nb; c++) {
-            float s = simd_sum(acc[c]);
-            if (lane == 0u) {
-                pair_lat[uint64_t(tjs[c]) * args.D_lat + d] = s;
-            }
-        }
+    for (uint off = 0u; off < count; off += 4u) {
+        const uint nb = min(4u, count - off);
+        if      (nb == 1u) moe_down_grp_chunk<1u>(mid, wrow, grp_pairs, pair_lat, args, start, off, d, lane);
+        else if (nb == 2u) moe_down_grp_chunk<2u>(mid, wrow, grp_pairs, pair_lat, args, start, off, d, lane);
+        else if (nb == 3u) moe_down_grp_chunk<3u>(mid, wrow, grp_pairs, pair_lat, args, start, off, d, lane);
+        else               moe_down_grp_chunk<4u>(mid, wrow, grp_pairs, pair_lat, args, start, off, d, lane);
     }
 }
 

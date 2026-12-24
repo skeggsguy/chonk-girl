@@ -34,7 +34,9 @@ enum {
     K_MOE_MXFP4_UP,
     K_MOE_MXFP4_DOWN_ACC,
     K_GDP_CONV,
+    K_GDP_CONV_SNAP,
     K_GDP_STEP,
+    K_GDP_STEP_SNAP,
     K_KV_STORE_Q8,
     K_INDEXER_SCORE,
     K_INDEXER_TOPK,
@@ -68,7 +70,9 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_moe_mxfp4_up",
     "chonk_ops_moe_mxfp4_down_acc",
     "chonk_ops_gdp_conv1d_silu",
+    "chonk_ops_gdp_conv1d_silu_snap",
     "chonk_ops_gdp_step",
+    "chonk_ops_gdp_step_snap",
     "chonk_ops_kv_store_q8",
     "chonk_ops_indexer_score",
     "chonk_ops_indexer_topk",
@@ -376,6 +380,25 @@ bool chonk_ops_gdp_conv1d_silu(chonk_ops_ctx       *ops,
                     GRID_DIV(C), 1);
 }
 
+bool chonk_ops_gdp_conv1d_silu_snap(chonk_ops_ctx       *ops,
+                                    chonk_metal_cmd      *cmd,
+                                    chonk_metal_buf_arg_t q,
+                                    chonk_metal_buf_arg_t k,
+                                    chonk_metal_buf_arg_t v,
+                                    chonk_metal_buf_arg_t conv_state,
+                                    chonk_metal_buf_arg_t conv_w,
+                                    chonk_metal_buf_arg_t out_mixed,
+                                    chonk_metal_buf_arg_t snaps,
+                                    uint32_t T, uint32_t H, uint32_t D,
+                                    uint32_t V, uint32_t R) {
+    chonk_args_gdp_t args = { T, H, D, V, R, 0.0f };
+    const chonk_metal_buf_arg_t bufs[7] = { q, k, v, conv_state, conv_w,
+                                            out_mixed, snaps };
+    const uint32_t C = H * (D + R * (D + V));
+    return dispatch(ops, K_GDP_CONV_SNAP, cmd, bufs, 7, &args, sizeof(args),
+                    GRID_DIV(C), 1);
+}
+
 bool chonk_ops_gdp_step(chonk_ops_ctx       *ops,
                         chonk_metal_cmd      *cmd,
                         chonk_metal_buf_arg_t mixed,
@@ -394,6 +417,28 @@ bool chonk_ops_gdp_step(chonk_ops_ctx       *ops,
                                             gate_raw, ssm_a, ssm_dt_b,
                                             ssm_norm, state, out };
     return dispatch(ops, K_GDP_STEP, cmd, bufs, 9, &args, sizeof(args), H, 1);
+}
+
+bool chonk_ops_gdp_step_snap(chonk_ops_ctx       *ops,
+                             chonk_metal_cmd      *cmd,
+                             chonk_metal_buf_arg_t mixed,
+                             chonk_metal_buf_arg_t alpha_raw,
+                             chonk_metal_buf_arg_t beta_raw,
+                             chonk_metal_buf_arg_t gate_raw,
+                             chonk_metal_buf_arg_t ssm_a,
+                             chonk_metal_buf_arg_t ssm_dt_b,
+                             chonk_metal_buf_arg_t ssm_norm,
+                             chonk_metal_buf_arg_t state,
+                             chonk_metal_buf_arg_t out,
+                             chonk_metal_buf_arg_t snaps,
+                             uint32_t T, uint32_t H, uint32_t D, uint32_t V,
+                             uint32_t R, float rms_eps) {
+    chonk_args_gdp_t args = { T, H, D, V, R, rms_eps };
+    const chonk_metal_buf_arg_t bufs[10] = { mixed, alpha_raw, beta_raw,
+                                             gate_raw, ssm_a, ssm_dt_b,
+                                             ssm_norm, state, out, snaps };
+    return dispatch(ops, K_GDP_STEP_SNAP, cmd, bufs, 10, &args, sizeof(args),
+                    H, 1);
 }
 
 /* ------------------------------------------------------------------ */

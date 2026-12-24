@@ -505,6 +505,159 @@ static int verify_goldens(chonk_model_t *m, const char *goldens_dir, bool show_p
 }
 
 /* ------------------------------------------------------------------ */
+/* Native MTP Layer 40 verification & K=1..4 sweep                     */
+/* ------------------------------------------------------------------ */
+
+static int verify_mtp(chonk_model_t *m, const char *gdir, uint32_t n_gen, float p_min) {
+    if (!chonk_model_has_mtp(m)) {
+        fprintf(stderr, "verify_mtp requires --mtp <path>\n");
+        return 1;
+    }
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/prompt_tokens.json", gdir);
+    int32_t *prompt_ids = NULL;
+    uint32_t n_prompt = 0;
+    if (load_json_token_ids(path, &prompt_ids, &n_prompt) != 0) {
+        fprintf(stderr, "failed to load %s\n", path);
+        return 1;
+    }
+
+    const uint32_t V = chonk_model_hparams(m)->vocab_size;
+    float *logits = (float *)malloc((size_t)(CHONK_MTP_MAX_K + 1u) * V * sizeof(float));
+    int32_t *base_ids = (int32_t *)malloc((size_t)n_gen * sizeof(int32_t));
+    int32_t *mtp_ids  = (int32_t *)malloc((size_t)n_gen * sizeof(int32_t));
+    if (!logits || !base_ids || !mtp_ids) {
+        free(logits); free(base_ids); free(mtp_ids); free(prompt_ids);
+        return 1;
+    }
+
+    /* Warmup + baseline greedy decode (no MTP). */
+    printf("=== MTP Verification: Baseline greedy (%u tokens) ===\n", n_gen);
+    chonk_model_reset_state(m);
+    if (chonk_model_forward(m, prompt_ids, n_prompt, logits, NULL, NULL, NULL) != 0) goto fail;
+    /* One warmup pass so desk is warm for both base and MTP apples-to-apples. */
+    for (uint32_t i = 0; i < n_gen; i++) {
+        base_ids[i] = argmax_f32(logits, V);
+        if (i + 1 < n_gen) {
+            if (chonk_model_forward(m, &base_ids[i], 1, logits, NULL, NULL, NULL) != 0) goto fail;
+        }
+    }
+    chonk_model_reset_state(m);
+    if (chonk_model_forward(m, prompt_ids, n_prompt, logits, NULL, NULL, NULL) != 0) goto fail;
+    double base_t0 = now_ms();
+    for (uint32_t i = 0; i < n_gen; i++) {
+        int32_t tok = argmax_f32(logits, V);
+        if (tok != base_ids[i]) {
+            fprintf(stderr, "baseline non-deterministic at %u\n", i);
+            goto fail;
+        }
+        if (i + 1 < n_gen) {
+            if (chonk_model_forward(m, &tok, 1, logits, NULL, NULL, NULL) != 0) goto fail;
+        }
+    }
+    double base_ms = now_ms() - base_t0;
+    double base_tps = (double)(n_gen - 1u) / (base_ms / 1000.0);
+    printf("  [base warm] %u tok in %.1f ms (%.2f tok/s)\n", n_gen - 1u, base_ms, base_tps);
+
+    int all_pass = 1;
+    for (uint32_t K = 1u; K <= CHONK_MTP_MAX_K; K++) {
+        chonk_model_reset_state(m);
+        double pf0 = now_ms();
+        if (chonk_model_forward_mtp_prefill(m, prompt_ids, n_prompt, logits, NULL) != 0) goto fail;
+        double pf_ms = now_ms() - pf0;
+
+        uint32_t out_n = 0;
+        int32_t id_last = argmax_f32(logits, V);
+        mtp_ids[out_n++] = id_last;
+
+        uint64_t total_drafted = 0, total_accepted = 0, rounds = 0;
+        double draft_ms_acc = 0.0, verify_ms_acc = 0.0, commit_ms_acc = 0.0;
+        double dec0 = now_ms();
+
+        while (out_n < n_gen) {
+            uint32_t rem = n_gen - out_n;
+            uint32_t k_req = K;
+            if (k_req >= rem) k_req = rem - 1u;
+            int32_t draft[CHONK_MTP_MAX_K];
+            int nd = 0;
+            if (k_req > 0) {
+                double t0 = now_ms();
+                nd = chonk_model_mtp_draft(m, id_last, k_req, 0.0f, p_min, NULL, draft, NULL, NULL);
+                draft_ms_acc += now_ms() - t0;
+                if (nd < 0) goto fail;
+            }
+            double tv0 = now_ms();
+            if (chonk_model_mtp_verify(m, id_last, draft, (uint32_t)nd, logits, NULL) != 0) goto fail;
+            verify_ms_acc += now_ms() - tv0;
+
+            uint32_t n_acc = 0;
+            int32_t bonus = 0;
+            for (int j = 0; j < nd; j++) {
+                int32_t tgt = argmax_f32(logits + (size_t)j * V, V);
+                if (tgt == draft[j]) {
+                    n_acc++;
+                } else {
+                    bonus = tgt;
+                    break;
+                }
+            }
+            if ((int)n_acc == nd) {
+                bonus = argmax_f32(logits + (size_t)nd * V, V);
+            }
+
+            double tc0 = now_ms();
+            if (chonk_model_mtp_commit(m, n_acc, draft, NULL) != 0) goto fail;
+            commit_ms_acc += now_ms() - tc0;
+
+            for (uint32_t j = 0; j < n_acc && out_n < n_gen; j++) {
+                mtp_ids[out_n++] = draft[j];
+            }
+            if (out_n < n_gen) {
+                mtp_ids[out_n++] = bonus;
+            }
+            id_last = bonus;
+            total_drafted += (uint64_t)nd;
+            total_accepted += (uint64_t)n_acc;
+            rounds++;
+        }
+        double dec_ms = now_ms() - dec0;
+        double tps = (double)(n_gen - 1u) / (dec_ms / 1000.0);
+
+        uint32_t exact = 0;
+        int32_t first_diff = -1;
+        for (uint32_t i = 0; i < n_gen; i++) {
+            if (mtp_ids[i] == base_ids[i]) exact++;
+            else if (first_diff < 0) first_diff = (int32_t)i;
+        }
+        double acc_pct = total_drafted ? (100.0 * (double)total_accepted / (double)total_drafted) : 0.0;
+        printf("  [MTP K=%u] exact=%u/%u (first_diff=%d) | %.2f tok/s (%.2fx base) | "
+               "acc=%.1f%% (%llu/%llu, %.2f tok/rnd) | pf=%.1fms draft=%.1fms verify=%.1fms commit=%.1fms\n",
+               K, exact, n_gen, first_diff, tps, tps / base_tps, acc_pct,
+               (unsigned long long)total_accepted, (unsigned long long)total_drafted,
+               rounds ? (double)(n_gen - 1u) / (double)rounds : 0.0,
+               pf_ms, draft_ms_acc, verify_ms_acc, commit_ms_acc);
+        if (exact != n_gen) all_pass = 0;
+    }
+
+    uint64_t sb = 0, db = 0, kb = 0, scb = 0;
+    chonk_model_mem_bytes(m, &sb, &db, &kb, &scb);
+    printf("[memory+mtp] staff+mtp=%.2f GiB, desk=%.2f GiB, kv+state+snaps=%.1f MiB, scratch=%.1f MiB, total=%.2f GiB\n",
+           (double)sb / (1024.0 * 1024.0 * 1024.0),
+           (double)db / (1024.0 * 1024.0 * 1024.0),
+           (double)kb / (1024.0 * 1024.0),
+           (double)scb / (1024.0 * 1024.0),
+           (double)(sb + db + kb + scb) / (1024.0 * 1024.0 * 1024.0));
+    printf("=== MTP VERIFICATION: %s ===\n", all_pass ? "PASSED" : "FAILED");
+
+    free(logits); free(base_ids); free(mtp_ids); free(prompt_ids);
+    return all_pass ? 0 : 1;
+
+fail:
+    free(logits); free(base_ids); free(mtp_ids); free(prompt_ids);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -512,11 +665,15 @@ static void usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s --model <gguf> [options]\n"
             "  --mirror <gguf>             Optional 2nd SSD mirror shard-1 path\n"
-            "  --desk-mib <N>              Expert desk pool MiB (default: 16384)\n"
-            "  --max-seq <N>               Max sequence length (default: 4096)\n"
-            "  --max-batch <N>             Max batch tokens (default: 256)\n"
+            "  --mtp <gguf>                Optional native MTP Layer 40 GGUF path\n"
+            "  --mtp-k <1..4>              MTP draft length K (default: 3)\n"
+            "  --mtp-p-min <F>             MTP early-stop min prob (default: 0.0)\n"
+            "  --desk-mib <N>              Expert desk pool MiB (default: 32768)\n"
+            "  --max-seq <N>               Max sequence length (default: 409600)\n"
+            "  --max-batch <N>             Max batch tokens (default: 512)\n"
             "  --verify-tokenizer <dir>    Verify Tekken v15 probes (Tier 1)\n"
             "  --verify-goldens <dir>      Verify full-model goldens (Tier 2)\n"
+            "  --verify-mtp <dir>          Verify MTP greedy parity + K=1..4 sweep\n"
             "  --prompt <text>             Run prompt generation\n"
             "  -n <N>                      Tokens to generate (default: 64)\n"
             "  --temp <F>                  Sampling temp (default: 0.0 greedy)\n"
@@ -530,8 +687,11 @@ int main(int argc, char **argv) {
     cfg.verbose = true;
     const char *verify_tok_dir = NULL;
     const char *verify_gold_dir = NULL;
+    const char *verify_mtp_dir = NULL;
     const char *prompt = NULL;
     uint32_t n_gen = 64;
+    uint32_t mtp_k = 2;
+    float mtp_p_min = 0.4f;
     float temp = 0.0f;
     uint64_t seed = 42;
     bool profile = false;
@@ -539,11 +699,15 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) cfg.model_path = argv[++i];
         else if (strcmp(argv[i], "--mirror") == 0 && i + 1 < argc) cfg.mirror_path = argv[++i];
+        else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) cfg.mtp_path = argv[++i];
+        else if (strcmp(argv[i], "--mtp-k") == 0 && i + 1 < argc) mtp_k = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--mtp-p-min") == 0 && i + 1 < argc) mtp_p_min = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--desk-mib") == 0 && i + 1 < argc) cfg.desk_mib = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) cfg.max_seq_len = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-batch") == 0 && i + 1 < argc) cfg.max_batch_tokens = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--verify-tokenizer") == 0 && i + 1 < argc) verify_tok_dir = argv[++i];
         else if (strcmp(argv[i], "--verify-goldens") == 0 && i + 1 < argc) verify_gold_dir = argv[++i];
+        else if (strcmp(argv[i], "--verify-mtp") == 0 && i + 1 < argc) verify_mtp_dir = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) n_gen = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
@@ -551,6 +715,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--profile") == 0) profile = true;
         else { usage(argv[0]); return 2; }
     }
+    (void)mtp_k; (void)mtp_p_min;
 
     if (!cfg.model_path) {
         usage(argv[0]);
@@ -567,6 +732,8 @@ int main(int argc, char **argv) {
     int rc = 0;
     if (verify_gold_dir) {
         rc = verify_goldens(m, verify_gold_dir, profile);
+    } else if (verify_mtp_dir) {
+        rc = verify_mtp(m, verify_mtp_dir, n_gen, mtp_p_min);
     } else if (prompt) {
         chonk_tokenizer_t *tok = chonk_tok_load_gguf(cfg.model_path);
         if (!tok) { chonk_model_free(m); return 1; }
@@ -580,47 +747,134 @@ int main(int argc, char **argv) {
             return 1;
         }
         const uint32_t V = chonk_model_hparams(m)->vocab_size;
-        float *logits = (float *)malloc((size_t)V * sizeof(float));
+        const bool use_mtp = chonk_model_has_mtp(m) && mtp_k > 0;
+        float *logits = (float *)malloc((size_t)(use_mtp ? (CHONK_MTP_MAX_K + 1u) : 1u) * V * sizeof(float));
+        float *draft_probs = (use_mtp && temp > 0.0f)
+                                 ? (float *)malloc((size_t)CHONK_MTP_MAX_K * V * sizeof(float))
+                                 : NULL;
+        float *tgt_probs   = (use_mtp && temp > 0.0f)
+                                 ? (float *)malloc((size_t)V * sizeof(float))
+                                 : NULL;
         chonk_sampler_params_t sp = chonk_sampler_params_default();
         sp.temp = temp;
         sp.seed = seed;
         chonk_rng_t rng = chonk_rng_init(seed);
+        uint64_t mtp_rng = seed ^ 0xA5A5A5A55A5A5A5AULL;
 
         chonk_model_profile_t pp = {0}, dp = {0};
         double t0 = now_ms();
-        rc = chonk_model_forward(m, ptoks, (uint32_t)n_ptoks, logits, NULL, NULL, &pp);
+        rc = use_mtp
+                 ? chonk_model_forward_mtp_prefill(m, ptoks, (uint32_t)n_ptoks, logits, &pp)
+                 : chonk_model_forward(m, ptoks, (uint32_t)n_ptoks, logits, NULL, NULL, &pp);
         double t_pf = now_ms() - t0;
 
         chonk_utf8_carry_t carry = {0};
         int32_t hist[64];
         int32_t n_hist = 0;
-        for (uint32_t i = 0; i < n_gen && rc == 0; i++) {
-            int32_t id = chonk_sampler_sample(logits, (int32_t)V, &sp, hist, n_hist, NULL, &rng);
-            if (id == chonk_tok_eos_id(tok)) break;
-            uint8_t raw[256];
-            size_t rlen = 0;
-            if (chonk_tok_decode_piece(tok, id, false, raw, sizeof(raw), &rlen) == 0 && rlen > 0) {
-                char out[512];
-                size_t olen = chonk_tok_utf8_stream_push(&carry, raw, rlen, out, sizeof(out));
-                if (olen > 0) { fwrite(out, 1, olen, stdout); fflush(stdout); }
+        uint32_t emitted = 0;
+        double dec0 = now_ms();
+        if (!use_mtp) {
+            for (uint32_t i = 0; i < n_gen && rc == 0; i++) {
+                int32_t id = chonk_sampler_sample(logits, (int32_t)V, &sp, hist, n_hist, NULL, &rng);
+                if (id == chonk_tok_eos_id(tok)) break;
+                emitted++;
+                uint8_t raw[256];
+                size_t rlen = 0;
+                if (chonk_tok_decode_piece(tok, id, false, raw, sizeof(raw), &rlen) == 0 && rlen > 0) {
+                    char out[512];
+                    size_t olen = chonk_tok_utf8_stream_push(&carry, raw, rlen, out, sizeof(out));
+                    if (olen > 0) { fwrite(out, 1, olen, stdout); fflush(stdout); }
+                }
+                if (n_hist < 64) hist[n_hist++] = id;
+                else { memmove(hist, hist + 1, 63 * sizeof(int32_t)); hist[63] = id; }
+                if (i + 1 < n_gen) {
+                    rc = chonk_model_forward(m, &id, 1, logits, NULL, NULL, &dp);
+                }
             }
-            if (n_hist < 64) hist[n_hist++] = id;
-            else { memmove(hist, hist + 1, 63 * sizeof(int32_t)); hist[63] = id; }
-            if (i + 1 < n_gen) {
-                rc = chonk_model_forward(m, &id, 1, logits, NULL, NULL, &dp);
+        } else if (rc == 0) {
+            int32_t id_last = chonk_sampler_sample(logits, (int32_t)V, &sp, hist, n_hist, NULL, &rng);
+            while (emitted < n_gen && rc == 0) {
+                if (id_last == chonk_tok_eos_id(tok)) break;
+                uint8_t raw[256]; size_t rlen = 0;
+                if (chonk_tok_decode_piece(tok, id_last, false, raw, sizeof(raw), &rlen) == 0 && rlen > 0) {
+                    char out[512];
+                    size_t olen = chonk_tok_utf8_stream_push(&carry, raw, rlen, out, sizeof(out));
+                    if (olen > 0) { fwrite(out, 1, olen, stdout); fflush(stdout); }
+                }
+                if (n_hist < 64) hist[n_hist++] = id_last;
+                else { memmove(hist, hist + 1, 63 * sizeof(int32_t)); hist[63] = id_last; }
+                emitted++;
+                if (emitted >= n_gen) break;
+
+                uint32_t rem = n_gen - emitted;
+                uint32_t k_req = mtp_k > CHONK_MTP_MAX_K ? CHONK_MTP_MAX_K : mtp_k;
+                if (k_req >= rem) k_req = rem - 1u;
+                int32_t draft[CHONK_MTP_MAX_K];
+                int nd = 0;
+                if (k_req > 0) {
+                    nd = chonk_model_mtp_draft(m, id_last, k_req, temp, mtp_p_min,
+                                               &mtp_rng, draft, draft_probs, &dp);
+                    if (nd < 0) { rc = -1; break; }
+                }
+                if (chonk_model_mtp_verify(m, id_last, draft, (uint32_t)nd, logits, &dp) != 0) {
+                    rc = -1; break;
+                }
+                uint32_t n_acc = 0;
+                int32_t bonus = 0;
+                for (int j = 0; j < nd; j++) {
+                    if (temp <= 0.0f) {
+                        int32_t tgt = argmax_f32(logits + (size_t)j * V, V);
+                        if (tgt == draft[j]) { n_acc++; }
+                        else { bonus = tgt; break; }
+                    } else {
+                        chonk_sampler_probs(logits + (size_t)j * V, (int32_t)V, &sp,
+                                            hist, n_hist, NULL, tgt_probs);
+                        int32_t corr = 0;
+                        int acc = chonk_sampler_spec_verify(tgt_probs,
+                                                            draft_probs + (size_t)j * V,
+                                                            (int32_t)V, draft[j], &rng, &corr);
+                        if (acc == 1) { n_acc++; }
+                        else { bonus = corr; break; }
+                    }
+                }
+                if ((int)n_acc == nd) {
+                    bonus = chonk_sampler_sample(logits + (size_t)nd * V, (int32_t)V,
+                                                 &sp, hist, n_hist, NULL, &rng);
+                }
+                if (chonk_model_mtp_commit(m, n_acc, draft, &dp) != 0) { rc = -1; break; }
+                bool hit_eos = false;
+                for (uint32_t j = 0; j < n_acc && emitted < n_gen; j++) {
+                    if (draft[j] == chonk_tok_eos_id(tok)) { hit_eos = true; break; }
+                    rlen = 0;
+                    if (chonk_tok_decode_piece(tok, draft[j], false, raw, sizeof(raw), &rlen) == 0 && rlen > 0) {
+                        char out[512];
+                        size_t olen = chonk_tok_utf8_stream_push(&carry, raw, rlen, out, sizeof(out));
+                        if (olen > 0) { fwrite(out, 1, olen, stdout); fflush(stdout); }
+                    }
+                    if (n_hist < 64) hist[n_hist++] = draft[j];
+                    else { memmove(hist, hist + 1, 63 * sizeof(int32_t)); hist[63] = draft[j]; }
+                    emitted++;
+                }
+                if (hit_eos) break;
+                id_last = bonus;
             }
         }
+        double t_dec = now_ms() - dec0;
         char tail[16];
         size_t tlen = chonk_tok_utf8_stream_flush(&carry, tail, sizeof(tail));
         if (tlen > 0) fwrite(tail, 1, tlen, stdout);
         printf("\n");
         if (profile) {
-            printf("[timing] prefill %zu tok in %.1f ms (%.2f tok/s)\n",
-                   n_ptoks, t_pf, t_pf > 0 ? (double)n_ptoks / (t_pf / 1000.0) : 0.0);
+            printf("[timing] prefill %zu tok in %.1f ms (%.2f tok/s) | decode %u tok in %.1f ms (%.2f tok/s)%s\n",
+                   n_ptoks, t_pf, t_pf > 0 ? (double)n_ptoks / (t_pf / 1000.0) : 0.0,
+                   emitted, t_dec, t_dec > 0 ? (double)emitted / (t_dec / 1000.0) : 0.0,
+                   use_mtp ? " [MTP]" : "");
             print_profile("prefill", &pp);
             print_profile("decode", &dp);
         }
         free(logits);
+        free(draft_probs);
+        free(tgt_probs);
         chonk_tok_destroy(tok);
     }
 
