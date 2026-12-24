@@ -1,0 +1,195 @@
+#include "chonk_desk.h"
+
+#include <assert.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define TEST_LAYERS   4u
+#define TEST_EXPERTS  16u
+#define EXT_BYTES     16384u
+#define SLOT_STRIDE   (2u * EXT_BYTES)
+
+static void fill_pattern(uint8_t *buf, uint32_t layer, uint32_t exp, uint32_t half) {
+    uint8_t seed = (uint8_t)(((layer * 31u + exp * 7u + half * 113u) ^ 0x5Au) & 0xFFu);
+    for (size_t i = 0; i < EXT_BYTES; ++i) {
+        buf[i] = (uint8_t)((seed + (i * 13u) + (i >> 8)) & 0xFFu);
+    }
+}
+
+static void verify_slot(const uint8_t *pool, uint32_t slot, uint32_t layer, uint32_t exp) {
+    uint8_t expected[EXT_BYTES];
+    const uint8_t *base = pool + (size_t)slot * SLOT_STRIDE;
+    fill_pattern(expected, layer, exp, 0u);
+    assert(memcmp(base, expected, EXT_BYTES) == 0);
+    fill_pattern(expected, layer, exp, 1u);
+    assert(memcmp(base + EXT_BYTES, expected, EXT_BYTES) == 0);
+}
+
+static int create_synth_file(char *path_tmpl) {
+    int fd = mkstemp(path_tmpl);
+    assert(fd >= 0);
+    uint8_t blk[EXT_BYTES];
+    for (uint32_t l = 0; l < TEST_LAYERS; ++l) {
+        for (uint32_t e = 0; e < TEST_EXPERTS; ++e) {
+            fill_pattern(blk, l, e, 0u);
+            assert(write(fd, blk, EXT_BYTES) == (ssize_t)EXT_BYTES);
+            fill_pattern(blk, l, e, 1u);
+            assert(write(fd, blk, EXT_BYTES) == (ssize_t)EXT_BYTES);
+        }
+    }
+    assert(close(fd) == 0);
+    int rfd = open(path_tmpl, O_RDONLY);
+    assert(rfd >= 0);
+    return rfd;
+}
+
+static void register_all(chonk_desk_t *desk) {
+    for (uint32_t l = 0; l < TEST_LAYERS; ++l) {
+        for (uint32_t e = 0; e < TEST_EXPERTS; ++e) {
+            uint64_t off = ((uint64_t)l * TEST_EXPERTS + e) * SLOT_STRIDE;
+            chonk_expert_loc_t loc = {
+                .up_split = 0, .up_offset = off, .up_bytes = EXT_BYTES,
+                .down_split = 0, .down_offset = off + EXT_BYTES, .down_bytes = EXT_BYTES,
+            };
+            assert(chonk_desk_map_expert(desk, l, e, &loc) == CHONK_DESK_OK);
+        }
+    }
+}
+
+typedef struct {
+    chonk_desk_t *desk;
+    const uint8_t *pool;
+    uint32_t tid;
+} stress_arg_t;
+
+static void *stress_worker(void *arg) {
+    stress_arg_t *sa = (stress_arg_t *)arg;
+    for (uint32_t iter = 0; iter < 40u; ++iter) {
+        uint32_t layer = (iter + sa->tid) % TEST_LAYERS;
+        uint32_t exps[2] = {
+            (iter * 3u + sa->tid) % TEST_EXPERTS,
+            (iter * 3u + sa->tid + 5u) % TEST_EXPERTS,
+        };
+        chonk_desk_plan_t plan;
+        int rc = chonk_desk_lookup_and_fetch(sa->desk, layer, exps, 2u, &plan);
+        assert(rc == CHONK_DESK_OK || rc == CHONK_DESK_ENOSPC);
+        assert(chonk_desk_wait(sa->desk, &plan) == CHONK_DESK_OK);
+        for (uint32_t i = 0; i < plan.n_hits; ++i) {
+            verify_slot(sa->pool, plan.hit_slots[i], layer, plan.hit_experts[i]);
+        }
+        for (uint32_t i = 0; i < plan.n_misses; ++i) {
+            verify_slot(sa->pool, plan.miss_slots[i], layer, plan.miss_experts[i]);
+        }
+        chonk_desk_unpin(sa->desk, &plan);
+        uint32_t pf[2] = { (iter + 7u) % TEST_EXPERTS, (iter + 9u) % TEST_EXPERTS };
+        (void)chonk_desk_prefetch_carousel(sa->desk, (layer + 1u) % TEST_LAYERS, pf, 2u);
+    }
+    return NULL;
+}
+
+int main(void) {
+    char p0[] = "/tmp/chonk_desk_test0_XXXXXX";
+    char p1[] = "/tmp/chonk_desk_test1_XXXXXX";
+    int fd0 = create_synth_file(p0);
+    int fd1 = create_synth_file(p1);
+
+    void *pool_raw = NULL;
+    assert(posix_memalign(&pool_raw, 16384u, 8u * SLOT_STRIDE) == 0);
+    uint8_t *pool = (uint8_t *)pool_raw;
+
+    /* 1. 1-drive exactness & pure LRU */
+    chonk_desk_t *desk = chonk_desk_init(pool, 8u, SLOT_STRIDE, TEST_LAYERS, TEST_EXPERTS, 4u);
+    assert(desk != NULL);
+    assert(chonk_desk_add_drive(desk, 0u, fd0) == CHONK_DESK_OK);
+    register_all(desk);
+
+    uint32_t batch_a[4] = {0, 1, 2, 3};
+    chonk_desk_plan_t pa;
+    assert(chonk_desk_lookup_and_fetch(desk, 0u, batch_a, 4u, &pa) == CHONK_DESK_OK);
+    assert(pa.n_hits == 0u && pa.n_misses == 4u);
+    assert(chonk_desk_wait(desk, &pa) == CHONK_DESK_OK);
+    for (uint32_t i = 0; i < 4u; ++i) verify_slot(pool, pa.miss_slots[i], 0u, pa.miss_experts[i]);
+    chonk_desk_unpin(desk, &pa);
+
+    /* Repeat lookup must be 100% hit */
+    assert(chonk_desk_lookup_and_fetch(desk, 0u, batch_a, 4u, &pa) == CHONK_DESK_OK);
+    assert(pa.n_hits == 4u && pa.n_misses == 0u);
+    chonk_desk_unpin(desk, &pa);
+
+    /* 2. Pin protection (desk-first safety) */
+    uint32_t pin6[6] = {0, 1, 2, 3, 4, 5};
+    chonk_desk_plan_t pp;
+    assert(chonk_desk_lookup_and_fetch(desk, 0u, pin6, 6u, &pp) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &pp) == CHONK_DESK_OK);
+    uint32_t extra2[2] = {6, 7};
+    chonk_desk_plan_t pe;
+    assert(chonk_desk_lookup_and_fetch(desk, 0u, extra2, 2u, &pe) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &pe) == CHONK_DESK_OK);
+    /* Pinned 0..5 must still be intact; fetching 8 now should evict only from unpinned 6..7 */
+    chonk_desk_unpin(desk, &pe);
+    uint32_t e8[1] = {8};
+    chonk_desk_plan_t p8;
+    assert(chonk_desk_lookup_and_fetch(desk, 0u, e8, 1u, &p8) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &p8) == CHONK_DESK_OK);
+    verify_slot(pool, p8.miss_slots[0], 0u, 8u);
+    for (uint32_t i = 0; i < pp.n_hits; ++i) verify_slot(pool, pp.hit_slots[i], 0u, pp.hit_experts[i]);
+    for (uint32_t i = 0; i < pp.n_misses; ++i) verify_slot(pool, pp.miss_slots[i], 0u, pp.miss_experts[i]);
+    chonk_desk_unpin(desk, &p8);
+    chonk_desk_unpin(desk, &pp);
+
+    /* 3. Dynamic capacity shrink/grow (KV slab lending) */
+    assert(chonk_desk_set_active_slots(desk, 4u) == CHONK_DESK_OK);
+    uint32_t b_small[4] = {10, 11, 12, 13};
+    chonk_desk_plan_t ps;
+    assert(chonk_desk_lookup_and_fetch(desk, 1u, b_small, 4u, &ps) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &ps) == CHONK_DESK_OK);
+    for (uint32_t i = 0; i < ps.n_misses; ++i) {
+        assert(ps.miss_slots[i] < 4u);
+        verify_slot(pool, ps.miss_slots[i], 1u, ps.miss_experts[i]);
+    }
+    chonk_desk_unpin(desk, &ps);
+    assert(chonk_desk_set_active_slots(desk, 8u) == CHONK_DESK_OK);
+
+    /* 4. 2-drive dynamic striping */
+    assert(chonk_desk_add_drive(desk, 1u, fd1) == CHONK_DESK_OK);
+    for (uint32_t g = 0; g < 8u; ++g) {
+        uint32_t b4[4] = { (g * 4u) % TEST_EXPERTS, (g * 4u + 1u) % TEST_EXPERTS,
+                           (g * 4u + 2u) % TEST_EXPERTS, (g * 4u + 3u) % TEST_EXPERTS };
+        chonk_desk_plan_t pd;
+        assert(chonk_desk_lookup_and_fetch(desk, g % TEST_LAYERS, b4, 4u, &pd) == CHONK_DESK_OK);
+        assert(chonk_desk_wait(desk, &pd) == CHONK_DESK_OK);
+        for (uint32_t i = 0; i < pd.n_misses; ++i)
+            verify_slot(pool, pd.miss_slots[i], g % TEST_LAYERS, pd.miss_experts[i]);
+        chonk_desk_unpin(desk, &pd);
+    }
+
+    /* 5. Multi-thread TSan concurrency stress */
+    pthread_t th[4];
+    stress_arg_t args[4];
+    for (uint32_t t = 0; t < 4u; ++t) {
+        args[t] = (stress_arg_t){ .desk = desk, .pool = pool, .tid = t };
+        assert(pthread_create(&th[t], NULL, stress_worker, &args[t]) == 0);
+    }
+    for (uint32_t t = 0; t < 4u; ++t) assert(pthread_join(th[t], NULL) == 0);
+
+    chonk_desk_stats_t st;
+    assert(chonk_desk_get_stats(desk, &st) == CHONK_DESK_OK);
+    assert(st.io_errors == 0u);
+    assert(st.drive_reads[0] > 0u && st.drive_reads[1] > 0u);
+    printf("test_desk: ALL PASSED (hits=%llu misses=%llu evictions=%llu d0=%llu d1=%llu)\n",
+           (unsigned long long)st.hits, (unsigned long long)st.misses,
+           (unsigned long long)st.evictions, (unsigned long long)st.drive_reads[0],
+           (unsigned long long)st.drive_reads[1]);
+
+    chonk_desk_destroy(desk);
+    free(pool);
+    close(fd0);
+    close(fd1);
+    unlink(p0);
+    unlink(p1);
+    return 0;
+}

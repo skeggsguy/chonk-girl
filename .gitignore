@@ -1,0 +1,18 @@
+# Build artifacts
+build/
+*.o
+*.d
+*.a
+*.dylib
+.DS_Store
+
+# Model weights, repacks, caches, goldens
+models/
+goldens/*.bin
+goldens/*.gguf
+*.q4p
+*.q8p
+*.mxfp4p
+shelf/
+*.log
+opencode.json

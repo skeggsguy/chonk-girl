@@ -1,0 +1,68 @@
+# chonky-girl — Model & Machine Learnings
+
+## Target Machine
+- **Hardware:** Apple M5 Pro (`Mac17,16`), **64 GiB** unified memory, 18 CPU cores (6P + 12E), Apple10 GPU (Metal 4).
+- **Storage:**
+  - External TB5 SSD: `/Volumes/skeggsdrive` (1.2 TiB free) — primary model & 20 GB cold session shelf (`/Volumes/skeggsdrive/shelf/chonky-girl`).
+  - Internal SSD: `/System/Volumes/Data` (208 GiB free) — optional 2nd mirror for 2× SSD striping (benchmark 1× vs 2× during build).
+- **Hard Memory Target:** Engine peak wired footprint **≤ 48.0 GiB** (**≥ 16.0 GiB free** for macOS/apps), **0 MB swap**.
+- **Co-hosted Everyday Server:** `qwen4-server` managed by `/Users/tomskeggs/dev/ai/runner/library.sh` (`stop`/`start`/`status`, `http://127.0.0.1:8080/health`, swap guard at `/Users/tomskeggs/dev/ai/runner/state/HALT`). **Important:** OpenCode (`opencode-dispatch`) uses `qwen4-server`; never run `opencode-dispatch` during a Tier 2 `gate.sh` window.
+- **Reference Engine:** `/Users/tomskeggs/dev/llama.cpp-upstream` (`b13598`, full `LLM_ARCH_NEMOCHONK` support already built in `build/bin/`).
+
+## Target Model Files (`/Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF`)
+- Main shard 1: `UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` (49.524 GB, 952 tensors)
+- Main shard 2: `UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf` (3.859 GB, 96 tensors)
+- Native MTP head: `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.530 GB, 29 tensors; `blk.40` + duplicated `token_embd`/`output.weight`)
+- Vision encoder: `mmproj-BF16.gguf` (3.375 GB, 277 tensors, Pixtral ViT 30 layers, lazy-loaded = 0 MiB idle)
+
+## Exact Architecture (`nemochonk`, verified from GGUF + `llama.cpp/src/models/nemochonk.cpp`)
+- **Dimensions:** `block_count = 40`, `n_embd = 3072`, `vocab_size = 262144` (Tekken v15, `gpt2` + `tekken-num3`, `bos=1`, `eos=2`, `unk=0`, `pad=11`, `add_bos=true`), `context_length = 1048576` (1M).
+- **Advertised sampling defaults:** `temp = 1.0`, `top_p = 1.0`, `min_p = 0.005`.
+- **Weight quantization mix (ONLY 3 types in main + MTP!):**
+  - `MXFP4` (type 39, 32 elems = 17 B: `uint8 e` + `uint8 qs[16]`): **47.916 GB (44.626 GiB)** = 100% of routed experts across 28 MoE layers (`ffn_up_exps` `[768, 4096, 512]` + `ffn_down_exps` `[4096, 768, 512]`). One expert in one layer = **3,342,336 B = 3.1875 MiB** (exact multiple of 16 KiB!).
+  - `Q8_0` (type 8, 32 elems = 34 B): **5.260 GB (4.899 GiB)** = 100% of dense projections, shared experts, `token_embd` (855.64 MB), `output.weight` (855.64 MB).
+  - `F32` (type 0): **0.187 GB (0.174 GiB)** = norms, routers (`ffn_gate_inp`), conv1d, hyper-connections, indexer norms/proj.
+  - **Total pinned dense "staff" (all 40 trunk layers + embeddings + lm_head):** **5.073 GiB**! (Plus ~72 MB MTP dense staff + optional 1.594 GiB `blk.40` MTP routed experts.)
+- **Layer topology (40 blocks = 72 sublayers):**
+  - **3-stream static Hyper-Connections (`n_stream = 3`):** `streams` initialized by repeating `x` across 3 streams (`[3, n_embd * n_tokens]`).
+    - `read(w[3], norm)`: linear combine 3 streams with `w[3]` → RMSNorm(`eps = 1e-5`).
+    - `write(mix[3,3], w[3], u)`: `streams = mix * streams + outer(w, u)`.
+    - Final output: `read(hc_head_read[3], output_norm)`.
+  - **Attention/Recurrent sublayer:**
+    - **8 Sparse MQA layers** (`head_count_kv == 1`): `blk. 3, 7, 12, 17, 22, 27, 32, 36`.
+      - `n_head = 16`, `n_head_kv = 1`, `head_dim = 256` (**NoPE — NO RoPE!**), scale `1/sqrt(256) = 1/16`.
+      - **Lightning Indexer (DSA):** `indexer_n_head = 4`, `indexer_head_size = 128`, `indexer_top_k = 2048`. `k_idx = LayerNorm(indexer_attn_k * x, eps=1e-6)` cached in indexer KV; if `n_kv > 2048`, `q_idx = indexer_attn_q_b * LayerNorm(x, indexer_q_norm, eps=1e-6)`, `w_idx = (indexer_proj * x) / sqrt(512)`, `scores = lightning_indexer(q_idx, k_idx, w_idx, mask)` → exact `top_k(2048)`.
+      - **KV cache per token (Q8_0, 8 trunk layers):** `8 * (272 + 272 + 136) = 5,440 B/tok = 5.3125 KiB/tok` → **1.2M unified tokens = 6.08 GiB**!
+    - **32 Gated DeltaProduct (GDP) layers** (`head_count_kv == 0`): all other blocks.
+      - `h = 24`, `d = 128`, `v = 64` (`v*h = 1536`), `r = 3` Householder steps, `conv_kernel = 4`, `channels = 24*(128 + 3*(128 + 64)) = 16,896`.
+      - `qkv = concat(wq*x [3072], wk*x [9216], wv*x [4608])` → depthwise causal `conv1d(k=4)` → `silu`.
+      - `q = L2_norm(part(0, 128, 1), 1e-6)`, `k = L2_norm(part(3072, 128, 3), 1e-6)`, `val = part(12288, 64, 3)`.
+      - `beta = sigmoid(ssm_beta * x)` (`[24, 3]`), `g = softplus(ssm_alpha * x + ssm_dt_b) * ssm_a` (`[24]`, optional clamp `ssm_decay_min` if `< 0`).
+      - Lowered to 3 DeltaNet micro-steps per token: decay `g` on step 0 (`0` on steps 1, 2); read with `q` on step 2 (`0` on steps 0, 1); state per head is `[128, 64]` FP32 (since `val` is 64-dim; columns 64..127 stay 0!).
+      - Post-GDP: `out = out_step2 * silu(wg * x)` → per-head RMSNorm(`v=64`, `eps=1e-5`) × `ssm_norm[1536]` → `wo * out`.
+      - **Recurrent state per slot (FP32 exact):** `32 * (24 * 128 * 64 + 3 * 16896) * 4 B = 24.0 + 6.2 = 30.2 MiB/slot` (× 5 slots = ~151 MiB total!).
+  - **FFN / MoE sublayer:**
+    - **4 Dense FFN layers:** `blk. 0, 1, 38, 39` (`n_ff = 12288`, **non-gated** `ffn_up` + `ffn_down`). Activation: **`relu_sqr_clamp(x) = relu(16 * tanh(x / 16))^2`**!
+    - **8 GDP-only layers (NO FFN):** `blk. 2, 6, 11, 16, 21, 26, 31, 35`.
+    - **28 Shortcut Latent MoE layers:** all remaining blocks (`blk. 3..5, 7..10, 12..15, 17..20, 22..25, 27..30, 32..34, 36..37`).
+      - **Shortcut read BEFORE attention/GDP:** `routed = read(hc_moe_read, ffn_pre_exp_norm)`!
+      - **Shared read AFTER attention/GDP:** `cur = read(hc_ffn_read, ffn_norm)`.
+      - Router: `logits = ffn_gate_inp * routed` (`512`), `probs = sigmoid(logits)`, `sel = probs + exp_probs_b` (`router_bias_space = "score"`), `top_k(sel, 10)`, gather `w = probs[ids]`, normalize `w /= max(sum(w), 6.103515625e-5)`, scale `w *= 3.16`.
+      - Latent path: `lat = ffn_latent_down * routed` (`768`) → 10 MXFP4 experts (`768 -> 4096 -> relu_sqr_clamp(16) -> 768`, weighted sum) → RMSNorm(`ffn_routed_norm`, `768`) → `ffn_latent_up` (`3072`).
+      - Shared path: `shared = ffn_down_shexp * relu_sqr_clamp(ffn_up_shexp * cur, 16)` (`3072 -> 4096 -> 3072`, Q8_0).
+      - Output: `shared + ffn_latent_up(lat)` → `write(hc_ffn_mix, hc_ffn_write, out)`.
+  - **MTP Layer (`blk.40`, separate GGUF):**
+    - No hyper-connections! Standard residual: `e = RMSNorm(embd(tok), nextn.enorm)`, `h = RMSNorm(hidden, nextn.hnorm)`, `x = nextn.eh_proj * concat(e, h)` → Sparse MQA (`blk.40`) + residual → Shortcut MoE (`routed = RMSNorm(x, ffn_pre_exp_norm)`, `cur = RMSNorm(res, ffn_norm)`) + residual → `RMSNorm(nextn.shared_head_norm)` → `output.weight`.
+
+## User Requirements & Design Constraints
+- **Name:** `chonky-girl`
+- **Slots & KV:** 4 × 400K main + 1 × 60K `X-Lane: utility`, 1.2M unified lazy-slab Q8_0 KV pool (idle slabs lend RAM to the expert desk).
+- **Cold Session Shelf (L2):** `/Volumes/skeggsdrive/shelf/chonky-girl`, hard 20 GB LRU cap (`F_NOCACHE`), FP32 GDP + Q8 KV checkpoints spilled on RAM eviction AND clean `SIGTERM` flush.
+- **SSD Streaming:** Pure LRU expert desk (~33–40 GiB = **75–89% of all routed experts in RAM**!), desk-first execution, single event-gated command buffer, prefill reading-room carousel, 1× vs 2× SSD dynamic striping (benchmarked during build). **NO learned/trained lookahead prediction model.**
+- **Multi-session + MTP:** Batch-adaptive MTP (on at low concurrency, scaled down/off at higher concurrency, validated via A/B/A) + 1-token utility piggyback.
+- **Vision:** Lazy-loaded `mmproj-BF16.gguf` (Pixtral 30-layer ViT, 0 MiB idle, dedicated `MTLCommandQueue`).
+- **Public-Shareable Design:** Keep everything clean, general, and portable for sharing publicly — no hardcoded personal paths in engine/scripts, no personal-trace learned predictors, full standard OpenAI `/v1/chat/completions` & Anthropic `/v1/messages` compliance (with optional `--no-utility-lane`, CLI/env-configurable paths & memory ceilings, and `hw.memsize`-based auto-defaults).
+- **Primary Reference Clients (for real-world testing):**
+  1. **OpenCode** (`/v1/chat/completions`, concurrent coding sessions, strict Zod JSON tool schemas, incremental tool-argument streaming, long coding contexts 32K–400K).
+  2. **Sidekick** (Anthropic `/v1/messages` API with SSE streaming, `thinking` + `thinking.budget_tokens`, `tool_use`/`tool_result`, prior-turn thinking preservation, `X-Lane: utility`, vision images, accurate `cache_read_input_tokens`).
+

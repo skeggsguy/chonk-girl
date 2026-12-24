@@ -1,0 +1,24 @@
+{
+  "device": "Apple M5 Pro",
+  "max_working_set_gib": 58.00,
+  "dram_bw_gbps": 273.11,
+  "gemm_peak_tflops": 25.62,
+  "ai_ridge": 93.82,
+  "m_ridge_q8": 49.84,
+  "m_ridge_mxfp4": 24.92,
+  "launch_us": 106.000,
+  "ssd_file": "/Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "ssd_rand_bw_gbps": 5.725,
+  "ssd_slab_p50_ms": 4.909,
+  "ssd_slab_p99_ms": 5.096,
+  "trials": {
+    "dram_ms": [0.967, 0.975, 0.983, 1.019, 1.047],
+    "gemm_ms": [0.587, 0.605, 0.670, 0.672, 0.773],
+    "launch_us": [106.0, 128.0, 118.0, 109.0, 127.0]
+  },
+  "warmup": {
+    "target_ms": 25.0,
+    "dram_dispatches": 25,
+    "gemm_dispatches": 38
+  }
+}

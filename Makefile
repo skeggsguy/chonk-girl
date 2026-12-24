@@ -1,0 +1,102 @@
+# chonky-girl build harness — Chunk 1 (C11 core) + Chunk 2 (Metal 4 runtime).
+
+BUILD ?= build
+
+CC ?= cc
+
+CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -Isrc -I/opt/homebrew/opt/pcre2/include -I/opt/homebrew/opt/json-c/include
+OBJCFLAGS = -fobjc-arc -O2 -Wall -Wextra -Werror -Isrc
+
+LIB_SRC  := src/chonk_gguf.c
+LIB_OBJ  := $(BUILD)/obj/chonk_gguf.o
+
+TEST_SRC := tests/test_gguf.c
+TEST_OBJ := $(BUILD)/obj/test_gguf.o
+TEST_BIN := $(BUILD)/bin/test_gguf
+
+HEADERS  := src/chonk_types.h src/chonk_gguf.h
+
+# --- Chunk 2: Metal 4 runtime bridge + GPU smoke test ---
+
+METAL_SRC := src/chonk_metal.m
+METAL_OBJ := $(BUILD)/obj/chonk_metal.o
+
+TEST_METAL_SRC := tests/test_metal_smoke.c
+TEST_METAL_OBJ := $(BUILD)/obj/test_metal_smoke.o
+TEST_METAL_BIN := $(BUILD)/bin/test_metal_smoke
+
+METAL_HEADERS := src/chonk_metal.h src/chonk_types.h shaders/chonk_smoke.metal
+METAL_FRAMEWORKS := -framework Metal -framework Foundation
+
+# --- Chunk 3: hardware microbenchmark tool + gate unit test ---
+
+HW_BENCH_SRC := tools/hw_bench.c
+HW_BENCH_OBJ := $(BUILD)/obj/hw_bench.o
+HW_BENCH_BIN := $(BUILD)/bin/hw-bench
+HW_BENCH_HEADERS := src/chonk_metal.h shaders/chonk_bench.metal
+
+# --- Core C11 subsystem Tier 1 unit tests (shelf, sampler, desk, kv_pool) ---
+
+SHELF_BIN   := $(BUILD)/bin/test_shelf
+SAMPLER_BIN := $(BUILD)/bin/test_sampler
+DESK_BIN    := $(BUILD)/bin/test_desk
+KV_BIN      := $(BUILD)/bin/test_kv_pool
+
+.PHONY: all test
+
+all: $(LIB_OBJ)
+
+# Tier 1 tests: build then run (must stay < 256 MiB RAM and exit 0).
+# hw-bench is BUILT here but not run (it is the Tier-1.5 hardware probe).
+test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN)
+	./$(TEST_BIN)
+	./$(TEST_METAL_BIN)
+	./$(SHELF_BIN)
+	./$(SAMPLER_BIN)
+	./$(DESK_BIN)
+	./$(KV_BIN)
+	bash tests/test_gate.sh
+
+$(LIB_OBJ): $(LIB_SRC) $(HEADERS) | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TEST_OBJ): $(TEST_SRC) $(HEADERS) | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TEST_BIN): $(LIB_OBJ) $(TEST_OBJ) | $(BUILD)/bin
+	$(CC) $(CFLAGS) $^ -o $@
+
+# Runtime-compiled Metal 4 shader sources are a dependency of the bridge:
+# editing shaders/chonk_smoke.metal must not leave a stale .o behind.
+$(METAL_OBJ): $(METAL_SRC) $(METAL_HEADERS) | $(BUILD)/obj
+	$(CC) $(OBJCFLAGS) -c $< -o $@
+
+$(TEST_METAL_OBJ): $(TEST_METAL_SRC) $(METAL_HEADERS) | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TEST_METAL_BIN): $(METAL_OBJ) $(TEST_METAL_OBJ) | $(BUILD)/bin
+	$(CC) $(CFLAGS) $(METAL_OBJ) $(TEST_METAL_OBJ) -o $@ $(METAL_FRAMEWORKS)
+
+$(HW_BENCH_OBJ): $(HW_BENCH_SRC) $(HW_BENCH_HEADERS) | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(HW_BENCH_BIN): $(HW_BENCH_OBJ) $(METAL_OBJ) | $(BUILD)/bin
+	$(CC) $(CFLAGS) $(HW_BENCH_OBJ) $(METAL_OBJ) -o $@ $(METAL_FRAMEWORKS)
+
+$(SHELF_BIN): src/chonk_shelf.c tests/test_shelf.c src/chonk_shelf.h | $(BUILD)/bin
+	$(CC) $(CFLAGS) src/chonk_shelf.c tests/test_shelf.c -lpthread -o $@
+
+$(SAMPLER_BIN): src/chonk_sampler.c tests/test_sampler.c src/chonk_sampler.h | $(BUILD)/bin
+	$(CC) $(CFLAGS) src/chonk_sampler.c tests/test_sampler.c -lm -o $@
+
+$(DESK_BIN): src/chonk_desk.c tests/test_desk.c src/chonk_desk.h | $(BUILD)/bin
+	$(CC) $(CFLAGS) src/chonk_desk.c tests/test_desk.c -lpthread -o $@
+
+$(KV_BIN): src/chonk_kv_pool.c tests/test_kv_pool.c src/chonk_kv_pool.h | $(BUILD)/bin
+	$(CC) $(CFLAGS) src/chonk_kv_pool.c tests/test_kv_pool.c -o $@
+
+$(BUILD)/obj:
+	mkdir -p $@
+
+$(BUILD)/bin:
+	mkdir -p $@

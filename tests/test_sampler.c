@@ -1,0 +1,188 @@
+/*
+ * test_sampler.c — chonk_sampler gate: all sampler modes, O(V) speed on
+ * 262K vocab, and the mandatory 200,000-draw empirical distribution parity
+ * test for lossless temp > 0 speculative rejection sampling.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "chonk_sampler.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static int failures = 0;
+#define CHECK(cond, ...) do { if (!(cond)) { \
+    printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); \
+    printf("\n"); failures++; } } while (0)
+#define NEAR(a, b, tol) (fabs((double)(a) - (double)(b)) <= (tol))
+
+/* 1. Greedy argmax (temp=0), lowest-ID tie-break, grammar mask. */
+static void t_greedy_mask(void) {
+    const float logits[5] = { 0.1f, 5.0f, 5.0f, -1.0f, 2.0f };
+    chonk_sampler_params_t p = chonk_sampler_params_default();
+    float probs[5];
+    p.temp = 0.0f;
+    CHECK(chonk_sampler_probs(logits, 5, &p, NULL, 0, NULL, probs) == 0, "greedy rc");
+    for (int i = 0; i < 5; i++)
+        CHECK(probs[i] == (i == 1 ? 1.0f : 0.0f), "greedy tie->lowest id [%d]=%f", i, probs[i]);
+    chonk_rng_t rng = chonk_rng_init(p.seed);
+    CHECK(chonk_sampler_sample(logits, 5, &p, NULL, 0, NULL, &rng) == 1, "greedy sample");
+    /* Mask enforcement at temp>0: only allowed tokens keep mass. */
+    const float lg4[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+    const uint8_t mask[4] = { 1, 0, 1, 0 };
+    p = chonk_sampler_params_default();
+    CHECK(chonk_sampler_probs(lg4, 4, &p, NULL, 0, mask, probs) == 0, "mask rc");
+    CHECK(probs[1] == 0.0f && probs[3] == 0.0f, "mask prune");
+    const double z = exp(-2.0) + 1.0;
+    CHECK(NEAR(probs[0], exp(-2.0) / z, 1e-5) && NEAR(probs[2], 1.0 / z, 1e-5),
+          "mask probs %f %f", probs[0], probs[2]);
+    /* Greedy respects the mask (argmax over allowed only). */
+    p.temp = 0.0f;
+    CHECK(chonk_sampler_probs(lg4, 4, &p, NULL, 0, mask, probs) == 0, "mask greedy rc");
+    CHECK(probs[2] == 1.0f && probs[0] == 0.0f, "mask greedy argmax");
+}
+
+/* 2. Penalties + repeat_last_n window truncation (exact expected values). */
+static void t_penalties(void) {
+    const float logits[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+    const int32_t hist[3] = { 1, 1, 2 };
+    chonk_sampler_params_t p = chonk_sampler_params_default();
+    float probs[4];
+    double z;
+    p.repeat_penalty = 2.0f; /* work -> {1, 1, 1.5, 4} */
+    CHECK(chonk_sampler_probs(logits, 4, &p, hist, 3, NULL, probs) == 0, "repeat rc");
+    z = 2.0 * exp(-3.0) + exp(-2.5) + 1.0;
+    CHECK(NEAR(probs[1], exp(-3.0) / z, 1e-5), "repeat p1 %f", probs[1]);
+    CHECK(NEAR(probs[3], 1.0 / z, 1e-5), "repeat p3 %f", probs[3]);
+    p.repeat_penalty = 1.0f;
+    p.frequency_penalty = 0.5f; /* counts {1:2, 2:1} */
+    p.presence_penalty = 0.25f; /* work -> {1, 0.75, 2.25, 4} */
+    CHECK(chonk_sampler_probs(logits, 4, &p, hist, 3, NULL, probs) == 0, "freq rc");
+    z = exp(-3.0) + exp(0.75 - 4.0) + exp(2.25 - 4.0) + 1.0;
+    CHECK(NEAR(probs[1], exp(0.75 - 4.0) / z, 1e-5), "freq p1 %f", probs[1]);
+    CHECK(NEAR(probs[2], exp(2.25 - 4.0) / z, 1e-5), "freq p2 %f", probs[2]);
+    /* Window truncation: repeat_last_n=2 of hist {1,1,5} -> {1,5} only. */
+    const float lg6[6] = { 0, -2, 0, 0, 0, 1 };
+    const int32_t h3[3] = { 1, 1, 5 };
+    float probs6[6];
+    p = chonk_sampler_params_default();
+    p.frequency_penalty = 0.5f;
+    p.repeat_last_n = 2;
+    CHECK(chonk_sampler_probs(lg6, 6, &p, h3, 3, NULL, probs6) == 0, "window rc");
+    /* counts {1:1, 5:1} -> work {0, -2.5, 0, 0, 0, 0.5}; full window differs. */
+    z = exp(-3.0) + 4.0 * exp(-0.5) + 1.0;
+    CHECK(NEAR(probs6[1], exp(-3.0) / z, 1e-5), "window p1 %f", probs6[1]);
+    CHECK(NEAR(probs6[5], 1.0 / z, 1e-5), "window p5 %f", probs6[5]);
+}
+
+/* 3. top_k / top_p / min_p filtering + NemoChonk default params. */
+static void t_filters_defaults(void) {
+    const chonk_sampler_params_t d = chonk_sampler_params_default();
+    CHECK(d.temp == 1.0f && d.top_p == 1.0f && d.min_p == 0.005f,
+          "defaults temp=%f top_p=%f min_p=%f", d.temp, d.top_p, d.min_p);
+    CHECK(d.top_k == 0 && d.repeat_penalty == 1.0f && d.repeat_last_n == 64,
+          "defaults2 top_k=%d rp=%f rln=%d", d.top_k, d.repeat_penalty, d.repeat_last_n);
+    float probs[10];
+    const float lg4[4] = { 0, 0, 0, 20 };
+    CHECK(chonk_sampler_probs(lg4, 4, &d, NULL, 0, NULL, probs) == 0, "min_p rc");
+    CHECK(probs[3] > 0.9999f && probs[0] == 0 && probs[1] == 0 && probs[2] == 0,
+          "min_p prune %f", probs[3]);
+    const float lg10[10] = { 2, 1, 1, 0, 0, 0, 0, 0, 0, 0 };
+    chonk_sampler_params_t p = d;
+    p.top_k = 2; /* value tie -> lowest IDs {0,1}; softmax over {2,1} */
+    CHECK(chonk_sampler_probs(lg10, 10, &p, NULL, 0, NULL, probs) == 0, "top_k rc");
+    CHECK(NEAR(probs[0], 1.0 / (1.0 + exp(-1.0)), 1e-4), "top_k p0 %f", probs[0]);
+    CHECK(NEAR(probs[1], exp(-1.0) / (1.0 + exp(-1.0)), 1e-4), "top_k p1 %f", probs[1]);
+    for (int i = 2; i < 10; i++) CHECK(probs[i] == 0.0f, "top_k prune %d", i);
+    const float lg4b[4] = { 3, 2, 1, 0 };
+    p = d;
+    p.top_p = 0.9f; /* minimal prefix {0,1,2} of softmax {3,2,1,0} */
+    CHECK(chonk_sampler_probs(lg4b, 4, &p, NULL, 0, NULL, probs) == 0, "top_p rc");
+    CHECK(probs[3] == 0.0f && probs[0] > 0.65f && probs[0] < 0.68f,
+          "top_p p0=%f p3=%f", probs[0], probs[3]);
+    double s = 0;
+    for (int i = 0; i < 4; i++) s += probs[i];
+    CHECK(fabs(s - 1.0) < 1e-4, "top_p sum %f", s);
+}
+
+/* 4. Mandatory 200K-draw speculative distribution parity (temp > 0). */
+static void t_spec_parity_200k(void) {
+    enum { V = 16, N = 200000 };
+    static float p[V], q[V];
+    double s = 0;
+    for (int i = 0; i < V; i++) p[i] = (float)(i + 1);          /* ascending */
+    for (int i = 0; i < V; i++) s += p[i];
+    for (int i = 0; i < V; i++) p[i] = (float)(p[i] / s);
+    s = 0;
+    for (int i = 0; i < V; i++) q[i] = (float)(V - i);          /* descending */
+    for (int i = 0; i < V; i++) s += q[i];
+    for (int i = 0; i < V; i++) q[i] = (float)(q[i] / s);
+    int q_gt = 0, q_lt = 0; /* must mismatch both ways */
+    for (int i = 0; i < V; i++) { q_gt += q[i] > p[i]; q_lt += q[i] < p[i]; }
+    CHECK(q_gt > 0 && q_lt > 0, "q mismatch coverage q>p:%d q<p:%d", q_gt, q_lt);
+    double sp = 0, sq = 0;
+    for (int i = 0; i < V; i++) { sp += p[i]; sq += q[i]; }
+    CHECK(fabs(sp - 1.0) < 1e-5 && fabs(sq - 1.0) < 1e-5, "p/q sums %f %f", sp, sq);
+
+    long counts[V] = { 0 };
+    long bad_ret = 0, bad_tok = 0;
+    chonk_rng_t rng = chonk_rng_init(0xC0FFEEULL);
+    for (int n = 0; n < N; n++) {
+        const double u = chonk_rng_next_f64(&rng); /* draft a token from q */
+        double cum = 0;
+        int32_t d = V - 1;
+        for (int i = 0; i < V; i++) { cum += q[i]; if (cum > u) { d = i; break; } }
+        int32_t out = -1;
+        const int ok = chonk_sampler_spec_verify(p, q, V, d, &rng, &out);
+        bad_ret += (ok != 0 && ok != 1);
+        bad_tok += (out < 0 || out >= V);
+        if (out >= 0 && out < V) counts[out]++;
+    }
+    CHECK(bad_ret == 0, "verify bad returns: %ld", bad_ret);
+    CHECK(bad_tok == 0, "verify bad tokens: %ld", bad_tok);
+    double max_z = 0.0;
+    for (int i = 0; i < V; i++) {
+        const double sigma = sqrt((double)p[i] * (1.0 - p[i]) / N);
+        const double dev = fabs((double)counts[i] / N - p[i]);
+        const double z = dev / sigma;
+        if (z > max_z) max_z = z;
+        CHECK(dev <= 4.0 * sigma, "parity [%d] %f vs %f dev %f > %f",
+              i, (double)counts[i] / N, p[i], dev, 4.0 * sigma);
+    }
+    printf("  200K speculative parity: max z-score %.3f (bound 4.0)\n", max_z);
+}
+
+/* 5. 262,144-vocab latency: no full-vocab qsort stall (< 15 ms). */
+static void t_262k_latency(void) {
+    enum { V = 262144 };
+    static float logits[V];
+    for (int i = 0; i < V; i++)
+        logits[i] = (float)((unsigned)(i * 2654435761u) % 4096u) / 32.0f - 64.0f;
+    chonk_sampler_params_t p = chonk_sampler_params_default();
+    p.top_k = 40; /* temp=1.0, top_k=40, min_p=0.005 */
+    chonk_rng_t rng = chonk_rng_init(p.seed);
+    const int32_t warm = chonk_sampler_sample(logits, V, &p, NULL, 0, NULL, &rng);
+    CHECK(warm >= 0 && warm < V, "warmup token %d", warm);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const int32_t tok = chonk_sampler_sample(logits, V, &p, NULL, 0, NULL, &rng);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3
+                    + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+    CHECK(tok >= 0 && tok < V, "262k token %d", tok);
+    printf("  262144-vocab sample (temp=1.0, top_k=40, min_p=0.005): %.3f ms\n", ms);
+    CHECK(ms < 15.0, "262k latency %.3f ms >= 15 ms", ms);
+}
+
+int main(void) {
+    t_greedy_mask();
+    t_penalties();
+    t_filters_defaults();
+    t_spec_parity_200k();
+    t_262k_latency();
+    if (failures == 0) { printf("test_sampler: ALL PASSED\n"); return 0; }
+    printf("test_sampler: %d FAILURES\n", failures);
+    return 1;
+}

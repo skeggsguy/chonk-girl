@@ -1,0 +1,772 @@
+/*
+ * chonk_desk.c — global pure-LRU routed-expert RAM desk (see chonk_desk.h).
+ *
+ * Pure C11 + pthreads. The desk owns:
+ *   - per-slot metadata (layer, expert_id, pin_count, state, LRU links),
+ *   - an O(1) slot_of[n_layers * n_experts_per_layer] residency table,
+ *   - two priority job queues (0 = demand miss, 1 = carousel prefetch) and a
+ *     pool of pread workers running at QOS_CLASS_USER_INTERACTIVE on macOS,
+ *   - _Atomic int in_flight[2] per-drive counters for dynamic lowest-in-flight
+ *     dispatch across 1 or 2 byte-identical F_NOCACHE drive copies.
+ *
+ * Invariants:
+ *   - A slot with a job in flight is LOADING and can never be evicted or
+ *     reassigned until the worker completes it (single job per slot).
+ *   - Demand-miss slots are pinned (pin_count >= 1) until chonk_desk_unpin;
+ *     prefetch slots are unpinned but LOADING, so LRU victims skip them.
+ *   - Eviction only takes unpinned, non-LOADING slots with idx < active_slots.
+ */
+#include "chonk_desk.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <sys/qos.h>
+#endif
+
+#define CHONK_DESK_LRU_NONE (-1)
+
+enum {
+    CHONK_SLOT_EMPTY   = 0,
+    CHONK_SLOT_LOADING = 1,
+    CHONK_SLOT_READY   = 2
+};
+
+typedef struct chonk_slot {
+    int32_t layer;       /* valid when mapping != CHONK_DESK_LRU_NONE-ish:
+                            tracked via slot_of; kept for debugging        */
+    int32_t expert_id;
+    int32_t pin_count;
+    int32_t state;       /* chonk_slot_state */
+    int32_t io_err;      /* last fetch failed (sticky until next load)     */
+    int32_t lru_prev;    /* index or CHONK_DESK_LRU_NONE                   */
+    int32_t lru_next;
+} chonk_slot_t;
+
+typedef struct chonk_job {
+    struct chonk_job *next;
+    uint32_t priority;   /* 0 = demand, 1 = prefetch carousel              */
+    uint32_t slot_idx;
+    uint32_t layer;
+    uint32_t expert_id;
+} chonk_job_t;
+
+struct chonk_desk {
+    /* caller-provided backing store */
+    uint8_t *pool_base;
+    size_t   slot_stride_bytes;
+
+    /* geometry */
+    uint32_t max_slots;
+    uint32_t active_slots;
+    uint32_t n_layers;
+    uint32_t n_experts_per_layer;
+    uint32_t n_workers;
+
+    /* desk-owned metadata */
+    chonk_slot_t      *slots;
+    int32_t           *slot_of;   /* [n_layers * n_experts_per_layer]      */
+    chonk_expert_loc_t *locs;     /* same shape as slot_of                 */
+
+    /* LRU list over ALL slots (head = MRU, tail = LRU); sentinel indices */
+    int32_t lru_head;
+    int32_t lru_tail;
+
+    /* job queues (demand first, then prefetch) + fixed job pool */
+    chonk_job_t *demand_q;        /* head pointer                           */
+    chonk_job_t *demand_q_tail;
+    chonk_job_t *prefetch_q;
+    chonk_job_t *prefetch_q_tail;
+    chonk_job_t *job_pool;
+    uint32_t     job_free_top;    /* stack of free job indices              */
+    uint32_t    *job_free;
+
+    pthread_mutex_t mtx;
+    pthread_cond_t  work_cv;      /* job pushed / shutdown                  */
+    pthread_cond_t  state_cv;     /* slot state transition                  */
+
+    /* drives */
+    int      fds[2];
+    uint32_t n_drives;
+    float    drive_bw[2];         /* tie-break weights (default 0.53/0.47)  */
+    _Atomic int in_flight[2];
+
+    /* stats */
+    _Atomic uint64_t st_hits, st_misses, st_evictions, st_bytes_read;
+    _Atomic uint64_t st_drive_reads[2];
+    _Atomic uint64_t st_io_errors;
+    _Atomic uint64_t batch_counter;
+    _Atomic uint64_t dispatch_seq; /* seed for deterministic tie-break RNG */
+
+    /* workers */
+    pthread_t  *threads;
+    _Atomic int quit;
+    int         mtx_ready; /* mutex/conds initialized (for safe destroy) */
+};
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+
+static void job_q_push(chonk_job_t **head, chonk_job_t **tail, chonk_job_t *job) {
+    job->next = NULL;
+    if (*tail != NULL) {
+        (*tail)->next = job;
+    } else {
+        *head = job;
+    }
+    *tail = job;
+}
+
+static chonk_job_t *job_q_pop(chonk_job_t **head, chonk_job_t **tail) {
+    chonk_job_t *job = *head;
+    if (job != NULL) {
+        *head = job->next;
+        if (*head == NULL) {
+            *tail = NULL;
+        }
+    }
+    return job;
+}
+
+static void lru_unlink(chonk_desk_t *desk, int32_t idx) {
+    chonk_slot_t *s = &desk->slots[idx];
+    if (s->lru_prev != CHONK_DESK_LRU_NONE) {
+        desk->slots[s->lru_prev].lru_next = s->lru_next;
+    } else {
+        desk->lru_head = s->lru_next;
+    }
+    if (s->lru_next != CHONK_DESK_LRU_NONE) {
+        desk->slots[s->lru_next].lru_prev = s->lru_prev;
+    } else {
+        desk->lru_tail = s->lru_prev;
+    }
+    s->lru_prev = s->lru_next = CHONK_DESK_LRU_NONE;
+}
+
+/* Move slot idx to the MRU end (head). */
+static void lru_touch(chonk_desk_t *desk, int32_t idx) {
+    chonk_slot_t *s = &desk->slots[idx];
+    if (desk->lru_head == idx) {
+        return;
+    }
+    lru_unlink(desk, idx);
+    s->lru_prev = CHONK_DESK_LRU_NONE;
+    s->lru_next = desk->lru_head;
+    if (desk->lru_head != CHONK_DESK_LRU_NONE) {
+        desk->slots[desk->lru_head].lru_prev = idx;
+    }
+    desk->lru_head = idx;
+    if (desk->lru_tail == CHONK_DESK_LRU_NONE) {
+        desk->lru_tail = idx;
+    }
+}
+
+/* Move slot idx to the LRU end (tail): used for evicted / released slots so
+ * they become the first eviction candidates again. */
+static void lru_to_tail(chonk_desk_t *desk, int32_t idx) {
+    chonk_slot_t *s = &desk->slots[idx];
+    if (desk->lru_tail == idx) {
+        return;
+    }
+    lru_unlink(desk, idx);
+    s->lru_prev = desk->lru_tail;
+    s->lru_next = CHONK_DESK_LRU_NONE;
+    if (desk->lru_tail != CHONK_DESK_LRU_NONE) {
+        desk->slots[desk->lru_tail].lru_next = idx;
+    }
+    desk->lru_tail = idx;
+    if (desk->lru_head == CHONK_DESK_LRU_NONE) {
+        desk->lru_head = idx;
+    }
+}
+
+/* Drop a slot's resident mapping (caller holds mtx). */
+static void slot_release(chonk_desk_t *desk, int32_t idx, int count_eviction) {
+    chonk_slot_t *s = &desk->slots[idx];
+    if (s->state != CHONK_SLOT_EMPTY) {
+        int32_t map_idx = s->layer * desk->n_experts_per_layer + s->expert_id;
+        if (map_idx >= 0 && map_idx < (int32_t)(desk->n_layers * desk->n_experts_per_layer) &&
+            desk->slot_of[map_idx] == idx) {
+            desk->slot_of[map_idx] = -1;
+        }
+        if (count_eviction) {
+            atomic_fetch_add_explicit(&desk->st_evictions, 1, memory_order_relaxed);
+        }
+    }
+    s->state = CHONK_SLOT_EMPTY;
+    s->io_err = 0;
+    /* keep the slot in the LRU list at the tail: first candidate again */
+    lru_to_tail(desk, idx);
+}
+
+/*
+ * Pick a drive for one extent: fewest reads in flight wins; ties broken by
+ * the configured bandwidth weights (0.53/0.47 default) via a deterministic
+ * xorshift stream seeded from the global dispatch counter.
+ */
+static uint32_t desk_pick_drive(chonk_desk_t *desk, uint32_t n_drives,
+                                float bw_a, float bw_b) {
+    if (n_drives <= 1) {
+        return 0;
+    }
+    int a = atomic_load_explicit(&desk->in_flight[0], memory_order_relaxed);
+    int b = atomic_load_explicit(&desk->in_flight[1], memory_order_relaxed);
+    if (a < b) {
+        return 0;
+    }
+    if (b < a) {
+        return 1;
+    }
+    uint64_t seed = atomic_fetch_add_explicit(&desk->dispatch_seq, 1,
+                                              memory_order_relaxed) *
+                  UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407);
+    seed ^= seed >> 33;
+    seed *= UINT64_C(0xff51afd7ed558ccd);
+    seed ^= seed >> 33;
+    double pa = (double)bw_a;
+    double pb = (double)bw_b;
+    double total = pa + pb;
+    double thresh = (total > 0.0) ? (pa / total) : 0.5;
+    double r = (double)(seed >> 11) / 9007199254740991.0; /* 53-bit uniform */
+    return (r < thresh) ? 0u : 1u;
+}
+
+/* Full-read pread with EINTR retry. Returns 0 or -1. */
+static int pread_full(int fd, void *buf, size_t n, uint64_t off) {
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = pread(fd, (char *)buf + done, n - done, (off_t)(off + done));
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (r == 0) {
+            return -1; /* unexpected EOF */
+        }
+        done += (size_t)r;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* worker pool                                                         */
+
+static void desk_run_job(chonk_desk_t *desk, chonk_job_t *job) {
+    uint32_t slot_idx = job->slot_idx;
+    uint32_t map_idx = job->layer * desk->n_experts_per_layer + job->expert_id;
+    uint8_t *slot_base = desk->pool_base + (size_t)slot_idx * desk->slot_stride_bytes;
+    chonk_expert_loc_t loc;
+    int fd0, fd1;
+    uint32_t n_drives;
+    float bw_a, bw_b;
+
+    /* Snapshot everything the mutex protects before doing I/O. */
+    pthread_mutex_lock(&desk->mtx);
+    loc = desk->locs[map_idx];
+    fd0 = desk->fds[0];
+    fd1 = desk->fds[1];
+    n_drives = desk->n_drives;
+    bw_a = desk->drive_bw[0];
+    bw_b = desk->drive_bw[1];
+    pthread_mutex_unlock(&desk->mtx);
+
+    int rc = 0;
+    uint64_t bytes = 0;
+    const int fds[2] = { fd0, fd1 };
+
+    /* up extent */
+    if (rc == 0) {
+        uint32_t drv = desk_pick_drive(desk, n_drives, bw_a, bw_b);
+        atomic_fetch_add_explicit(&desk->in_flight[drv], 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&desk->st_drive_reads[drv], 1, memory_order_relaxed);
+        if (pread_full(fds[drv], slot_base, loc.up_bytes, loc.up_offset) != 0) {
+            rc = -1;
+        } else {
+            bytes += loc.up_bytes;
+        }
+        atomic_fetch_sub_explicit(&desk->in_flight[drv], 1, memory_order_relaxed);
+    }
+    /* down extent, packed directly after up within the slot */
+    if (rc == 0) {
+        uint32_t drv = desk_pick_drive(desk, n_drives, bw_a, bw_b);
+        atomic_fetch_add_explicit(&desk->in_flight[drv], 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&desk->st_drive_reads[drv], 1, memory_order_relaxed);
+        if (pread_full(fds[drv], slot_base + loc.up_bytes, loc.down_bytes,
+                       loc.down_offset) != 0) {
+            rc = -1;
+        } else {
+            bytes += loc.down_bytes;
+        }
+        atomic_fetch_sub_explicit(&desk->in_flight[drv], 1, memory_order_relaxed);
+    }
+
+    pthread_mutex_lock(&desk->mtx);
+    chonk_slot_t *s = &desk->slots[slot_idx];
+    if (rc == 0) {
+        s->state = CHONK_SLOT_READY;
+        s->io_err = 0;
+        atomic_fetch_add_explicit(&desk->st_bytes_read, bytes, memory_order_relaxed);
+    } else {
+        s->io_err = 1;
+        atomic_fetch_add_explicit(&desk->st_io_errors, 1, memory_order_relaxed);
+        slot_release(desk, (int32_t)slot_idx, 0);
+    }
+    if (desk->job_free_top < desk->max_slots) {
+        desk->job_free[desk->job_free_top++] = (uint32_t)(job - desk->job_pool);
+    }
+    pthread_cond_broadcast(&desk->state_cv);
+    pthread_mutex_unlock(&desk->mtx);
+}
+
+static void *desk_worker(void *arg) {
+    chonk_desk_t *desk = (chonk_desk_t *)arg;
+#ifdef __APPLE__
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    for (;;) {
+        pthread_mutex_lock(&desk->mtx);
+        while (desk->demand_q == NULL && desk->prefetch_q == NULL &&
+               atomic_load_explicit(&desk->quit, memory_order_relaxed) == 0) {
+            pthread_cond_wait(&desk->work_cv, &desk->mtx);
+        }
+        if (atomic_load_explicit(&desk->quit, memory_order_relaxed) != 0 &&
+            desk->demand_q == NULL && desk->prefetch_q == NULL) {
+            pthread_mutex_unlock(&desk->mtx);
+            break;
+        }
+        chonk_job_t *job = job_q_pop(&desk->demand_q, &desk->demand_q_tail);
+        if (job == NULL) {
+            job = job_q_pop(&desk->prefetch_q, &desk->prefetch_q_tail);
+        }
+        pthread_mutex_unlock(&desk->mtx);
+        if (job != NULL) {
+            desk_run_job(desk, job);
+        }
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* job enqueue (caller holds mtx)                                      */
+
+static int desk_enqueue_job(chonk_desk_t *desk, uint32_t priority,
+                            uint32_t slot_idx, uint32_t layer, uint32_t expert) {
+    if (desk->job_free_top == 0) {
+        return -1;
+    }
+    uint32_t ji = desk->job_free[--desk->job_free_top];
+    chonk_job_t *job = &desk->job_pool[ji];
+    job->priority = priority;
+    job->slot_idx = slot_idx;
+    job->layer = layer;
+    job->expert_id = expert;
+    if (priority == 0) {
+        job_q_push(&desk->demand_q, &desk->demand_q_tail, job);
+    } else {
+        job_q_push(&desk->prefetch_q, &desk->prefetch_q_tail, job);
+    }
+    pthread_cond_signal(&desk->work_cv);
+    return 0;
+}
+
+/*
+ * Find a slot for a demand miss: first unpinned EMPTY slot within
+ * active_slots, else the LRU victim (unpinned, not LOADING, idx <
+ * active_slots). Returns slot index or -1. Caller holds mtx.
+ */
+static int32_t desk_find_victim(chonk_desk_t *desk) {
+    int32_t fallback = -1;
+    for (int32_t idx = desk->lru_tail; idx != CHONK_DESK_LRU_NONE;) {
+        chonk_slot_t *s = &desk->slots[idx];
+        int32_t next = s->lru_prev; /* walk toward MRU */
+        if (idx < (int32_t)desk->active_slots && s->pin_count == 0 &&
+            s->state != CHONK_SLOT_LOADING) {
+            if (s->state == CHONK_SLOT_EMPTY) {
+                return idx;
+            }
+            if (fallback < 0) {
+                fallback = idx;
+            }
+        }
+        idx = next;
+    }
+    return fallback;
+}
+
+/* ------------------------------------------------------------------ */
+/* public API                                                          */
+
+chonk_desk_t *chonk_desk_init(uint8_t *pool_base,
+                              uint32_t max_slots, size_t slot_stride_bytes,
+                              uint32_t n_layers, uint32_t n_experts_per_layer,
+                              uint32_t n_workers) {
+    if (pool_base == NULL || max_slots == 0 ||
+        slot_stride_bytes == 0 || n_layers == 0 || n_experts_per_layer == 0 ||
+        n_workers == 0) {
+        return NULL;
+    }
+    if ((slot_stride_bytes & 0x3FFFu) != 0) {
+        return NULL; /* keep slots 16 KiB aligned for F_NOCACHE */
+    }
+
+    chonk_desk_t *desk = (chonk_desk_t *)calloc(1, sizeof(*desk));
+    if (desk == NULL) {
+        return NULL;
+    }
+    desk->pool_base = pool_base;
+    desk->slot_stride_bytes = slot_stride_bytes;
+    desk->max_slots = max_slots;
+    desk->active_slots = max_slots;
+    desk->n_layers = n_layers;
+    desk->n_experts_per_layer = n_experts_per_layer;
+    desk->n_workers = 0; /* grows one-by-one as threads are created */
+    desk->fds[0] = desk->fds[1] = -1;
+    desk->drive_bw[0] = 0.53f;
+    desk->drive_bw[1] = 0.47f;
+
+    const uint64_t n_maps = (uint64_t)n_layers * n_experts_per_layer;
+    desk->slots = (chonk_slot_t *)calloc(max_slots, sizeof(chonk_slot_t));
+    desk->slot_of = (int32_t *)malloc(n_maps * sizeof(int32_t));
+    desk->locs = (chonk_expert_loc_t *)calloc(n_maps, sizeof(chonk_expert_loc_t));
+    desk->job_pool = (chonk_job_t *)calloc(max_slots, sizeof(chonk_job_t));
+    desk->job_free = (uint32_t *)malloc(max_slots * sizeof(uint32_t));
+    desk->threads = (pthread_t *)calloc(n_workers, sizeof(pthread_t));
+    if (desk->slots == NULL || desk->slot_of == NULL || desk->locs == NULL ||
+        desk->job_pool == NULL || desk->job_free == NULL ||
+        desk->threads == NULL) {
+        chonk_desk_destroy(desk);
+        return NULL;
+    }
+    for (uint64_t i = 0; i < n_maps; i++) {
+        desk->slot_of[i] = -1;
+    }
+    for (uint32_t i = 0; i < max_slots; i++) {
+        desk->slots[i].state = CHONK_SLOT_EMPTY;
+        desk->slots[i].lru_prev = CHONK_DESK_LRU_NONE;
+        desk->slots[i].lru_next = CHONK_DESK_LRU_NONE;
+        desk->job_free[i] = i;
+    }
+    desk->job_free_top = max_slots;
+    /* LRU order: index 0 = MRU head, max_slots - 1 = LRU tail */
+    desk->lru_head = 0;
+    desk->lru_tail = max_slots - 1;
+    for (uint32_t i = 0; i + 1 < max_slots; i++) {
+        desk->slots[i].lru_next = (int32_t)i + 1;
+        desk->slots[i + 1].lru_prev = (int32_t)i;
+    }
+
+    if (pthread_mutex_init(&desk->mtx, NULL) != 0 ||
+        pthread_cond_init(&desk->work_cv, NULL) != 0 ||
+        pthread_cond_init(&desk->state_cv, NULL) != 0) {
+        chonk_desk_destroy(desk);
+        return NULL;
+    }
+    desk->mtx_ready = 1;
+
+    uint32_t created = 0;
+    for (; created < n_workers; created++) {
+        if (pthread_create(&desk->threads[created], NULL, desk_worker, desk) != 0) {
+            break;
+        }
+        desk->n_workers = created + 1; /* destroy joins exactly these */
+    }
+    if (created == 0) {
+        chonk_desk_destroy(desk);
+        return NULL;
+    }
+    return desk;
+}
+
+int chonk_desk_add_drive(chonk_desk_t *desk, uint32_t split_idx, int fd) {
+    if (desk == NULL || split_idx > 1 || fd < 0) {
+        return CHONK_DESK_EINVAL;
+    }
+    if (fcntl(fd, F_NOCACHE, 1) == -1) {
+        return CHONK_DESK_EINVAL;
+    }
+    pthread_mutex_lock(&desk->mtx);
+    desk->fds[split_idx] = fd;
+    if (split_idx + 1 > desk->n_drives) {
+        desk->n_drives = split_idx + 1;
+    }
+    pthread_mutex_unlock(&desk->mtx);
+    return CHONK_DESK_OK;
+}
+
+void chonk_desk_set_drive_bw(chonk_desk_t *desk, float ratio_a, float ratio_b) {
+    if (desk == NULL || ratio_a < 0.0f || ratio_b < 0.0f) {
+        return;
+    }
+    pthread_mutex_lock(&desk->mtx);
+    desk->drive_bw[0] = ratio_a;
+    desk->drive_bw[1] = ratio_b;
+    pthread_mutex_unlock(&desk->mtx);
+}
+
+int chonk_desk_map_expert(chonk_desk_t *desk, uint32_t layer,
+                          uint32_t expert_id, const chonk_expert_loc_t *loc) {
+    if (desk == NULL || loc == NULL || layer >= desk->n_layers ||
+        expert_id >= desk->n_experts_per_layer) {
+        return CHONK_DESK_EINVAL;
+    }
+    if (loc->up_bytes == 0 || loc->down_bytes == 0 ||
+        loc->up_bytes + loc->down_bytes > desk->slot_stride_bytes) {
+        return CHONK_DESK_EINVAL;
+    }
+    pthread_mutex_lock(&desk->mtx);
+    desk->locs[(uint64_t)layer * desk->n_experts_per_layer + expert_id] = *loc;
+    pthread_mutex_unlock(&desk->mtx);
+    return CHONK_DESK_OK;
+}
+
+int chonk_desk_set_active_slots(chonk_desk_t *desk, uint32_t new_active) {
+    if (desk == NULL || new_active > desk->max_slots) {
+        return CHONK_DESK_EINVAL;
+    }
+    pthread_mutex_lock(&desk->mtx);
+    if (new_active < desk->active_slots) {
+        /* Evict unpinned LRU slots with index >= new_active so idle KV slabs
+         * can lend / reclaim desk memory cleanly. */
+        for (int32_t idx = desk->lru_tail; idx != CHONK_DESK_LRU_NONE;) {
+            chonk_slot_t *s = &desk->slots[idx];
+            int32_t next = s->lru_prev;
+            if (idx >= (int32_t)new_active && s->pin_count == 0 &&
+                s->state != CHONK_SLOT_LOADING && s->state != CHONK_SLOT_EMPTY) {
+                slot_release(desk, idx, 1);
+            }
+            idx = next;
+        }
+    }
+    desk->active_slots = new_active;
+    pthread_mutex_unlock(&desk->mtx);
+    return CHONK_DESK_OK;
+}
+
+int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
+                                const uint32_t *unique_experts,
+                                uint32_t n_unique, chonk_desk_plan_t *out_plan) {
+    if (desk == NULL || unique_experts == NULL || out_plan == NULL ||
+        layer >= desk->n_layers || n_unique > CHONK_DESK_MAX_BATCH) {
+        return CHONK_DESK_EINVAL;
+    }
+
+    memset(out_plan, 0, sizeof(*out_plan));
+    out_plan->layer = layer;
+
+    pthread_mutex_lock(&desk->mtx);
+    int rc = CHONK_DESK_OK;
+    for (uint32_t i = 0; i < n_unique; i++) {
+        uint32_t expert = unique_experts[i];
+        if (expert >= desk->n_experts_per_layer) {
+            rc = CHONK_DESK_EINVAL;
+            break;
+        }
+        int32_t map_idx = (int32_t)((uint64_t)layer * desk->n_experts_per_layer + expert);
+        int32_t slot_idx = desk->slot_of[map_idx];
+
+        if (slot_idx >= 0) {
+            chonk_slot_t *s = &desk->slots[slot_idx];
+            if (s->state == CHONK_SLOT_READY) {
+                s->pin_count++;
+                lru_touch(desk, slot_idx);
+                atomic_fetch_add_explicit(&desk->st_hits, 1, memory_order_relaxed);
+                out_plan->hit_experts[out_plan->n_hits] = expert;
+                out_plan->hit_slots[out_plan->n_hits] = (uint32_t)slot_idx;
+                out_plan->n_hits++;
+                continue;
+            }
+            if (s->state == CHONK_SLOT_LOADING) {
+                s->pin_count++;
+                lru_touch(desk, slot_idx);
+                atomic_fetch_add_explicit(&desk->st_misses, 1, memory_order_relaxed);
+                out_plan->miss_experts[out_plan->n_misses] = expert;
+                out_plan->miss_slots[out_plan->n_misses] = (uint32_t)slot_idx;
+                out_plan->n_misses++;
+                continue;
+            }
+        }
+
+        /* Not resident: claim a slot (EMPTY first, else LRU victim). */
+        int32_t victim = desk_find_victim(desk);
+        if (victim < 0) {
+            rc = CHONK_DESK_ENOSPC;
+            break;
+        }
+        chonk_slot_t *v = &desk->slots[victim];
+        if (v->state != CHONK_SLOT_EMPTY) {
+            slot_release(desk, victim, 1); /* evict the old mapping */
+        }
+        v->layer = (int32_t)layer;
+        v->expert_id = (int32_t)expert;
+        v->state = CHONK_SLOT_LOADING;
+        v->io_err = 0;
+        v->pin_count = 1;
+        desk->slot_of[map_idx] = victim;
+        lru_touch(desk, victim);
+        atomic_fetch_add_explicit(&desk->st_misses, 1, memory_order_relaxed);
+        out_plan->miss_experts[out_plan->n_misses] = expert;
+        out_plan->miss_slots[out_plan->n_misses] = (uint32_t)victim;
+        out_plan->n_misses++;
+        if (desk_enqueue_job(desk, 0, (uint32_t)victim, layer, expert) != 0) {
+            /* No free job slot: roll the claim back. */
+            v->pin_count = 0;
+            slot_release(desk, victim, 0);
+            out_plan->n_misses--;
+            atomic_fetch_sub_explicit(&desk->st_misses, 1, memory_order_relaxed);
+            rc = CHONK_DESK_ENOMEM;
+            break;
+        }
+    }
+    out_plan->batch_id =
+        atomic_fetch_add_explicit(&desk->batch_counter, 1, memory_order_relaxed) + 1;
+    pthread_mutex_unlock(&desk->mtx);
+    return rc;
+}
+
+int chonk_desk_wait(chonk_desk_t *desk, const chonk_desk_plan_t *plan) {
+    if (desk == NULL || plan == NULL) {
+        return CHONK_DESK_EINVAL;
+    }
+    int err = 0;
+    pthread_mutex_lock(&desk->mtx);
+    for (uint32_t i = 0; i < plan->n_misses; i++) {
+        uint32_t slot_idx = plan->miss_slots[i];
+        if (slot_idx >= desk->max_slots) {
+            err = CHONK_DESK_EINVAL;
+            continue;
+        }
+        chonk_slot_t *s = &desk->slots[slot_idx];
+        while (s->state == CHONK_SLOT_LOADING) {
+            pthread_cond_wait(&desk->state_cv, &desk->mtx);
+        }
+        if (s->state != CHONK_SLOT_READY || s->io_err != 0) {
+            err = CHONK_DESK_EIO;
+        }
+    }
+    pthread_mutex_unlock(&desk->mtx);
+    return err;
+}
+
+void chonk_desk_unpin(chonk_desk_t *desk, const chonk_desk_plan_t *plan) {
+    if (desk == NULL || plan == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&desk->mtx);
+    for (uint32_t i = 0; i < plan->n_hits; i++) {
+        uint32_t slot_idx = plan->hit_slots[i];
+        if (slot_idx < desk->max_slots && desk->slots[slot_idx].pin_count > 0) {
+            desk->slots[slot_idx].pin_count--;
+        }
+    }
+    for (uint32_t i = 0; i < plan->n_misses; i++) {
+        uint32_t slot_idx = plan->miss_slots[i];
+        if (slot_idx < desk->max_slots && desk->slots[slot_idx].pin_count > 0) {
+            desk->slots[slot_idx].pin_count--;
+        }
+    }
+    pthread_mutex_unlock(&desk->mtx);
+}
+
+int chonk_desk_prefetch_carousel(chonk_desk_t *desk, uint32_t layer,
+                                 const uint32_t *experts, uint32_t n_experts) {
+    if (desk == NULL || experts == NULL || layer >= desk->n_layers ||
+        n_experts > CHONK_DESK_MAX_BATCH) {
+        return CHONK_DESK_EINVAL;
+    }
+    int enqueued = 0;
+    pthread_mutex_lock(&desk->mtx);
+    for (uint32_t i = 0; i < n_experts; i++) {
+        uint32_t expert = experts[i];
+        if (expert >= desk->n_experts_per_layer) {
+            continue; /* best effort: skip unknown experts */
+        }
+        int32_t map_idx = (int32_t)((uint64_t)layer * desk->n_experts_per_layer + expert);
+        int32_t slot_idx = desk->slot_of[map_idx];
+        if (slot_idx >= 0) {
+            continue; /* already READY or LOADING */
+        }
+        /* Best effort: only free EMPTY slots inside active_slots; never
+         * evict, so priority-0 demand misses are never starved. */
+        int32_t victim = -1;
+        for (int32_t idx = desk->lru_tail; idx != CHONK_DESK_LRU_NONE;) {
+            chonk_slot_t *s = &desk->slots[idx];
+            int32_t next = s->lru_prev;
+            if (idx < (int32_t)desk->active_slots && s->pin_count == 0 &&
+                s->state == CHONK_SLOT_EMPTY) {
+                victim = idx;
+                break;
+            }
+            idx = next;
+        }
+        if (victim < 0) {
+            continue;
+        }
+        chonk_slot_t *v = &desk->slots[victim];
+        v->layer = (int32_t)layer;
+        v->expert_id = (int32_t)expert;
+        v->state = CHONK_SLOT_LOADING;
+        v->io_err = 0;
+        v->pin_count = 0; /* unpinned best-effort; LOADING blocks eviction */
+        desk->slot_of[map_idx] = victim;
+        lru_touch(desk, victim);
+        if (desk_enqueue_job(desk, 1, (uint32_t)victim, layer, expert) != 0) {
+            v->pin_count = 0;
+            slot_release(desk, victim, 0);
+            continue;
+        }
+        enqueued++;
+    }
+    pthread_mutex_unlock(&desk->mtx);
+    return enqueued;
+}
+
+int chonk_desk_get_stats(chonk_desk_t *desk, chonk_desk_stats_t *out) {
+    if (desk == NULL || out == NULL) {
+        return CHONK_DESK_EINVAL;
+    }
+    out->hits = atomic_load_explicit(&desk->st_hits, memory_order_relaxed);
+    out->misses = atomic_load_explicit(&desk->st_misses, memory_order_relaxed);
+    out->evictions = atomic_load_explicit(&desk->st_evictions, memory_order_relaxed);
+    out->bytes_read = atomic_load_explicit(&desk->st_bytes_read, memory_order_relaxed);
+    out->drive_reads[0] = atomic_load_explicit(&desk->st_drive_reads[0],
+                                               memory_order_relaxed);
+    out->drive_reads[1] = atomic_load_explicit(&desk->st_drive_reads[1],
+                                               memory_order_relaxed);
+    out->io_errors = atomic_load_explicit(&desk->st_io_errors, memory_order_relaxed);
+    return CHONK_DESK_OK;
+}
+
+void chonk_desk_destroy(chonk_desk_t *desk) {
+    if (desk == NULL) {
+        return;
+    }
+    if (desk->mtx_ready) {
+        if (desk->threads != NULL && desk->n_workers > 0) {
+            atomic_store_explicit(&desk->quit, 1, memory_order_relaxed);
+            pthread_mutex_lock(&desk->mtx);
+            pthread_cond_broadcast(&desk->work_cv);
+            pthread_mutex_unlock(&desk->mtx);
+            for (uint32_t i = 0; i < desk->n_workers; i++) {
+                pthread_join(desk->threads[i], NULL);
+            }
+        }
+        pthread_mutex_destroy(&desk->mtx);
+        pthread_cond_destroy(&desk->work_cv);
+        pthread_cond_destroy(&desk->state_cv);
+    }
+    free(desk->slots);
+    free(desk->slot_of);
+    free(desk->locs);
+    free(desk->job_pool);
+    free(desk->job_free);
+    free(desk->threads);
+    free(desk);
+}
