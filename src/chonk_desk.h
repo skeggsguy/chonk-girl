@@ -155,6 +155,17 @@ int chonk_desk_prefetch_carousel(chonk_desk_t *desk, uint32_t layer,
 /* Snapshot of desk statistics. */
 int chonk_desk_get_stats(chonk_desk_t *desk, chonk_desk_stats_t *out);
 
+/* R3-11: Bind a unified-memory uint64_t[n_layers * n_experts_per_layer] GPU offset
+ * table maintained automatically on slot load/evict (UINT64_MAX when not READY). */
+void chonk_desk_set_gpu_offs(chonk_desk_t *desk, uint64_t *gpu_offs);
+
+/* R3-11: Batch-touch LRU + decode_hot + st_hits for GPU-direct hit layers in
+ * a single mutex acquisition. Returns total unique expert hits recorded. */
+uint32_t chonk_desk_touch_gpu_hits(chonk_desk_t *desk,
+                                   const uint32_t *layers, uint32_t n_layers,
+                                   const int32_t *all_topk_ids,
+                                   uint32_t per_layer_n);
+
 /* Stop workers (draining queued jobs) and free the desk plus all
  * desk-owned memory. Does NOT close caller-provided drive fds or free
  * pool_base. */

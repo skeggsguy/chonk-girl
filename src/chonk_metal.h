@@ -200,6 +200,13 @@ bool chonk_metal_cmd_dispatch(chonk_metal_cmd           *cmd,
                               uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
                               uint32_t tg_x,   uint32_t tg_y,   uint32_t tg_z);
 void chonk_metal_cmd_barrier(chonk_metal_cmd *cmd);
+/* R3-11: Route subsequent dispatches through an MTLDispatchThreadgroupsIndirectArguments
+ * table (12 B/entry) so GPU kernels can dynamically patch grid sizes or zero-abort
+ * remaining layers with zero CPU<->GPU syncs! Pass ind_buf=NULL to restore direct mode. */
+void chonk_metal_cmd_set_indirect(chonk_metal_cmd    *cmd,
+                                  chonk_metal_buffer *ind_buf,
+                                  uint32_t           *cursor,
+                                  uint32_t            max_entries);
 bool chonk_metal_cmd_commit_async(chonk_metal_cmd *cmd);
 bool chonk_metal_cmd_wait(chonk_metal_cmd *cmd, double *out_gpu_ms);
 bool chonk_metal_cmd_commit_sync(chonk_metal_cmd *cmd, double *out_gpu_ms);

@@ -905,6 +905,39 @@ bool chonk_ops_logits_stats(chonk_ops_ctx        *ops,
                             uint32_t               R,
                             uint32_t               V);
 
+/* R3-11: Zero-sync GPU-direct desk check, grouped MoE micro-bucket-sort (T<=8),
+ * and indirect dispatch table patch / miss-abort kernel. */
+typedef struct chonk_args_moe_pack_ind {
+    uint32_t layer;
+    uint32_t T;
+    uint32_t k;
+    uint32_t n_exp;
+    uint32_t up_ind_idx;
+    uint32_t dn_ind_idx;
+    uint32_t zero_from_idx;
+    uint32_t _pad;
+} chonk_args_moe_pack_ind_t;
+_Static_assert(sizeof(chonk_args_moe_pack_ind_t) == 32, "chonk_args_moe_pack_ind_t == 32 B");
+
+bool chonk_ops_moe_pack_indirect(chonk_ops_ctx        *ops,
+                                 chonk_metal_cmd       *cmd,
+                                 chonk_metal_buf_arg_t  topk_ids,
+                                 chonk_metal_buf_arg_t  desk_offs_layer,
+                                 chonk_metal_buf_arg_t  meta,
+                                 chonk_metal_buf_arg_t  ind_args,
+                                 chonk_metal_buf_arg_t  grp_exp,
+                                 chonk_metal_buf_arg_t  grp_start,
+                                 chonk_metal_buf_arg_t  grp_count,
+                                 chonk_metal_buf_arg_t  grp_pairs,
+                                 chonk_metal_buf_arg_t  all_topk_ids,
+                                 uint32_t               layer,
+                                 uint32_t               T,
+                                 uint32_t               k,
+                                 uint32_t               n_exp,
+                                 uint32_t               up_ind_idx,
+                                 uint32_t               dn_ind_idx,
+                                 uint32_t               zero_from_idx);
+
 #ifdef __cplusplus
 }
 #endif

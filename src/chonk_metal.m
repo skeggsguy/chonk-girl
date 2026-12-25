@@ -446,6 +446,9 @@ bool chonk_metal_dispatch_sync(chonk_metal_ctx           *ctx,
 struct chonk_metal_cmd {
     id<MTLCommandBuffer>         cb;
     id<MTLComputeCommandEncoder> enc;
+    chonk_metal_buffer          *ind_buf;
+    uint32_t                    *ind_cursor;
+    uint32_t                     ind_cap;
     bool                         concurrent;
     bool                         committed;
     bool                         error;
@@ -494,14 +497,42 @@ bool chonk_metal_cmd_dispatch(chonk_metal_cmd           *cmd,
     if (bytes_arg && bytes_len > 0) {
         [cmd->enc setBytes:bytes_arg length:bytes_len atIndex:n_bufs];
     }
-    [cmd->enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
-             threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, tg_z)];
+    if (cmd->ind_buf && cmd->ind_cursor) {
+        uint32_t idx = *cmd->ind_cursor;
+        if (idx >= cmd->ind_cap) {
+            fprintf(stderr, "chonk: indirect dispatch table overflow (%u >= %u)\n",
+                    idx, cmd->ind_cap);
+            cmd->error = true;
+            return false;
+        }
+        uint32_t *ip = (uint32_t *)cmd->ind_buf->buf.contents;
+        ip[idx * 3u + 0u] = grid_x;
+        ip[idx * 3u + 1u] = grid_y;
+        ip[idx * 3u + 2u] = grid_z;
+        *cmd->ind_cursor = idx + 1u;
+        [cmd->enc dispatchThreadgroupsWithIndirectBuffer:cmd->ind_buf->buf
+                                    indirectBufferOffset:(NSUInteger)idx * 12u
+                                   threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, tg_z)];
+    } else {
+        [cmd->enc dispatchThreadgroups:MTLSizeMake(grid_x, grid_y, grid_z)
+                 threadsPerThreadgroup:MTLSizeMake(tg_x, tg_y, tg_z)];
+    }
     return true;
 }
 
 void chonk_metal_cmd_barrier(chonk_metal_cmd *cmd) {
     if (!cmd || !cmd->enc || cmd->committed || !cmd->concurrent) return;
     [cmd->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+void chonk_metal_cmd_set_indirect(chonk_metal_cmd    *cmd,
+                                  chonk_metal_buffer *ind_buf,
+                                  uint32_t           *cursor,
+                                  uint32_t            max_entries) {
+    if (!cmd) return;
+    cmd->ind_buf    = ind_buf;
+    cmd->ind_cursor = cursor;
+    cmd->ind_cap    = max_entries;
 }
 
 bool chonk_metal_cmd_commit_async(chonk_metal_cmd *cmd) {

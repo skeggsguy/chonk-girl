@@ -1190,6 +1190,83 @@ int main(void) {
             chonk_buf_free(blg); chonk_buf_free(bpt); chonk_buf_free(bst);
         }
 
+        /* R3-11: Hardware test of moe_pack_indirect + indirect dispatch HIT & MISS-ABORT */
+        {
+            const uint32_t PT = 4u, PK = 4u, PNE = 16u, PN = PT * PK;
+            chonk_metal_buffer *bids = chonk_buf_new(ctx, PN * sizeof(int32_t));
+            chonk_metal_buffer *boff = chonk_buf_new(ctx, PNE * sizeof(uint64_t));
+            chonk_metal_buffer *bmet = chonk_buf_new(ctx, 2u * sizeof(uint32_t));
+            chonk_metal_buffer *bind = chonk_buf_new(ctx, 64u * 3u * sizeof(uint32_t));
+            chonk_metal_buffer *bge  = chonk_buf_new(ctx, PN * sizeof(uint32_t));
+            chonk_metal_buffer *bgs  = chonk_buf_new(ctx, PN * sizeof(uint32_t));
+            chonk_metal_buffer *bgc  = chonk_buf_new(ctx, PN * sizeof(uint32_t));
+            chonk_metal_buffer *bgp  = chonk_buf_new(ctx, PN * sizeof(uint32_t));
+            chonk_metal_buffer *ball = chonk_buf_new(ctx, 40u * PN * sizeof(int32_t));
+            chonk_metal_buffer *ba   = chonk_buf_new(ctx, 256u * sizeof(float));
+            chonk_metal_buffer *bb   = chonk_buf_new(ctx, 256u * sizeof(float));
+            chonk_metal_buffer *bc   = chonk_buf_new(ctx, 256u * sizeof(float));
+            assert(bids && boff && bmet && bind && bge && bgs && bgc && bgp && ball && ba && bb && bc);
+
+            int32_t *ip = (int32_t *)chonk_buf_ptr(bids);
+            int32_t sample_ids[16] = { 3, 7, 3, 1,  7, 2, 1, 9,  9, 3, 2, 7,  1, 9, 3, 2 }; /* 5 unique: 3,7,1,2,9 */
+            memcpy(ip, sample_ids, sizeof(sample_ids));
+            uint64_t *op = (uint64_t *)chonk_buf_ptr(boff);
+            for (uint32_t e = 0; e < PNE; e++) op[e] = (uint64_t)e * 1024u;
+            for (uint32_t i = 0; i < 256u; i++) {
+                ((float *)chonk_buf_ptr(ba))[i] = 1.5f;
+                ((float *)chonk_buf_ptr(bb))[i] = 2.5f;
+            }
+
+            /* Test 1: HIT path — 20x stress of dynamic indirect dispatch + barrier */
+            for (int iter = 0; iter < 20; iter++) {
+                uint32_t *mp = (uint32_t *)chonk_buf_ptr(bmet);
+                mp[0] = 0xFFFFFFFFu;
+                memset(chonk_buf_ptr(bc), 0, 256u * sizeof(float));
+                uint32_t cursor = 0u;
+                cmd = chonk_metal_cmd_begin(ctx, true);
+                chonk_metal_cmd_set_indirect(cmd, bind, &cursor, 64u);
+                assert(chonk_ops_moe_pack_indirect(ops, cmd, arg(bids), arg(boff), arg(bmet), arg(bind),
+                                                   arg(bge), arg(bgs), arg(bgc), arg(bgp), arg(ball),
+                                                   7u, PT, PK, PNE, 1u, 0xFFFFFFFFu, 1u));
+                chonk_metal_cmd_barrier(cmd);
+                assert(chonk_ops_add(ops, cmd, arg(ba), arg(bb), arg(bc), 256u));
+                mp[1] = cursor;
+                assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+                chonk_metal_cmd_free(cmd);
+                assert(mp[0] == 0xFFFFFFFFu);
+                assert(((uint32_t *)chonk_buf_ptr(bind))[1u * 3u + 1u] == 5u);
+                assert(((float *)chonk_buf_ptr(bc))[0] == 4.0f && ((float *)chonk_buf_ptr(bc))[255] == 4.0f);
+            }
+
+            /* Test 2: MISS-ABORT path — 20x stress verifying indirect slots 1..4 are ZEROED and skipped! */
+            op[9] = UINT64_MAX;
+            for (int iter = 0; iter < 20; iter++) {
+                uint32_t *mp = (uint32_t *)chonk_buf_ptr(bmet);
+                mp[0] = 0xFFFFFFFFu;
+                memset(chonk_buf_ptr(bc), 0, 256u * sizeof(float));
+                uint32_t cursor = 0u;
+                cmd = chonk_metal_cmd_begin(ctx, true);
+                chonk_metal_cmd_set_indirect(cmd, bind, &cursor, 64u);
+                assert(chonk_ops_moe_pack_indirect(ops, cmd, arg(bids), arg(boff), arg(bmet), arg(bind),
+                                                   arg(bge), arg(bgs), arg(bgc), arg(bgp), arg(ball),
+                                                   7u, PT, PK, PNE, 1u, 0xFFFFFFFFu, 1u));
+                chonk_metal_cmd_barrier(cmd);
+                assert(chonk_ops_add(ops, cmd, arg(ba), arg(bb), arg(bc), 256u));
+                chonk_metal_cmd_barrier(cmd);
+                assert(chonk_ops_add(ops, cmd, arg(ba), arg(bb), arg(bc), 256u));
+                mp[1] = cursor;
+                assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+                chonk_metal_cmd_free(cmd);
+                assert(mp[0] == 7u);
+                assert(((float *)chonk_buf_ptr(bc))[0] == 0.0f && ((float *)chonk_buf_ptr(bc))[255] == 0.0f);
+            }
+            printf("  r3-11 (moe_pack_indirect + indirect HIT & MISS-ABORT 20x stress EXACT)\n");
+
+            chonk_buf_free(bids); chonk_buf_free(boff); chonk_buf_free(bmet); chonk_buf_free(bind);
+            chonk_buf_free(bge);  chonk_buf_free(bgs);  chonk_buf_free(bgc);  chonk_buf_free(bgp);
+            chonk_buf_free(ball); chonk_buf_free(ba);   chonk_buf_free(bb);   chonk_buf_free(bc);
+        }
+
         chonk_metal_residency_remove(ctx, slab);
         chonk_metal_residency_commit(ctx);
         chonk_buf_free(slab); chonk_buf_free(sptrs); chonk_buf_free(ptab);
@@ -1197,7 +1274,7 @@ int main(void) {
         chonk_buf_free(bqi); chonk_buf_free(bwi); chonk_buf_free(bsc); chonk_buf_free(btk);
     }
 
-    printf("test_ops: ALL 36 KERNELS PASSED\n");
+    printf("test_ops: ALL 37 KERNELS PASSED\n");
 
     chonk_ops_free(ops);
     chonk_metal_free(ctx);

@@ -62,6 +62,7 @@ enum {
     K_MQA_ATTN_SLOTS,
     K_LOGITS_STATS_P1,
     K_LOGITS_STATS_P2,
+    K_MOE_PACK_IND,
     K_COUNT
 };
 
@@ -113,6 +114,7 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_mqa_attn_slots",
     "chonk_ops_logits_stats_p1",
     "chonk_ops_logits_stats_p2",
+    "chonk_ops_moe_pack_indirect",
 };
 
 struct chonk_ops_ctx {
@@ -963,4 +965,35 @@ bool chonk_ops_logits_stats(chonk_ops_ctx        *ops,
     return chonk_metal_cmd_dispatch(cmd, ops->kern[K_LOGITS_STATS_P2], b2, 2,
                                     &args, sizeof(args),
                                     1u, R, 1u, 32u, 1u, 1u);
+}
+
+bool chonk_ops_moe_pack_indirect(chonk_ops_ctx        *ops,
+                                 chonk_metal_cmd       *cmd,
+                                 chonk_metal_buf_arg_t  topk_ids,
+                                 chonk_metal_buf_arg_t  desk_offs_layer,
+                                 chonk_metal_buf_arg_t  meta,
+                                 chonk_metal_buf_arg_t  ind_args,
+                                 chonk_metal_buf_arg_t  grp_exp,
+                                 chonk_metal_buf_arg_t  grp_start,
+                                 chonk_metal_buf_arg_t  grp_count,
+                                 chonk_metal_buf_arg_t  grp_pairs,
+                                 chonk_metal_buf_arg_t  all_topk_ids,
+                                 uint32_t               layer,
+                                 uint32_t               T,
+                                 uint32_t               k,
+                                 uint32_t               n_exp,
+                                 uint32_t               up_ind_idx,
+                                 uint32_t               dn_ind_idx,
+                                 uint32_t               zero_from_idx) {
+    if (!ops || !cmd || T == 0 || k == 0) return false;
+    chonk_args_moe_pack_ind_t args = {
+        layer, T, k, n_exp, up_ind_idx, dn_ind_idx, zero_from_idx, 0u
+    };
+    const chonk_metal_buf_arg_t bufs[9] = {
+        topk_ids, desk_offs_layer, meta, ind_args,
+        grp_exp, grp_start, grp_count, grp_pairs, all_topk_ids
+    };
+    return chonk_metal_cmd_dispatch(cmd, ops->kern[K_MOE_PACK_IND], bufs, 9,
+                                    &args, sizeof(args),
+                                    1u, 1u, 1u, 32u, 1u, 1u);
 }

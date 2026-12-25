@@ -4122,3 +4122,97 @@ kernel void chonk_ops_logits_stats_p2(
         out_stats[r] = { (idx == 0xFFFFFFFFu) ? 0u : idx, m, d, nanf };
     }
 }
+
+// ---------------------------------------------------------------------------
+// 32) chonk_ops_moe_pack_indirect — R3-11 Zero-sync GPU-direct desk check,
+//     grouped MoE micro-bucket-sort (T<=8, N<=80), and indirect dispatch patch/abort.
+//     Grid (1, 1, 1), TG (32, 1, 1).
+// ---------------------------------------------------------------------------
+struct chonk_args_moe_pack_ind {
+    uint32_t layer;
+    uint32_t T;
+    uint32_t k;
+    uint32_t n_exp;
+    uint32_t up_ind_idx;
+    uint32_t dn_ind_idx;
+    uint32_t zero_from_idx;
+    uint32_t _pad;
+};
+static_assert(sizeof(chonk_args_moe_pack_ind) == 32, "chonk_args_moe_pack_ind == 32 B");
+
+kernel void chonk_ops_moe_pack_indirect(
+        device const int                *topk_ids     [[buffer(0)]], // [T * k]
+        device const uint64_t           *desk_offs    [[buffer(1)]], // [n_exp] for this layer
+        device uint32_t                 *meta         [[buffer(2)]], // [0]=miss_layer, [1]=zero_to_idx
+        device uint32_t                 *ind_args     [[buffer(3)]], // [cap * 3]
+        device uint32_t                 *grp_exp      [[buffer(4)]], // [T * k]
+        device uint32_t                 *grp_start    [[buffer(5)]], // [T * k]
+        device uint32_t                 *grp_count    [[buffer(6)]], // [T * k]
+        device uint32_t                 *grp_pairs    [[buffer(7)]], // [T * k]
+        device int                      *all_topk_ids [[buffer(8)]], // [40 * T * k]
+        constant chonk_args_moe_pack_ind &args        [[buffer(9)]],
+        uint lane [[thread_index_in_threadgroup]]) {
+    if (meta[0] != 0xFFFFFFFFu) return;
+
+    const uint N = args.T * args.k;
+    bool any_miss = false;
+    for (uint i = lane; i < N; i += 32u) {
+        const int e = topk_ids[i];
+        all_topk_ids[uint64_t(args.layer) * N + i] = e;
+        if (e < 0 || uint(e) >= args.n_exp || desk_offs[uint(e)] == ~uint64_t(0)) {
+            any_miss = true;
+        }
+    }
+
+    if (simd_any(any_miss)) {
+        if (lane == 0u) meta[0] = args.layer;
+        const uint end_idx = meta[1];
+        for (uint idx = args.zero_from_idx + lane; idx < end_idx; idx += 32u) {
+            ind_args[idx * 3u + 0u] = 0u;
+            ind_args[idx * 3u + 1u] = 0u;
+            ind_args[idx * 3u + 2u] = 0u;
+        }
+        return;
+    }
+
+    if (args.T > 1u) {
+        threadgroup uint16_t exp_slot[512];
+        threadgroup uint16_t s_cnt[128];
+        threadgroup uint16_t s_cur[128];
+        for (uint e = lane; e < args.n_exp; e += 32u) {
+            exp_slot[e] = 0xFFFFu;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            uint n_uniq = 0u;
+            for (uint i = 0u; i < N; i++) {
+                const uint e = uint(topk_ids[i]);
+                uint16_t u = exp_slot[e];
+                if (u == 0xFFFFu) {
+                    u = uint16_t(n_uniq++);
+                    exp_slot[e] = u;
+                    grp_exp[u] = e;
+                    s_cnt[u] = 0u;
+                }
+                s_cnt[u]++;
+            }
+            uint run = 0u;
+            for (uint u = 0u; u < n_uniq; u++) {
+                grp_start[u] = run;
+                grp_count[u] = uint(s_cnt[u]);
+                s_cur[u] = uint16_t(run);
+                run += uint(s_cnt[u]);
+            }
+            for (uint t = 0u; t < args.T; t++) {
+                for (uint j = 0u; j < args.k; j++) {
+                    const uint e = uint(topk_ids[t * args.k + j]);
+                    const uint u = uint(exp_slot[e]);
+                    const uint dst = uint(s_cur[u]++);
+                    grp_pairs[dst] = (t << 4) | j;
+                }
+            }
+            if (args.up_ind_idx != 0xFFFFFFFFu) ind_args[args.up_ind_idx * 3u + 1u] = n_uniq;
+            if (args.dn_ind_idx != 0xFFFFFFFFu) ind_args[args.dn_ind_idx * 3u + 1u] = n_uniq;
+        }
+    }
+}

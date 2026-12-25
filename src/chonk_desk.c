@@ -74,6 +74,7 @@ struct chonk_desk {
     /* desk-owned metadata */
     chonk_slot_t      *slots;
     int32_t           *slot_of;   /* [n_layers * n_experts_per_layer]      */
+    uint64_t          *gpu_offs;  /* optional unified GPU offset mirror    */
     chonk_expert_loc_t *locs;     /* same shape as slot_of                 */
 
     /* LRU list over ALL slots (head = MRU, tail = LRU); sentinel indices */
@@ -197,6 +198,7 @@ static void slot_release(chonk_desk_t *desk, int32_t idx, int count_eviction) {
         if (map_idx >= 0 && map_idx < (int32_t)(desk->n_layers * desk->n_experts_per_layer) &&
             desk->slot_of[map_idx] == idx) {
             desk->slot_of[map_idx] = -1;
+            if (desk->gpu_offs) desk->gpu_offs[map_idx] = UINT64_MAX;
         }
         if (count_eviction) {
             atomic_fetch_add_explicit(&desk->st_evictions, 1, memory_order_relaxed);
@@ -326,6 +328,9 @@ static void desk_run_job(chonk_desk_t *desk, chonk_job_t *job) {
     if (rc == 0) {
         s->state = CHONK_SLOT_READY;
         s->io_err = 0;
+        if (desk->gpu_offs) {
+            desk->gpu_offs[map_idx] = (uint64_t)slot_idx * desk->slot_stride_bytes;
+        }
         atomic_fetch_add_explicit(&desk->st_bytes_read, bytes, memory_order_relaxed);
     } else {
         s->io_err = 1;
@@ -817,6 +822,62 @@ int chonk_desk_get_stats(chonk_desk_t *desk, chonk_desk_stats_t *out) {
                                                memory_order_relaxed);
     out->io_errors = atomic_load_explicit(&desk->st_io_errors, memory_order_relaxed);
     return CHONK_DESK_OK;
+}
+
+void chonk_desk_set_gpu_offs(chonk_desk_t *desk, uint64_t *gpu_offs) {
+    if (!desk) return;
+    pthread_mutex_lock(&desk->mtx);
+    desk->gpu_offs = gpu_offs;
+    if (gpu_offs) {
+        uint64_t n_maps = (uint64_t)desk->n_layers * desk->n_experts_per_layer;
+        for (uint64_t i = 0; i < n_maps; i++) {
+            int32_t si = desk->slot_of[i];
+            if (si >= 0 && desk->slots[si].state == CHONK_SLOT_READY) {
+                gpu_offs[i] = (uint64_t)si * desk->slot_stride_bytes;
+            } else {
+                gpu_offs[i] = UINT64_MAX;
+            }
+        }
+    }
+    pthread_mutex_unlock(&desk->mtx);
+}
+
+uint32_t chonk_desk_touch_gpu_hits(chonk_desk_t *desk,
+                                   const uint32_t *layers, uint32_t n_layers,
+                                   const int32_t *all_topk_ids,
+                                   uint32_t per_layer_n) {
+    if (!desk || !layers || n_layers == 0 || !all_topk_ids || per_layer_n == 0) return 0u;
+    uint32_t total_hits = 0u;
+    pthread_mutex_lock(&desk->mtx);
+    for (uint32_t li = 0; li < n_layers; li++) {
+        uint32_t layer = layers[li];
+        if (layer >= desk->n_layers) continue;
+        desk->decode_gen++;
+        const int32_t *ids = all_topk_ids + (size_t)layer * per_layer_n;
+        uint64_t seen[8] = {0};
+        uint32_t layer_hits = 0u;
+        for (uint32_t i = 0; i < per_layer_n; i++) {
+            uint32_t e = (uint32_t)ids[i];
+            if (e >= desk->n_experts_per_layer) continue;
+            if (e < 512u) {
+                uint64_t bit = UINT64_C(1) << (e & 63u);
+                if (seen[e >> 6] & bit) continue;
+                seen[e >> 6] |= bit;
+            }
+            int32_t si = desk->slot_of[(size_t)layer * desk->n_experts_per_layer + e];
+            if (si >= 0 && desk->slots[si].state == CHONK_SLOT_READY) {
+                desk->slots[si].last_decode_gen = desk->decode_gen;
+                lru_touch(desk, si);
+                layer_hits++;
+            }
+        }
+        total_hits += layer_hits;
+    }
+    if (total_hits > 0u) {
+        atomic_fetch_add_explicit(&desk->st_hits, total_hits, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&desk->mtx);
+    return total_hits;
 }
 
 void chonk_desk_destroy(chonk_desk_t *desk) {
