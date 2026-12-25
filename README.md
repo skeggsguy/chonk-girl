@@ -44,11 +44,11 @@ Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `
 
 ### Concurrent Sessions at Long Context (~46K Tokens per Session, Uncached)
 
-| Sessions | Total Active Context | Prefill (`pp` agg) | Decode (`tg` agg) | Per-User `tg` | `p99 ITL` |
-|---:|---:|---:|---:|---:|---:|
-| **1** | 46.0K tok | **1,124.2 tok/s** | **40.44 tok/s** | **40.44 tok/s** | **71.9 ms** |
-| **2** | 93.7K tok | **1,175.3 tok/s** | **57.97 tok/s** | **28.98 tok/s** | **67.2 ms** |
-| **4** | 187.5K tok | **1,182.2 tok/s** | **85.85 tok/s** | **21.46 tok/s** | **109.0 ms** |
+| Sessions | Total Active Context | Prefill (`pp` agg) | Decode (`tg` agg) | Per-User `tg` |
+|---:|---:|---:|---:|---:|
+| **1** | 46.0K tok | **1,124.2 tok/s** | **40.44 tok/s** | **40.44 tok/s** |
+| **2** | 93.7K tok | **1,175.3 tok/s** | **57.97 tok/s** | **28.98 tok/s** |
+| **4** | 187.5K tok | **1,182.2 tok/s** | **85.85 tok/s** | **21.46 tok/s** |
 
 ---
 
