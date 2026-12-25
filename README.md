@@ -30,25 +30,24 @@ Serves OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `X-Lane: utility
 
 ## Speeds
 
-Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `UD-Q4_K_XL` (MXFP4 routed experts) + `Q8_0` Native MTP head + `Q8_0` KV cache, **`32 GiB` hot expert desk (`10,280` slots)**, **1× Thunderbolt 5 SSD**, **0.00 MB swap delta** via `scripts/gate.sh`.
+Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `UD-Q4_K_XL` (MXFP4 routed experts) + `Q8_0` Native MTP head + `Q8_0` KV cache, **`32 GiB` hot expert desk (`10,280` slots)**, **1× Thunderbolt 5 SSD**, **3-trial median** (`n_gen = 256`, `temp = 0`, non-repeating prompts), **0.00 MB swap delta** via `scripts/gate.sh`.
 
 ### Session Performance by Context Length (HTTP SSE, Native MTP K=2, Uncached)
 
 | Context Length | `chonk-girl` Prefill (`pp`) | `chonk-girl` Decode (`tg`) |
 |---:|---:|---:|
-| **~650 tok** | **535.8 tok/s** *(warm)* / **226.4** *(cold)* | **45.85–53.73 tok/s** |
-| **~6K tok** | **1,205.1 tok/s** | **39.72 tok/s** |
-| **~23K tok** | **1,162.8 tok/s** | **40.25 tok/s** |
-| **~46K tok** | **1,124.2 tok/s** | **40.44 tok/s** |
-| **~92K tok** | **1,070.4 tok/s** | **35.07 tok/s** |
+| **512** | **624.5 tok/s** | **43.63 tok/s** |
+| **4K** | **1,002.6 tok/s** | **40.52 tok/s** |
+| **32K** | **1,125.0 tok/s** | **39.99 tok/s** |
+| **128K** | **957.1 tok/s** | **30.26 tok/s** |
 
-### Concurrent Sessions at Long Context (~46K Tokens per Session, Uncached)
+### Concurrent Sessions at 32K Context (Uncached)
 
 | Sessions | Total Active Context | Prefill (`pp` agg) | Decode (`tg` agg) | Per-User `tg` |
 |---:|---:|---:|---:|---:|
-| **1** | 46.0K tok | **1,124.2 tok/s** | **40.44 tok/s** | **40.44 tok/s** |
-| **2** | 93.7K tok | **1,175.3 tok/s** | **57.97 tok/s** | **28.98 tok/s** |
-| **4** | 187.5K tok | **1,182.2 tok/s** | **85.85 tok/s** | **21.46 tok/s** |
+| **1** | 36.4K tok | **1,125.0 tok/s** | **39.99 tok/s** | **39.99 tok/s** |
+| **2** | 74.7K tok | **1,148.7 tok/s** | **60.99 tok/s** | **30.50 tok/s** |
+| **4** | 149.4K tok | **1,161.0 tok/s** | **91.20 tok/s** | **22.80 tok/s** |
 
 ---
 
