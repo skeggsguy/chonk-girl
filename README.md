@@ -34,13 +34,13 @@ Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `
 
 ### Session Performance by Context Length (HTTP SSE, Native MTP K=2, Uncached)
 
-| Context Length | `chonk-girl` Prefill (`pp`) | `chonk-girl` Decode (`tg`) | `llama.cpp` Baseline (`pp` / `tg`) |
-|---:|---:|---:|---:|
-| **~650 tok** | **535.8 tok/s** *(warm)* / **226.4** *(cold)* | **45.85–53.73 tok/s** | 4.4 / 7.9 tok/s |
-| **~6K tok** | **1,205.1 tok/s** | **39.72 tok/s** | 3.2 / 7.6 tok/s |
-| **~23K tok** | **1,162.8 tok/s** | **40.25 tok/s** | — |
-| **~46K tok** | **1,124.2 tok/s** | **40.44 tok/s** | — |
-| **~92K tok** | **1,070.4 tok/s** | **35.07 tok/s** | — |
+| Context Length | `chonk-girl` Prefill (`pp`) | `chonk-girl` Decode (`tg`) |
+|---:|---:|---:|
+| **~650 tok** | **535.8 tok/s** *(warm)* / **226.4** *(cold)* | **45.85–53.73 tok/s** |
+| **~6K tok** | **1,205.1 tok/s** | **39.72 tok/s** |
+| **~23K tok** | **1,162.8 tok/s** | **40.25 tok/s** |
+| **~46K tok** | **1,124.2 tok/s** | **40.44 tok/s** |
+| **~92K tok** | **1,070.4 tok/s** | **35.07 tok/s** |
 
 ### Concurrent Sessions at Long Context (~46K Tokens per Session, Uncached)
 
