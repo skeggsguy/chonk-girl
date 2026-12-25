@@ -902,6 +902,41 @@ kernel void chonk_ops_linear_f32_batch(
     }
 }
 
+// 8c) chonk_ops_linear_f32_gemm — R4-5 Zero-SRAM native FP32 Metal 4 matmul2d
+//     (64x32, 1 ULP FP32 exact, 5.45x faster at T=2048). Grid (ceil(N/32), ceil(T/64), 1), TG (128,1,1).
+kernel void chonk_ops_linear_f32_gemm(
+        device const float         *x    [[buffer(0)]], // [T, K] fp32
+        device const float         *W    [[buffer(1)]], // [N, K] fp32
+        device float               *y    [[buffer(2)]], // [T, N] fp32
+        constant chonk_args_linear &args [[buffer(3)]],
+        uint2 tgid [[threadgroup_position_in_grid]]) {
+    const int n0 = int(tgid.x) * 32;
+    const int m0 = int(tgid.y) * 64;
+    if (n0 >= int(args.N) || m0 >= int(args.T)) return;
+
+    const int rem_m = min(64, int(args.T) - m0);
+    const int rem_n = min(32, int(args.N) - n0);
+
+    auto mA = tensor((device float *)(x + uint64_t(m0) * args.K),
+                     dextents<int32_t, 2>(int(args.K), rem_m),
+                     array<int, 2>({1, int(args.K)}));
+    auto mB = tensor((device float *)(W + uint64_t(n0) * args.K),
+                     dextents<int32_t, 2>(int(args.K), rem_n),
+                     array<int, 2>({1, int(args.K)}));
+    auto mC = tensor(y + uint64_t(m0) * args.N + n0,
+                     dextents<int32_t, 2>(rem_n, rem_m),
+                     array<int, 2>({1, int(args.N)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            64, 32, mpp::tensor_ops::dynamic_length_v<int>,
+            false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        metal::execution_simdgroups<4>> mm;
+
+    mm.run(mA, mB, mC);
+}
+
 // ---------------------------------------------------------------------------
 // 9) chonk_ops_relu_sqr_clamp — r = max(0, limit * tanh(x / limit)); out = r*r.
 //    Grid (ceil(n/128), 1, 1).
@@ -1484,6 +1519,83 @@ kernel void chonk_ops_gdp_step_quad(
         *(device float4 *)(Sj1 + d0) = s1;
         *(device float4 *)(Sj2 + d0) = s2;
         *(device float4 *)(Sj3 + d0) = s3;
+    }
+}
+
+// 16a-oct) chonk_ops_gdp_step_oct — R4-5 8-row-per-simdgroup barrier-free prefill GDP
+//          (halves q/k/alpha/beta reads vs quad; bit-identical memcmp==0!).
+//          Requires V % 8 == 0 && D % 4 == 0. Grid (V/32, H, 1), TG (128, 1, 1).
+kernel void chonk_ops_gdp_step_oct(
+        device const float   *mixed     [[buffer(0)]],
+        device const float   *alpha_raw [[buffer(1)]],
+        device const float   *beta_raw  [[buffer(2)]],
+        device const float   *gate_raw  [[buffer(3)]],
+        device const float   *ssm_a     [[buffer(4)]],
+        device const float   *ssm_dt_b  [[buffer(5)]],
+        device const float   *ssm_norm  [[buffer(6)]],
+        device float         *state     [[buffer(7)]],
+        device float         *out       [[buffer(8)]],
+        constant chonk_args_gdp &args   [[buffer(9)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    (void)ssm_norm;
+    const uint T = args.T, H = args.H, D = args.D, V = args.V, R = args.R;
+    const uint j = (tgid.x * 4u + sg) * 8u;
+    const uint h = tgid.y;
+    if (j >= V || h >= H) return;
+
+    const uint lane  = tid & 31u;
+    const uint d0    = lane * 4u;
+    const uint qsize = H * D;
+    const uint ksize = H * D * R;
+    const uint voff  = qsize + ksize;
+    const uint C     = voff + H * V * R;
+    const float inv_sqrt_D = 1.0f / sqrt((float)D);
+    const float a_h  = ssm_a[h];
+    const float dt_h = ssm_dt_b[h];
+
+    device float *Sj = state + (uint64_t(h) * V + j) * D;
+    float4 s[8];
+    #pragma unroll
+    for (uint u = 0u; u < 8u; u++) {
+        s[u] = (d0 < D) ? *(device float4 *)(Sj + u * D + d0) : float4(0.0f);
+    }
+
+    for (uint t = 0u; t < T; t++) {
+        device const float *qr = mixed + uint64_t(t) * C + h * D;
+        float4 qv = (d0 < D) ? *(device const float4 *)(qr + d0) : float4(0.0f);
+        const float qsc = chonk_l2_scale(simd_sum(dot(qv, qv)), 1e-6f);
+        qv *= qsc;
+
+        const float eg = exp(chonk_softplus(alpha_raw[uint64_t(t) * H + h] + dt_h) * a_h);
+        #pragma unroll
+        for (uint u = 0u; u < 8u; u++) s[u] *= eg;
+
+        for (uint r = 0u; r < R; r++) {
+            device const float *kr = mixed + uint64_t(t) * C + qsize + (r * H + h) * D;
+            device const float *vr = mixed + uint64_t(t) * C + voff  + (r * H + h) * V;
+            float4 kv = (d0 < D) ? *(device const float4 *)(kr + d0) : float4(0.0f);
+            const float ksc = chonk_l2_scale(simd_sum(dot(kv, kv)), 1e-6f);
+            kv *= ksc;
+            const float beta = chonk_sigmoid(beta_raw[uint64_t(t) * (H * R) + r * H + h]);
+            #pragma unroll
+            for (uint u = 0u; u < 8u; u++) {
+                const float dlt = (vr[j + u] - simd_sum(dot(s[u], kv))) * beta;
+                s[u] = fma(float4(dlt), kv, s[u]);
+            }
+        }
+
+        const uint64_t oidx = uint64_t(t) * (H * V) + h * V + j;
+        #pragma unroll
+        for (uint u = 0u; u < 8u; u++) {
+            const float yu = simd_sum(dot(s[u], qv)) * inv_sqrt_D;
+            if (lane == 0u) out[oidx + u] = yu * chonk_silu(gate_raw[oidx + u]);
+        }
+    }
+    if (d0 < D) {
+        #pragma unroll
+        for (uint u = 0u; u < 8u; u++) *(device float4 *)(Sj + u * D + d0) = s[u];
     }
 }
 
@@ -2301,7 +2413,7 @@ kernel void KERNEL_NAME( \
         device const uint32_t       *grp_start [[buffer(4)]], \
         device const uint32_t       *grp_count [[buffer(5)]], \
         device const uint32_t       *grp_pairs [[buffer(6)]], \
-        device float                *out_mid   [[buffer(7)]], \
+        device half                 *out_mid   [[buffer(7)]], \
         constant chonk_args_moe_grp &args      [[buffer(8)]], \
         uint2 tgid [[threadgroup_position_in_grid]], \
         uint  tid  [[thread_index_in_threadgroup]]) { \
@@ -2440,15 +2552,15 @@ kernel void KERNEL_NAME( \
             if (r < m_rem) { \
                 if (n0 + c4 + 3u < args.D_ff) { \
                     float4 v = *(threadgroup const float4 *)(smem.sC + r * BN + c4); \
-                    *(device float4 *)(out_mid + uint64_t(s_tj[r]) * args.D_ff + n0 + c4) = float4( \
-                        chonk_relu_sqr_clamp_val(v.x, args.relu_clamp), \
-                        chonk_relu_sqr_clamp_val(v.y, args.relu_clamp), \
-                        chonk_relu_sqr_clamp_val(v.z, args.relu_clamp), \
-                        chonk_relu_sqr_clamp_val(v.w, args.relu_clamp)); \
+                    *(device half4 *)(out_mid + uint64_t(s_tj[r]) * args.D_ff + n0 + c4) = half4( \
+                        half(chonk_relu_sqr_clamp_val(v.x, args.relu_clamp)), \
+                        half(chonk_relu_sqr_clamp_val(v.y, args.relu_clamp)), \
+                        half(chonk_relu_sqr_clamp_val(v.z, args.relu_clamp)), \
+                        half(chonk_relu_sqr_clamp_val(v.w, args.relu_clamp))); \
                 } else { \
                     for (uint u = 0u; u < 4u && n0 + c4 + u < args.D_ff; u++) { \
                         out_mid[uint64_t(s_tj[r]) * args.D_ff + n0 + c4 + u] = \
-                            chonk_relu_sqr_clamp_val(smem.sC[r * BN + c4 + u], args.relu_clamp); \
+                            half(chonk_relu_sqr_clamp_val(smem.sC[r * BN + c4 + u], args.relu_clamp)); \
                     } \
                 } \
             } \
@@ -2461,6 +2573,7 @@ kernel void KERNEL_NAME( \
 
 DEF_CHONK_MOE_UP_GEMM(chonk_ops_moe_mxfp4_up_gemm,     64u)
 DEF_CHONK_MOE_UP_GEMM(chonk_ops_moe_mxfp4_up_gemm_m32, 32u)
+DEF_CHONK_MOE_UP_GEMM(chonk_ops_moe_mxfp4_up_gemm_m16, 16u)
 
 // 21c) chonk_ops_moe_mxfp4_down_gemm (_m32) — Double-buffered Metal 4 matmul2d
 //      Tensor Core grouped MoE down-projection for prefill (T >= 16).
@@ -2469,7 +2582,7 @@ DEF_CHONK_MOE_UP_GEMM(chonk_ops_moe_mxfp4_up_gemm_m32, 32u)
 //      Grid (ceil(D_lat/64), n_tiles, 1), TG (128, 1, 1).
 #define DEF_CHONK_MOE_DOWN_GEMM(KERNEL_NAME, BM_VAL) \
 kernel void KERNEL_NAME( \
-        device const float          *mid       [[buffer(0)]], \
+        device const half           *mid       [[buffer(0)]], \
         device const uint8_t        *pool      [[buffer(1)]], \
         device const uint64_t       *offs      [[buffer(2)]], \
         device const uint32_t       *grp_exp   [[buffer(3)]], \
@@ -2543,8 +2656,8 @@ kernel void KERNEL_NAME( \
         { \
             threadgroup half4 *adst = (threadgroup half4 *)(smem.ab.sA[0] + a_r0 * BK + a_c0); \
             if (valid_m) { \
-                device const float4 *x4 = (device const float4 *)(mid + m_row_off + a_c0); \
-                for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(x4[g]); \
+                device const half4 *x4 = (device const half4 *)(mid + m_row_off + a_c0); \
+                for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = x4[g]; \
             } else { \
                 for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(0.0h); \
             } \
@@ -2575,8 +2688,8 @@ kernel void KERNEL_NAME( \
                 const uint k0 = (b + 1u) * 32u; \
                 threadgroup half4 *adst = (threadgroup half4 *)(smem.ab.sA[nxt] + a_r0 * BK + a_c0); \
                 if (valid_m) { \
-                    device const float4 *x4 = (device const float4 *)(mid + m_row_off + k0 + a_c0); \
-                    for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(x4[g]); \
+                    device const half4 *x4 = (device const half4 *)(mid + m_row_off + k0 + a_c0); \
+                    for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = x4[g]; \
                 } else { \
                     for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(0.0h); \
                 } \
@@ -2629,6 +2742,7 @@ kernel void KERNEL_NAME( \
 
 DEF_CHONK_MOE_DOWN_GEMM(chonk_ops_moe_mxfp4_down_gemm,     64u)
 DEF_CHONK_MOE_DOWN_GEMM(chonk_ops_moe_mxfp4_down_gemm_m32, 32u)
+DEF_CHONK_MOE_DOWN_GEMM(chonk_ops_moe_mxfp4_down_gemm_m16, 16u)
 
 // 22) chonk_ops_moe_weighted_reduce — fixed j=0..k-1 deterministic sum.
 //     Grid (ceil(D_lat/128), T, 1).

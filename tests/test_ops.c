@@ -631,6 +631,17 @@ static void test_grouped_moe_and_paged_kv(chonk_metal_ctx *ctx, chonk_ops_ctx *o
     float dgemm32 = max_diff((const float *)chonk_buf_ptr(b_out1), (const float *)chonk_buf_ptr(b_out2), T * D_lat);
     assert(dgemm32 < 5e-3f);
 
+    memset(chonk_buf_ptr(b_mid2), 0, T * K * D_ff * sizeof(float));
+    memset(chonk_buf_ptr(b_out2), 0, T * D_lat * sizeof(float));
+    cmd = chonk_metal_cmd_begin(ctx, false);
+    assert(chonk_ops_moe_mxfp4_up_gemm_m16(ops, cmd, arg(b_x), arg(b_pool), arg(b_offs), arg(b_gexp), arg(b_gsta), arg(b_gcnt), arg(b_gprs), arg(b_mid2), n_act, K, D_lat, D_ff, 16.0f));
+    assert(chonk_ops_moe_mxfp4_down_gemm_m16(ops, cmd, arg(b_mid2), arg(b_pool), arg(b_offs), arg(b_gexp), arg(b_gsta), arg(b_gcnt), arg(b_gprs), arg(b_plat), n_act, K, D_lat, D_ff, up_bytes));
+    assert(chonk_ops_moe_weighted_reduce(ops, cmd, arg(b_plat), arg(b_w), arg(b_out2), T, K, D_lat));
+    assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+    chonk_metal_cmd_free(cmd);
+    float dgemm16 = max_diff((const float *)chonk_buf_ptr(b_out1), (const float *)chonk_buf_ptr(b_out2), T * D_lat);
+    assert(dgemm16 < 5e-3f);
+
     /* 2. Paged lazy-slab KV across 2 non-contiguous slabs (n_kv=96, 2 pages). */
     const uint32_t N_KV = 96, H_Q = 4, D_KV = 256, H_IDX = 4, D_IDX = 128, TOPK = 32;
     const size_t k_row = (D_KV / 32) * 34u;
@@ -1276,6 +1287,83 @@ int main(void) {
             chonk_buf_free(bids); chonk_buf_free(boff); chonk_buf_free(bmet); chonk_buf_free(bind);
             chonk_buf_free(bge);  chonk_buf_free(bgs);  chonk_buf_free(bgc);  chonk_buf_free(bgp);
             chonk_buf_free(ball); chonk_buf_free(ba);   chonk_buf_free(bb);   chonk_buf_free(bc);
+        }
+
+        /* R4-5: Native FP32 linear_f32_gemm (T=37) + gdp_step_oct (T=20, V=96) memcmp==0 */
+        {
+            const uint32_t FT = 37u, FN = 512u, FK = 256u;
+            chonk_metal_buffer *fx = chonk_buf_new(ctx, FT * FK * sizeof(float));
+            chonk_metal_buffer *fw = chonk_buf_new(ctx, FN * FK * sizeof(float));
+            chonk_metal_buffer *fy = chonk_buf_new(ctx, FT * FN * sizeof(float));
+            float *fxp = (float *)chonk_buf_ptr(fx), *fwp = (float *)chonk_buf_ptr(fw);
+            for (uint32_t i = 0; i < FT * FK; i++) fxp[i] = frand() * 0.5f;
+            for (uint32_t i = 0; i < FN * FK; i++) fwp[i] = frand() * 0.5f;
+            cmd = chonk_metal_cmd_begin(ctx, true);
+            assert(chonk_ops_linear_f32(ops, cmd, arg(fx), arg(fw), arg(fy), FT, FN, FK));
+            assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+            chonk_metal_cmd_free(cmd);
+            float fmd = 0.0f;
+            const float *fyp = (const float *)chonk_buf_ptr(fy);
+            for (uint32_t t = 0; t < FT; t++) {
+                for (uint32_t n = 0; n < FN; n++) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < FK; k++) acc += (double)fxp[t * FK + k] * (double)fwp[n * FK + k];
+                    float d = fabsf(fyp[t * FN + n] - (float)acc);
+                    if (d > fmd) fmd = d;
+                }
+            }
+            assert(fmd < 5e-5f);
+            chonk_buf_free(fx); chonk_buf_free(fw); chonk_buf_free(fy);
+
+            const uint32_t OT = 20u, OH = 4u, OD = 128u, OV = 96u, OR = 3u;
+            const uint32_t OC = OH * (OD + OR * (OD + OV));
+            chonk_metal_buffer *omx = chonk_buf_new(ctx, OT * OC * sizeof(float));
+            chonk_metal_buffer *oal = chonk_buf_new(ctx, OT * OH * sizeof(float));
+            chonk_metal_buffer *obe = chonk_buf_new(ctx, OT * OH * OR * sizeof(float));
+            chonk_metal_buffer *oga = chonk_buf_new(ctx, OT * OH * OV * sizeof(float));
+            chonk_metal_buffer *osa = chonk_buf_new(ctx, OH * sizeof(float));
+            chonk_metal_buffer *odt = chonk_buf_new(ctx, OH * sizeof(float));
+            chonk_metal_buffer *osn = chonk_buf_new(ctx, OH * OV * sizeof(float));
+            chonk_metal_buffer *os1 = chonk_buf_new(ctx, OH * OV * OD * sizeof(float));
+            chonk_metal_buffer *os2 = chonk_buf_new(ctx, OH * OV * OD * sizeof(float));
+            chonk_metal_buffer *oo1 = chonk_buf_new(ctx, OT * OH * OV * sizeof(float));
+            chonk_metal_buffer *oo2 = chonk_buf_new(ctx, OT * OH * OV * sizeof(float));
+            for (uint32_t i = 0; i < OT * OC; i++) ((float *)chonk_buf_ptr(omx))[i] = frand() * 0.3f;
+            for (uint32_t i = 0; i < OT * OH; i++) ((float *)chonk_buf_ptr(oal))[i] = frand();
+            for (uint32_t i = 0; i < OT * OH * OR; i++) ((float *)chonk_buf_ptr(obe))[i] = frand();
+            for (uint32_t i = 0; i < OT * OH * OV; i++) ((float *)chonk_buf_ptr(oga))[i] = frand();
+            for (uint32_t i = 0; i < OH; i++) { ((float *)chonk_buf_ptr(osa))[i] = -0.5f; ((float *)chonk_buf_ptr(odt))[i] = frand(); }
+            for (uint32_t i = 0; i < OH * OV; i++) ((float *)chonk_buf_ptr(osn))[i] = 1.0f + 0.1f * frand();
+            for (uint32_t i = 0; i < OH * OV * OD; i++) {
+                float v = frand() * 0.1f;
+                ((float *)chonk_buf_ptr(os1))[i] = v;
+                ((float *)chonk_buf_ptr(os2))[i] = v;
+            }
+            cmd = chonk_metal_cmd_begin(ctx, true);
+            assert(chonk_ops_gdp_step(ops, cmd, arg(omx), arg(oal), arg(obe), arg(oga),
+                                      arg(osa), arg(odt), arg(osn), arg(os1), arg(oo1),
+                                      OT, OH, OD, OV, OR, 1e-5f));
+            assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+            chonk_metal_cmd_free(cmd);
+            for (uint32_t t = 0; t < OT; t++) {
+                chonk_metal_buf_arg_t mt = { omx, (size_t)t * OC * sizeof(float) };
+                chonk_metal_buf_arg_t at = { oal, (size_t)t * OH * sizeof(float) };
+                chonk_metal_buf_arg_t bt = { obe, (size_t)t * OH * OR * sizeof(float) };
+                chonk_metal_buf_arg_t gt = { oga, (size_t)t * OH * OV * sizeof(float) };
+                chonk_metal_buf_arg_t ot = { oo2, (size_t)t * OH * OV * sizeof(float) };
+                cmd = chonk_metal_cmd_begin(ctx, true);
+                assert(chonk_ops_gdp_step(ops, cmd, mt, at, bt, gt,
+                                          arg(osa), arg(odt), arg(osn), arg(os2), ot,
+                                          1u, OH, OD, OV, OR, 1e-5f));
+                assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+                chonk_metal_cmd_free(cmd);
+            }
+            assert(memcmp(chonk_buf_ptr(oo1), chonk_buf_ptr(oo2), OT * OH * OV * sizeof(float)) == 0);
+            assert(memcmp(chonk_buf_ptr(os1), chonk_buf_ptr(os2), OH * OV * OD * sizeof(float)) == 0);
+            printf("  r4-5  (FP16 moe_mid BM=64/32/16, linear_f32_gemm=%.2e, gdp_step_oct memcmp==0)\n", fmd);
+            chonk_buf_free(omx); chonk_buf_free(oal); chonk_buf_free(obe); chonk_buf_free(oga);
+            chonk_buf_free(osa); chonk_buf_free(odt); chonk_buf_free(osn);
+            chonk_buf_free(os1); chonk_buf_free(os2); chonk_buf_free(oo1); chonk_buf_free(oo2);
         }
 
         chonk_metal_residency_remove(ctx, slab);
