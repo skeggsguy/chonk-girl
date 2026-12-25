@@ -58,11 +58,12 @@ ops_shader_sha256=$(shasum -a 256 "${SNAP_DIR}/shaders/chonk_ops.metal" | awk '{
 vision_shader_sha256=$(shasum -a 256 "${SNAP_DIR}/shaders/chonk_vision.metal" | awk '{print $1}')
 EOF
 
-# Atomic symlink flip: create temp symlink in DEST_ROOT then mv -Tf / rename
+# Atomic symlink flip via rename(2) (works identically on macOS BSD and Linux;
+# plain BSD `mv -f` follows a symlink-to-dir target and moves inside it!).
 mkdir -p "${DEST_ROOT}"
 TMP_LINK="${DEST_ROOT}/.live.tmp.$$"
 ln -s "snapshots/${SNAP_NAME}" "${TMP_LINK}"
-mv -f "${TMP_LINK}" "${DEST_ROOT}/live"
+python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "${TMP_LINK}" "${DEST_ROOT}/live"
 
 echo "[deploy] snapshot deployed: ${SNAP_DIR}"
 echo "[deploy] live -> $(readlink "${DEST_ROOT}/live")"
