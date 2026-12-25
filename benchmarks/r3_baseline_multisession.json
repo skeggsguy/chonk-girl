@@ -1,0 +1,94 @@
+{
+  "c1_turn1": {
+    "t0": 1034866.601240083,
+    "t_first": 1034869.869504708,
+    "t_end": 1034872.106140208,
+    "prompt_tokens": 611,
+    "cached_tokens": 0,
+    "completion_tokens": 96,
+    "ttft_ms": 3268.3,
+    "decode_tps": 42.48,
+    "p50_itl_ms": 0.01,
+    "p95_itl_ms": 76.31,
+    "p99_itl_ms": 91.41,
+    "max_itl_ms": 91.41
+  },
+  "c1_turn2_cached": {
+    "t0": 1034872.106258208,
+    "t_first": 1034872.365380666,
+    "t_end": 1034875.98430225,
+    "prompt_tokens": 609,
+    "cached_tokens": 576,
+    "completion_tokens": 96,
+    "ttft_ms": 259.1,
+    "decode_tps": 26.25,
+    "p50_itl_ms": 37.19,
+    "p95_itl_ms": 46.14,
+    "p99_itl_ms": 54.31,
+    "max_itl_ms": 54.31
+  },
+  "c_pf_dec": {
+    "dec_overall_tps": 8.11,
+    "dec_during_pf": {
+      "n_tok": 56,
+      "tps": 2.73,
+      "p50_itl_ms": 0.0,
+      "p99_itl_ms": 956.5,
+      "max_itl_ms": 956.5
+    },
+    "pf_prompt_tokens": 6013,
+    "pf_ttft_ms": 20502.5,
+    "pf_tps": 293.3
+  },
+  "c2_util": {
+    "main_overall_tps": 27.25,
+    "main_pre_util": {
+      "n_tok": 21,
+      "tps": 45.6,
+      "p50_itl_ms": 0.0,
+      "p99_itl_ms": 68.5,
+      "max_itl_ms": 68.5
+    },
+    "main_during_util": {
+      "n_tok": 37,
+      "tps": 20.19,
+      "p50_itl_ms": 45.4,
+      "p99_itl_ms": 308.2,
+      "max_itl_ms": 308.2
+    },
+    "main_post_util": {
+      "n_tok": 121,
+      "tps": 28.3,
+      "p50_itl_ms": 34.9,
+      "p99_itl_ms": 41.0,
+      "max_itl_ms": 41.6
+    },
+    "util_ttft_ms": 467.0,
+    "util_tps": 22.7
+  },
+  "c2": {
+    "wall_agg_tps": 42.56,
+    "dec_agg_tps": 46.4,
+    "per_user_dec_tps": 23.2,
+    "max_p99_itl_ms": 239.45
+  },
+  "c4": {
+    "wall_agg_tps": 48.61,
+    "dec_agg_tps": 53.25,
+    "per_user_dec_tps": 13.31,
+    "max_p99_itl_ms": 264.68
+  },
+  "c2_pp": {
+    "tot_prompt_tokens": 5102,
+    "agg_pp_tps": 534.5,
+    "ttft_a_ms": 9545.8,
+    "ttft_b_ms": 9069.3
+  },
+  "c4_4k": {
+    "tot_prompt_tokens": 15210,
+    "agg_pp_tps": 687.2,
+    "dec_agg_tps": 54.96,
+    "per_user_dec_tps": 13.74,
+    "max_p99_itl_ms": 329.93
+  }
+}
