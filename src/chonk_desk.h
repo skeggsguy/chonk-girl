@@ -122,6 +122,10 @@ int chonk_desk_map_expert(chonk_desk_t *desk, uint32_t layer,
  */
 int chonk_desk_set_active_slots(chonk_desk_t *desk, uint32_t new_active);
 
+/* Toggle decode-hot slot protection during MRU prefill sweeps (enable only
+ * when at least one active decoding session is interleaved with prefill). */
+void chonk_desk_set_decode_protect(chonk_desk_t *desk, int enable);
+
 /*
  * Desk-first split for one layer's router output. Under the desk mutex, for
  * each unique expert: READY -> pin + MRU + hit; LOADING -> pin + MRU + miss;

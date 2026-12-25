@@ -81,6 +81,7 @@ struct chonk_desk {
     int32_t lru_head;
     int32_t lru_tail;
     uint64_t decode_gen; /* monotonic counter incremented on decode lookups */
+    int      decode_protect; /* non-zero when decode is active during prefill */
 
     /* job queues (demand first, then prefetch) + fixed job pool */
     chonk_job_t *demand_q;        /* head pointer                           */
@@ -420,20 +421,23 @@ static int32_t desk_find_victim(chonk_desk_t *desk, int mru_victim) {
         }
     }
     if (mru_victim) {
-        /* First pass: Belady-optimal MRU eviction of prior-layer prefill slots,
-         * while protecting experts touched by recent decode steps (~4 steps =
-         * 128 MoE-layer calls) so concurrent prefill never thrashes active decode! */
-        for (int32_t idx = desk->lru_head; idx != CHONK_DESK_LRU_NONE;) {
-            chonk_slot_t *s = &desk->slots[idx];
-            int32_t next = s->lru_next; /* walk MRU -> LRU */
-            if (idx < (int32_t)desk->active_slots && s->pin_count == 0 &&
-                s->state != CHONK_SLOT_LOADING &&
-                !(s->last_decode_gen > 0 && (desk->decode_gen - s->last_decode_gen) < 128u)) {
-                return idx;
+        if (desk->decode_protect) {
+            /* First pass (only when active decoders are interleaved with prefill!):
+             * Belady-optimal MRU eviction of prior-layer prefill slots, while
+             * protecting experts touched by recent decode steps (~60 steps =
+             * 2048 MoE-layer calls) so concurrent prefill never thrashes active decode! */
+            for (int32_t idx = desk->lru_head; idx != CHONK_DESK_LRU_NONE;) {
+                chonk_slot_t *s = &desk->slots[idx];
+                int32_t next = s->lru_next; /* walk MRU -> LRU */
+                if (idx < (int32_t)desk->active_slots && s->pin_count == 0 &&
+                    s->state != CHONK_SLOT_LOADING &&
+                    !(s->last_decode_gen > 0 && (desk->decode_gen - s->last_decode_gen) < 2048u)) {
+                    return idx;
+                }
+                idx = next;
             }
-            idx = next;
         }
-        /* Fallback: if every unpinned slot is decode-hot, evict MRU normally. */
+        /* Pure prefill (decode_protect==0) or fallback if every unpinned slot is decode-hot. */
         for (int32_t idx = desk->lru_head; idx != CHONK_DESK_LRU_NONE;) {
             chonk_slot_t *s = &desk->slots[idx];
             int32_t next = s->lru_next;
@@ -492,6 +496,7 @@ chonk_desk_t *chonk_desk_init(uint8_t *pool_base,
     }
     desk->drive_bw[0] = 0.53f;
     desk->drive_bw[1] = 0.47f;
+    desk->decode_protect = 1;
 
     const uint64_t n_maps = (uint64_t)n_layers * n_experts_per_layer;
     desk->slots = (chonk_slot_t *)calloc(max_slots, sizeof(chonk_slot_t));
@@ -616,6 +621,13 @@ int chonk_desk_set_active_slots(chonk_desk_t *desk, uint32_t new_active) {
     return CHONK_DESK_OK;
 }
 
+void chonk_desk_set_decode_protect(chonk_desk_t *desk, int enable) {
+    if (desk == NULL) return;
+    pthread_mutex_lock(&desk->mtx);
+    desk->decode_protect = enable ? 1 : 0;
+    pthread_mutex_unlock(&desk->mtx);
+}
+
 int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
                                 const uint32_t *unique_experts,
                                 uint32_t n_unique, chonk_desk_plan_t *out_plan) {
@@ -652,7 +664,11 @@ int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
             if (s->state == CHONK_SLOT_READY) {
                 s->pin_count++;
                 if (is_decode) s->last_decode_gen = desk->decode_gen;
-                lru_touch(desk, slot_idx);
+                if (!use_mru || !desk->decode_protect ||
+                    !(s->last_decode_gen > 0 &&
+                      (desk->decode_gen - s->last_decode_gen) < 2048u)) {
+                    lru_touch(desk, slot_idx);
+                }
                 atomic_fetch_add_explicit(&desk->st_hits, 1, memory_order_relaxed);
                 out_plan->hit_experts[out_plan->n_hits] = expert;
                 out_plan->hit_slots[out_plan->n_hits] = (uint32_t)slot_idx;

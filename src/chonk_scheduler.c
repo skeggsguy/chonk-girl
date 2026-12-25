@@ -1540,7 +1540,7 @@ int chonk_sched_step(chonk_sched_t *s) {
             }
 
             double t_pf0 = sched_now_ms();
-            double budget_ms = (n_dec > 0) ? 110.0 : 0.0;
+            double budget_ms = (n_dec > 0) ? 50.0 : 0.0;
             int prc = s->be.prefill_batch_slice(s->be.ctx, bat_slots, s->pf_tok_buf,
                                                 bat_chunks, bat_n, bat_last, bat_mtp,
                                                 budget_ms, s->logits_buf);
@@ -1556,7 +1556,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 }
                 if (n_dec > 0) {
                     double debt = dt_pf * 1.25;
-                    if (debt > 280.0) debt = 280.0;
+                    if (debt > 200.0) debt = 200.0;
                     s->pf_debt_ms = debt;
                 }
                 return 1;
@@ -1571,7 +1571,7 @@ int chonk_sched_step(chonk_sched_t *s) {
             }
             if (n_dec > 0) {
                 double debt = dt_pf * 1.25;
-                if (debt > 280.0) debt = 280.0;
+                if (debt > 200.0) debt = 200.0;
                 s->pf_debt_ms = debt;
             }
             s->stats.prefill_chunks++;
@@ -1651,7 +1651,7 @@ int chonk_sched_step(chonk_sched_t *s) {
         int prc = 0;
         double t_pf0 = sched_now_ms();
         if (can_preempt) {
-            double budget_ms = (n_dec > 0) ? 110.0 : 0.0;
+            double budget_ms = (n_dec > 0) ? 50.0 : 0.0;
             prc = s->be.slot_prefill_slice(s->be.ctx, sl->slot_id,
                                            r->tokens + r->prefill_done, chunk,
                                            is_last, use_mtp_pf, budget_ms,
@@ -1667,7 +1667,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 s->pf_active_mtp[0]    = use_mtp_pf ? 1u : 0u;
                 if (n_dec > 0) {
                     double debt = dt_pf * 1.25;
-                    if (debt > 280.0) debt = 280.0;
+                    if (debt > 200.0) debt = 200.0;
                     s->pf_debt_ms = debt;
                 }
                 return 1;
@@ -1678,7 +1678,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 if (use_mtp_pf) r->mtp_synced = true;
                 if (n_dec > 0) {
                     double debt = dt_pf * 1.25;
-                    if (debt > 280.0) debt = 280.0;
+                    if (debt > 200.0) debt = 200.0;
                     s->pf_debt_ms = debt;
                 }
             }

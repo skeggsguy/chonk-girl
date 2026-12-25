@@ -1985,6 +1985,10 @@ static int forward_chunk_ex(chonk_model_t               *m,
     uint32_t pf_lg_idx[CHONK_MAX_SLOTS];
     uint32_t pf_n_lg = 0;
 
+    if (m->desk) {
+        chonk_desk_set_decode_protect(m->desk, (budget_ms > 0.0) ? 1 : 0);
+    }
+
     for (;;) {
         uint32_t layer_end = hp->block_count;
         if (use_gpu_direct && win_layers < hp->block_count) {
@@ -2960,10 +2964,6 @@ static int forward_chunk_ex(chonk_model_t               *m,
     }
     if (gpu_direct_eligible) {
         m->gpu_direct_miss_ema = 0.5 * m->gpu_direct_miss_ema + 0.5 * (double)step_miss_layers;
-    } else if (T >= 256u) {
-        /* Large prefill sweeps churn the desk; probe 1-2 decode steps in per-layer
-         * mode before promoting back to single-CB GPU-direct! */
-        m->gpu_direct_miss_ema = 10.0;
     }
 
     if (all_rows_hidden && out_hidden_all) {
