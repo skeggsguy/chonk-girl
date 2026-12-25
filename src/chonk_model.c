@@ -4694,9 +4694,9 @@ int chonk_model_slot_get_mtp_ckpt(const chonk_model_t *m, uint32_t slot,
     if (!m || !m->mtp.enabled || slot >= m->n_slots || !out_n_full) return -1;
     uint32_t n_full = m->slot_seq_pos[slot] / CHONK_KV_PAGE_TOKENS;
     if (n_full > m->mtp.kv_pages_alloc[slot]) n_full = m->mtp.kv_pages_alloc[slot];
+    if (out_ppages && n_full > max_pages) n_full = max_pages;
     *out_n_full = n_full;
     if (out_ppages && n_full > 0) {
-        if (n_full > max_pages) return -1;
         const uint32_t *ptab = (const uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
                                (size_t)slot * m->kv_max_pages;
         memcpy(out_ppages, ptab, (size_t)n_full * sizeof(uint32_t));
@@ -4726,9 +4726,46 @@ int chonk_model_slot_attach_mtp_ckpt(chonk_model_t *m, uint32_t slot,
     }
     uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
                      (size_t)slot * m->kv_max_pages;
-    for (uint32_t p = 0; p < n_pages; p++) {
+    /* Pages 0..n_pages-2 are completely full & immutable (zero-copy CoW share).
+     * Layer-40 KV is 1 token behind main seq_pos, so slot 63 of page n_pages-1
+     * will be written on the next prefill/decode step — CoW-copy ONLY that one
+     * ~43 KB page into a private page so shared checkpoints & background L2
+     * spills can never be mutated! */
+    for (uint32_t p = 0; p + 1u < n_pages; p++) {
         chonk_kv_pool_retain(m->mtp.kv_pool, ppages[p]);
         ptab[p] = ppages[p];
+    }
+    if (n_pages > 0) {
+        uint32_t last = n_pages - 1u;
+        uint32_t src_pg = ppages[last];
+        uint32_t dst_pg = 0;
+        if (chonk_kv_pool_alloc_pages(m->mtp.kv_pool, 1u, &dst_pg) != CHONK_KV_OK) {
+            for (uint32_t p = 0; p < last; p++) {
+                chonk_kv_pool_release(m->mtp.kv_pool, ptab[p]);
+            }
+            return -1;
+        }
+        uint32_t s_slab = src_pg >> 10, s_loc = src_pg & 1023u;
+        uint32_t d_slab = dst_pg >> 10, d_loc = dst_pg & 1023u;
+        if (s_slab >= CHONK_KV_MAX_SLABS || d_slab >= CHONK_KV_MAX_SLABS ||
+            !m->mtp.kv_slabs[s_slab] || !m->mtp.kv_slabs[d_slab]) {
+            chonk_kv_pool_release(m->mtp.kv_pool, dst_pg);
+            for (uint32_t p = 0; p < last; p++) {
+                chonk_kv_pool_release(m->mtp.kv_pool, ptab[p]);
+            }
+            return -1;
+        }
+        const size_t k_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_k_row_bytes;
+        const size_t v_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_v_row_bytes;
+        const size_t idx_pg = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_idx_row_bytes;
+        const uint8_t *sbase = (const uint8_t *)chonk_buf_ptr(m->mtp.kv_slabs[s_slab]);
+        uint8_t       *dbase = (uint8_t *)chonk_buf_ptr(m->mtp.kv_slabs[d_slab]);
+        memcpy(dbase + (size_t)d_loc * k_pg, sbase + (size_t)s_loc * k_pg, k_pg);
+        memcpy(dbase + (size_t)m->kv_k_bytes_per_layer + (size_t)d_loc * v_pg,
+               sbase + (size_t)m->kv_k_bytes_per_layer + (size_t)s_loc * v_pg, v_pg);
+        memcpy(dbase + (size_t)(m->kv_k_bytes_per_layer + m->kv_v_bytes_per_layer) + (size_t)d_loc * idx_pg,
+               sbase + (size_t)(m->kv_k_bytes_per_layer + m->kv_v_bytes_per_layer) + (size_t)s_loc * idx_pg, idx_pg);
+        ptab[last] = dst_pg;
     }
     m->mtp.kv_pages_alloc[slot] = n_pages;
     memcpy(m->mtp.pending_h + (size_t)slot * m->hp.n_embd, pending_h,
@@ -4785,9 +4822,9 @@ int chonk_model_slot_get_pages(const chonk_model_t *m, uint32_t slot,
     if (!m || slot >= m->n_slots || !out_n_full_pages) return -1;
     uint32_t n_full = m->slot_seq_pos[slot] / CHONK_KV_PAGE_TOKENS;
     if (n_full > m->slot_pages_alloc[slot]) n_full = m->slot_pages_alloc[slot];
+    if (out_ppages && n_full > max_pages) n_full = max_pages;
     *out_n_full_pages = n_full;
     if (out_ppages && n_full > 0) {
-        if (n_full > max_pages) return -1;
         const uint32_t *ptab = (const uint32_t *)chonk_buf_ptr(m->kv_page_table_buf) +
                                (size_t)slot * m->kv_max_pages;
         memcpy(out_ppages, ptab, (size_t)n_full * sizeof(uint32_t));

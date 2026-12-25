@@ -96,6 +96,11 @@ int chonk_shelf_peek(chonk_shelf *shelf, const int32_t *tokens, uint32_t n_token
                      uint32_t *out_n_matched, uint64_t *out_kv_bytes,
                      uint64_t *out_mtp_bytes);
 
+/* Purge legacy entries written without Layer-40 MTP state (mtp_bytes == 0)
+ * so MTP-enabled sessions never restore into a permanently non-MTP state.
+ * Returns the number of entries removed. */
+uint32_t chonk_shelf_prune_without_mtp(chonk_shelf *shelf);
+
 /* Snapshot of shelf statistics. */
 int chonk_shelf_stats(chonk_shelf *shelf, chonk_shelf_stats_t *out);
 

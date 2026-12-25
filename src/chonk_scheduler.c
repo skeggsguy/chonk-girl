@@ -17,8 +17,9 @@ static double sched_now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
 
-#define CHONK_SCHED_MAX_QUEUE 64u
-#define CHONK_SCHED_HIST_CAP  64u
+#define CHONK_SCHED_MAX_QUEUE   64u
+#define CHONK_SCHED_HIST_CAP    64u
+#define CHONK_SCHED_SPILL_Q_CAP 16u
 
 #define CHONK_SHELF_MTP_MAGIC 0x50544D43u /* "CMTP" */
 
@@ -69,6 +70,12 @@ typedef struct sched_req_item {
     bool                   mtp_synced;     /* true if slot MTP Layer 40 KV is live */
     double                 mtp_accept_ema; /* per-request EMA (never globally kills MTP!) */
     uint32_t               mtp_cooldown;   /* steps to skip MTP before re-probing */
+    /* Latest exact 64-token page boundary captured during decode so finish_slot()
+     * caches ~99% of generated assistant tokens even when cur_pos % 64 != 0! */
+    uint32_t               dec_ckpt_n_full;
+    void                  *dec_ckpt_gdp;       /* [gdp_state_bytes], lazy */
+    float                 *dec_ckpt_mtp_h;     /* [mtp_h_dim], lazy       */
+    bool                   dec_ckpt_mtp_valid;
     bool                   cancelled;
     chonk_sched_mask_fn    mask_fn;
     chonk_sched_token_cb   on_token;
@@ -126,6 +133,23 @@ struct chonk_sched {
     int32_t               *pf_tok_buf;      /* [pf_tok_cap] packed tokens for ragged prefill */
     uint32_t               pf_tok_cap;
     chonk_sched_stats_t    stats;
+
+    /* Dedicated background L2 SSD spill worker (2-queue handoff so chonk_kv_pool_t
+     * is ONLY mutated on the scheduler thread — zero races, zero decode pauses!). */
+    pthread_t              spill_thread;
+    bool                   spill_thread_started;
+    bool                   spill_stop;
+    bool                   spill_busy;
+    pthread_mutex_t        spill_mu;
+    pthread_cond_t         spill_cv;
+    pthread_cond_t         spill_done_cv;
+    ram_ckpt_t             spill_pend[CHONK_SCHED_SPILL_Q_CAP];
+    uint32_t               spill_pend_head;
+    uint32_t               spill_pend_tail;
+    uint32_t               spill_pend_count;
+    ram_ckpt_t             spill_done[CHONK_SCHED_SPILL_Q_CAP];
+    uint32_t               spill_done_count;
+    uint64_t               spill_ok_count;
 };
 
 /* ------------------------------------------------------------------ */
@@ -318,6 +342,8 @@ static void req_item_free(sched_req_item_t *r) {
     if (!r) return;
     free(r->tokens);
     free(r->has_image_mask);
+    free(r->dec_ckpt_gdp);
+    free(r->dec_ckpt_mtp_h);
     if (r->image_spans) {
         for (uint32_t i = 0; i < r->n_image_spans; i++) free(r->image_spans[i].embds);
         free(r->image_spans);
@@ -379,24 +405,24 @@ static void ckpt_free_entry(chonk_sched_t *s, ram_ckpt_t *c) {
     memset(c, 0, sizeof(*c));
 }
 
-static void ckpt_spill_to_shelf(chonk_sched_t *s, const ram_ckpt_t *c) {
-    if (!s->cfg.shelf || !c || !c->tokens || !c->gdp_buf || c->n_pages == 0) return;
+static bool ckpt_spill_to_shelf_io(chonk_sched_t *s, const ram_ckpt_t *c) {
+    if (!s->cfg.shelf || !c || !c->tokens || !c->gdp_buf || c->n_pages == 0) return false;
     uint32_t n_tok = c->n_pages * CHONK_KV_PAGE_TOKENS;
     uint64_t kv_sz = (uint64_t)c->n_pages * (uint64_t)s->be.kv_page_bytes;
-    if (kv_sz == 0) return;
+    if (kv_sz == 0) return false;
 
     const void *kv_ptr = c->kv_buf;
     void *kv_tmp = NULL;
     if (!kv_ptr && c->ppages && s->be.export_kv_pages) {
         kv_tmp = malloc((size_t)kv_sz);
-        if (!kv_tmp) return;
+        if (!kv_tmp) return false;
         if (s->be.export_kv_pages(s->be.ctx, c->ppages, c->n_pages, kv_tmp) != 0) {
             free(kv_tmp);
-            return;
+            return false;
         }
         kv_ptr = kv_tmp;
     }
-    if (!kv_ptr) return;
+    if (!kv_ptr) return false;
 
     /* Optional Layer-40 MTP KV + pending_h persistence so L2 shelf restores keep MTP active! */
     void *mtp_tmp = NULL;
@@ -422,13 +448,131 @@ static void ckpt_spill_to_shelf(chonk_sched_t *s, const ram_ckpt_t *c) {
         }
     }
 
-    if (chonk_shelf_put(s->cfg.shelf, c->tokens, n_tok,
-                        c->gdp_buf, (uint64_t)s->be.gdp_state_bytes,
-                        kv_ptr, kv_sz, mtp_tmp, mtp_sz) == CHONK_SHELF_OK) {
-        s->stats.shelf_spills++;
-    }
+    bool ok = (chonk_shelf_put(s->cfg.shelf, c->tokens, n_tok,
+                               c->gdp_buf, (uint64_t)s->be.gdp_state_bytes,
+                               kv_ptr, kv_sz, mtp_tmp, mtp_sz) == CHONK_SHELF_OK);
     free(mtp_tmp);
     free(kv_tmp);
+    return ok;
+}
+
+static void ckpt_spill_to_shelf_sync(chonk_sched_t *s, const ram_ckpt_t *c) {
+    if (ckpt_spill_to_shelf_io(s, c)) {
+        pthread_mutex_lock(&s->mu);
+        s->stats.shelf_spills++;
+        pthread_mutex_unlock(&s->mu);
+    }
+}
+
+static void *spill_worker_main(void *arg) {
+    chonk_sched_t *s = (chonk_sched_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&s->spill_mu);
+        while (s->spill_pend_count == 0u && !s->spill_stop) {
+            pthread_cond_wait(&s->spill_cv, &s->spill_mu);
+        }
+        if (s->spill_pend_count == 0u && s->spill_stop) {
+            pthread_mutex_unlock(&s->spill_mu);
+            break;
+        }
+        ram_ckpt_t job = s->spill_pend[s->spill_pend_head];
+        memset(&s->spill_pend[s->spill_pend_head], 0, sizeof(job));
+        s->spill_pend_head = (s->spill_pend_head + 1u) % CHONK_SCHED_SPILL_Q_CAP;
+        s->spill_pend_count--;
+        s->spill_busy = true;
+        pthread_mutex_unlock(&s->spill_mu);
+
+        bool ok = ckpt_spill_to_shelf_io(s, &job);
+
+        pthread_mutex_lock(&s->spill_mu);
+        if (ok) s->spill_ok_count++;
+        /* spill_done has capacity CHONK_SCHED_SPILL_Q_CAP and enqueue enforces
+         * (pend + done + busy <= CAP), so spill_done_count < CAP always holds. */
+        if (s->spill_done_count < CHONK_SCHED_SPILL_Q_CAP) {
+            s->spill_done[s->spill_done_count++] = job;
+        }
+        s->spill_busy = false;
+        pthread_cond_broadcast(&s->spill_done_cv);
+        pthread_mutex_unlock(&s->spill_mu);
+    }
+    return NULL;
+}
+
+/* Reap completed background spill jobs on the scheduler thread so KV page
+ * refcounts and slab shrinking remain 100% single-threaded! */
+static void reap_completed_spills(chonk_sched_t *s) {
+    if (!s || !s->spill_thread_started) return;
+    ram_ckpt_t done_local[CHONK_SCHED_SPILL_Q_CAP];
+    uint32_t   n_done = 0u;
+    uint64_t   ok_add = 0u;
+
+    pthread_mutex_lock(&s->spill_mu);
+    n_done = s->spill_done_count;
+    if (n_done > 0u) {
+        memcpy(done_local, s->spill_done, (size_t)n_done * sizeof(ram_ckpt_t));
+        memset(s->spill_done, 0, (size_t)n_done * sizeof(ram_ckpt_t));
+        s->spill_done_count = 0u;
+    }
+    ok_add = s->spill_ok_count;
+    s->spill_ok_count = 0u;
+    pthread_mutex_unlock(&s->spill_mu);
+
+    for (uint32_t i = 0; i < n_done; i++) {
+        ckpt_free_entry(s, &done_local[i]);
+    }
+    if (ok_add > 0u) {
+        pthread_mutex_lock(&s->mu);
+        s->stats.shelf_spills += ok_add;
+        pthread_mutex_unlock(&s->mu);
+    }
+}
+
+static bool has_inflight_spills(chonk_sched_t *s) {
+    if (!s || !s->spill_thread_started) return false;
+    pthread_mutex_lock(&s->spill_mu);
+    bool any = (s->spill_pend_count > 0u || s->spill_busy || s->spill_done_count > 0u);
+    pthread_mutex_unlock(&s->spill_mu);
+    return any;
+}
+
+static void drain_async_spills(chonk_sched_t *s) {
+    if (!s || !s->spill_thread_started) return;
+    pthread_mutex_lock(&s->spill_mu);
+    while (s->spill_pend_count > 0u || s->spill_busy) {
+        pthread_cond_wait(&s->spill_done_cv, &s->spill_mu);
+    }
+    pthread_mutex_unlock(&s->spill_mu);
+    reap_completed_spills(s);
+}
+
+/* Transfer ownership of *c to the background spill worker (or spill sync if
+ * the queue is full). Always leaves *c zeroed so caller must not free it. */
+static void enqueue_async_spill_take(chonk_sched_t *s, ram_ckpt_t *c) {
+    if (!s->cfg.shelf || !c || !c->tokens || !c->gdp_buf || c->n_pages == 0) {
+        ckpt_free_entry(s, c);
+        return;
+    }
+    if (!s->spill_thread_started) {
+        ckpt_spill_to_shelf_sync(s, c);
+        ckpt_free_entry(s, c);
+        return;
+    }
+    reap_completed_spills(s);
+    pthread_mutex_lock(&s->spill_mu);
+    uint32_t total_live = s->spill_pend_count + s->spill_done_count + (s->spill_busy ? 1u : 0u);
+    if (total_live < CHONK_SCHED_SPILL_Q_CAP) {
+        s->spill_pend[s->spill_pend_tail] = *c;
+        memset(c, 0, sizeof(*c));
+        s->spill_pend_tail = (s->spill_pend_tail + 1u) % CHONK_SCHED_SPILL_Q_CAP;
+        s->spill_pend_count++;
+        pthread_cond_signal(&s->spill_cv);
+        pthread_mutex_unlock(&s->spill_mu);
+        return;
+    }
+    pthread_mutex_unlock(&s->spill_mu);
+    /* Backpressure fallback if >16 spills are queued simultaneously. */
+    ckpt_spill_to_shelf_sync(s, c);
+    ckpt_free_entry(s, c);
 }
 
 static ram_ckpt_t *ckpt_find(chonk_sched_t *s, uint64_t id) {
@@ -444,12 +588,13 @@ static ram_ckpt_t *ckpt_find(chonk_sched_t *s, uint64_t id) {
 static void ckpt_evict_by_id(chonk_sched_t *s, uint64_t id, bool spill) {
     for (uint32_t i = 0; i < s->ckpt_count; i++) {
         if (s->ckpts[i].id == id) {
-            if (spill) ckpt_spill_to_shelf(s, &s->ckpts[i]);
-            ckpt_free_entry(s, &s->ckpts[i]);
+            ram_ckpt_t evicted = s->ckpts[i];
             if (i + 1u < s->ckpt_count) {
                 s->ckpts[i] = s->ckpts[s->ckpt_count - 1u];
             }
             s->ckpt_count--;
+            if (spill) enqueue_async_spill_take(s, &evicted);
+            else       ckpt_free_entry(s, &evicted);
             return;
         }
     }
@@ -457,22 +602,83 @@ static void ckpt_evict_by_id(chonk_sched_t *s, uint64_t id, bool spill) {
 
 static void on_ptree_evict_ckpt(uint64_t ckpt_id, void *ctx) {
     chonk_sched_t *s = (chonk_sched_t *)ctx;
-    ckpt_evict_by_id(s, ckpt_id, true /* spill to L2 shelf */);
+    ckpt_evict_by_id(s, ckpt_id, true /* async spill to L2 shelf */);
+}
+
+static void ensure_kv_free_pages(chonk_sched_t *s, uint32_t need_p) {
+    chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
+    if (!kvp || chonk_kv_pool_total_free_pages(kvp) >= need_p) return;
+    if (has_inflight_spills(s)) {
+        drain_async_spills(s);
+    }
+    if (s->ptree && chonk_kv_pool_total_free_pages(kvp) < need_p) {
+        chonk_prefix_evict_pages(s->ptree, need_p, on_ptree_evict_ckpt, s);
+        if (chonk_kv_pool_total_free_pages(kvp) < need_p && has_inflight_spills(s)) {
+            drain_async_spills(s);
+        }
+    }
+}
+
+/* Capture lightweight slot-local GDP + MTP state whenever decode lands on an
+ * exact 64-token page boundary, so finish_slot() can cache ~99% of generated
+ * assistant tokens even when the turn ends mid-page (cur_pos % 64 != 0)! */
+static void maybe_snapshot_decode_boundary(chonk_sched_t *s, sched_slot_t *sl) {
+    if (!sl || !sl->req || !s->ptree || sl->lane == CHONK_LANE_UTILITY) return;
+    sched_req_item_t *r = sl->req;
+    if (s->be.gdp_state_bytes == 0 || !s->be.export_gdp) return;
+    uint32_t cur_pos = s->be.slot_seq_pos(s->be.ctx, sl->slot_id);
+    if (cur_pos == 0 || (cur_pos % CHONK_KV_PAGE_TOKENS) != 0) return;
+    if (cur_pos <= r->prefill_done || cur_pos > r->n_tokens) return;
+    uint32_t n_full = cur_pos / CHONK_KV_PAGE_TOKENS;
+    if (n_full <= r->dec_ckpt_n_full) return;
+
+    if (!r->dec_ckpt_gdp) {
+        r->dec_ckpt_gdp = malloc(s->be.gdp_state_bytes);
+        if (!r->dec_ckpt_gdp) return;
+    }
+    if (s->be.export_gdp(s->be.ctx, sl->slot_id, r->dec_ckpt_gdp) != 0) {
+        return;
+    }
+    r->dec_ckpt_mtp_valid = false;
+    if (r->mtp_synced && s->be.get_mtp_ckpt && s->be.mtp_h_dim > 0) {
+        if (!r->dec_ckpt_mtp_h) {
+            r->dec_ckpt_mtp_h = (float *)malloc((size_t)s->be.mtp_h_dim * sizeof(float));
+        }
+        uint32_t got_m = 0;
+        if (r->dec_ckpt_mtp_h &&
+            s->be.get_mtp_ckpt(s->be.ctx, sl->slot_id, NULL, 0, &got_m,
+                               r->dec_ckpt_mtp_h) == 0 &&
+            got_m == n_full) {
+            r->dec_ckpt_mtp_valid = true;
+        }
+    }
+    r->dec_ckpt_n_full = n_full;
 }
 
 /* Save a slot's full 64-token pages + FP32 GDP checkpoint into L1 prefix tree.
  * HYBRID INVARIANT: GDP recurrent state is only valid at an EXACT multiple of
- * CHONK_KV_PAGE_TOKENS (64); never tag a mid-page GDP state with n_full*64! */
+ * CHONK_KV_PAGE_TOKENS (64); if cur_pos is mid-page (end-of-decode), promote
+ * the exact saved decode boundary snapshot (r->dec_ckpt_n_full) instead! */
 static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_spill_now) {
     if (!sl || !sl->req || !s->ptree || sl->lane == CHONK_LANE_UTILITY) return;
     sched_req_item_t *r = sl->req;
     uint32_t cur_pos = s->be.slot_seq_pos(s->be.ctx, sl->slot_id);
-    if (cur_pos == 0 || (cur_pos % CHONK_KV_PAGE_TOKENS) != 0) {
+    bool use_dec_snap = false;
+    uint32_t n_full = 0;
+    uint32_t n_tok  = 0;
+
+    if (cur_pos > 0 && (cur_pos % CHONK_KV_PAGE_TOKENS) == 0) {
+        n_full = cur_pos / CHONK_KV_PAGE_TOKENS;
+        n_tok  = cur_pos;
+    } else if (r->dec_ckpt_n_full > 0 && r->dec_ckpt_gdp != NULL &&
+               r->dec_ckpt_n_full <= cur_pos / CHONK_KV_PAGE_TOKENS) {
+        use_dec_snap = true;
+        n_full = r->dec_ckpt_n_full;
+        n_tok  = n_full * CHONK_KV_PAGE_TOKENS;
+    } else {
         return;
     }
-    uint32_t n_full = cur_pos / CHONK_KV_PAGE_TOKENS;
-    uint32_t n_tok  = cur_pos;
-    if (n_tok > r->n_tokens) return;
+    if (n_full == 0 || n_tok > r->n_tokens) return;
 
     /* Never cache pages spanning image-pad tokens (multimodal CoW rule). */
     uint8_t *img_pages = NULL;
@@ -489,8 +695,8 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
         uint32_t clean_pages = 0;
         while (clean_pages < n_full && !img_pages[clean_pages]) clean_pages++;
         if (clean_pages == 0) { free(img_pages); return; }
-        n_full = clean_pages;
-        n_tok  = n_full * CHONK_KV_PAGE_TOKENS;
+        /* Hybrid invariant: never pair GDP state from n_full with fewer pages! */
+        if (clean_pages != n_full) { free(img_pages); return; }
     }
 
     uint32_t *ppages = (uint32_t *)malloc((size_t)n_full * sizeof(uint32_t));
@@ -500,18 +706,18 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
         free(ppages); free(img_pages); return;
     }
 
-    /* Enforce L1 RAM checkpoint cap by spilling oldest entry to L2 shelf. */
+    /* Enforce L1 RAM checkpoint cap by spilling oldest entry to L2 shelf (async!). */
     if (s->ckpt_count >= s->ckpt_cap && s->ckpt_count > 0) {
         uint32_t oldest = 0;
         for (uint32_t i = 1; i < s->ckpt_count; i++) {
             if (s->ckpts[i].lru_stamp < s->ckpts[oldest].lru_stamp) oldest = i;
         }
-        ckpt_spill_to_shelf(s, &s->ckpts[oldest]);
-        ckpt_free_entry(s, &s->ckpts[oldest]);
+        ram_ckpt_t evicted = s->ckpts[oldest];
         if (oldest + 1u < s->ckpt_count) {
             s->ckpts[oldest] = s->ckpts[s->ckpt_count - 1u];
         }
         s->ckpt_count--;
+        enqueue_async_spill_take(s, &evicted);
     }
 
     ram_ckpt_t entry = {0};
@@ -527,8 +733,16 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     const bool lazy_kv = (s->be.export_kv_pages != NULL && s->be.kv_pool != NULL);
     entry.kv_buf    = (!lazy_kv && s->cfg.shelf && kv_sz > 0) ? malloc(kv_sz) : NULL;
 
-    if (!entry.tokens || !entry.gdp_buf ||
-        s->be.export_gdp(s->be.ctx, sl->slot_id, entry.gdp_buf) != 0) {
+    bool gdp_ok = false;
+    if (entry.tokens && entry.gdp_buf) {
+        if (use_dec_snap) {
+            memcpy(entry.gdp_buf, r->dec_ckpt_gdp, s->be.gdp_state_bytes);
+            gdp_ok = true;
+        } else {
+            gdp_ok = (s->be.export_gdp(s->be.ctx, sl->slot_id, entry.gdp_buf) == 0);
+        }
+    }
+    if (!gdp_ok) {
         ckpt_free_entry(s, &entry);
         free(ppages); free(img_pages);
         return;
@@ -553,17 +767,23 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
         }
     }
 
-    /* Zero-copy CoW retention of Layer-40 MTP KV pages + pending_h so L1 prefix
-     * cache hits on Turn 2+ keep Native MTP active at full speed! */
-    if (r->mtp_synced && s->be.get_mtp_ckpt &&
+    /* Zero-copy CoW retention of Layer-40 MTP KV pages + pending_h so L1 & L2
+     * prefix cache hits on Turn 2+ keep Native MTP active at full speed! */
+    const bool want_mtp = use_dec_snap ? (r->dec_ckpt_mtp_valid && r->dec_ckpt_mtp_h != NULL)
+                                       : r->mtp_synced;
+    if (want_mtp && s->be.get_mtp_ckpt &&
         s->be.mtp_kv_pool && s->be.mtp_h_dim > 0) {
         chonk_kv_pool_t *mkvp = s->be.mtp_kv_pool(s->be.ctx);
         uint32_t *mpp = (uint32_t *)malloc((size_t)n_full * sizeof(uint32_t));
         float *mph = (float *)malloc((size_t)s->be.mtp_h_dim * sizeof(float));
         uint32_t got_m = 0;
         if (mkvp && mpp && mph &&
-            s->be.get_mtp_ckpt(s->be.ctx, sl->slot_id, mpp, n_full, &got_m, mph) == 0 &&
+            s->be.get_mtp_ckpt(s->be.ctx, sl->slot_id, mpp, n_full, &got_m,
+                               use_dec_snap ? NULL : mph) == 0 &&
             got_m == n_full) {
+            if (use_dec_snap) {
+                memcpy(mph, r->dec_ckpt_mtp_h, (size_t)s->be.mtp_h_dim * sizeof(float));
+            }
             for (uint32_t p = 0; p < n_full; p++) {
                 chonk_kv_pool_retain(mkvp, mpp[p]);
             }
@@ -575,7 +795,7 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     }
 
     if (also_spill_now && s->cfg.shelf) {
-        ckpt_spill_to_shelf(s, &entry);
+        ckpt_spill_to_shelf_sync(s, &entry);
     }
 
     if (chonk_prefix_insert(s->ptree, r->tokens, n_full, ppages, img_pages,
@@ -594,8 +814,10 @@ static void finish_slot(chonk_sched_t *s, sched_slot_t *sl, chonk_finish_reason_
     if (!sl || !sl->req) return;
     sched_req_item_t *r = sl->req;
 
-    /* Save completed session state into L1 RAM prefix tree (and spill on eviction). */
-    if (reason != CHONK_FINISH_ERROR && r->prefill_done >= CHONK_KV_PAGE_TOKENS) {
+    /* Save completed session state into L1 RAM prefix tree (including the
+     * latest 64-token decode boundary so follow-up turns cache ~99% of the reply!). */
+    if (reason != CHONK_FINISH_ERROR &&
+        (r->prefill_done >= CHONK_KV_PAGE_TOKENS || r->dec_ckpt_n_full > 0u)) {
         save_slot_checkpoint(s, sl, false);
     }
 
@@ -637,6 +859,10 @@ chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *back
 
     chonk_sched_t *s = (chonk_sched_t *)calloc(1, sizeof(*s));
     if (!s) return NULL;
+    pthread_mutex_init(&s->mu, NULL);
+    pthread_mutex_init(&s->spill_mu, NULL);
+    pthread_cond_init(&s->spill_cv, NULL);
+    pthread_cond_init(&s->spill_done_cv, NULL);
     s->be = *backend;
 
     if (cfg) s->cfg = *cfg;
@@ -704,7 +930,26 @@ chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *back
         return NULL;
     }
     s->stats.mtp_accept_ema = 0.70;
-    pthread_mutex_init(&s->mu, NULL);
+
+    /* Fix #3: Purge legacy pre-MTP shelf entries (mtp_bytes == 0) at startup
+     * when MTP shelf persistence is enabled so resumed sessions never inherit
+     * a permanently disabled MTP state! */
+    if (s->cfg.shelf && s->cfg.enable_mtp && s->be.has_mtp &&
+        s->be.export_mtp_kv_pages && s->be.import_mtp_ckpt &&
+        s->be.mtp_kv_page_bytes > 0) {
+        uint32_t pruned = chonk_shelf_prune_without_mtp(s->cfg.shelf);
+        if (pruned > 0u) {
+            fprintf(stderr, "chonk_sched: pruned %u legacy shelf entries without MTP state\n",
+                    pruned);
+        }
+    }
+
+    /* Fix #2: Launch dedicated background L2 SSD spill worker when shelf is enabled. */
+    if (s->cfg.shelf) {
+        if (pthread_create(&s->spill_thread, NULL, spill_worker_main, s) == 0) {
+            s->spill_thread_started = true;
+        }
+    }
     return s;
 }
 
@@ -760,6 +1005,16 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
 
 void chonk_sched_destroy(chonk_sched_t *s) {
     if (!s) return;
+    if (s->spill_thread_started) {
+        drain_async_spills(s);
+        pthread_mutex_lock(&s->spill_mu);
+        s->spill_stop = true;
+        pthread_cond_broadcast(&s->spill_cv);
+        pthread_mutex_unlock(&s->spill_mu);
+        pthread_join(s->spill_thread, NULL);
+        s->spill_thread_started = false;
+        reap_completed_spills(s);
+    }
     for (uint32_t i = 0; i < s->n_slots; i++) {
         if (s->slots[i].req) {
             s->be.slot_reset(s->be.ctx, s->slots[i].slot_id);
@@ -781,6 +1036,9 @@ void chonk_sched_destroy(chonk_sched_t *s) {
     free(s->mask_buf);
     free(s->tmp_gdp);
     free(s->pf_tok_buf);
+    pthread_cond_destroy(&s->spill_done_cv);
+    pthread_cond_destroy(&s->spill_cv);
+    pthread_mutex_destroy(&s->spill_mu);
     pthread_mutex_destroy(&s->mu);
     free(s);
 }
@@ -968,6 +1226,9 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
     /* 2) Try L2 External-SSD Cold Shelf on L1 miss (zero-alloc peek first!). */
     if (!restored && s->cfg.shelf && !r->has_image_mask &&
         r->n_prompt > CHONK_KV_PAGE_TOKENS && s->tmp_gdp) {
+        if (has_inflight_spills(s)) {
+            drain_async_spills(s);
+        }
         uint32_t peek_toks = 0;
         uint64_t peek_kv = 0, peek_mtp = 0;
         if (chonk_shelf_peek(s->cfg.shelf, r->tokens, r->n_prompt - 1u,
@@ -987,11 +1248,8 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
                                 &matched) == CHONK_SHELF_OK &&
                 matched >= CHONK_KV_PAGE_TOKENS && (matched % CHONK_KV_PAGE_TOKENS) == 0) {
                 uint32_t np = matched / CHONK_KV_PAGE_TOKENS;
-                /* Ensure KV pool has room, evicting L1 prefix leaves if needed. */
-                chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
-                if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < np) {
-                    chonk_prefix_evict_pages(s->ptree, np, on_ptree_evict_ckpt, s);
-                }
+                /* Ensure KV pool has room, reclaiming spills or evicting L1 leaves. */
+                ensure_kv_free_pages(s, np);
                 if (s->be.import_kv(s->be.ctx, sl->slot_id, np, tmp_kv) == 0 &&
                     s->be.import_gdp(s->be.ctx, sl->slot_id, s->tmp_gdp) == 0) {
                     prefill_done = matched;
@@ -1219,6 +1477,7 @@ static inline void req_mtp_on_skip(sched_req_item_t *r) {
 
 int chonk_sched_step(chonk_sched_t *s) {
     if (!s) return CHONK_SCHED_EINVAL;
+    reap_completed_spills(s);
     drain_cancellations_and_admit(s);
 
     /* Collect ready-to-decode slots and prefilling slots. */
@@ -1292,6 +1551,9 @@ int chonk_sched_step(chonk_sched_t *s) {
                         uint32_t rem = r->max_tokens - r->generated;
                         uint32_t kb = k_per;
                         if (kb >= rem) kb = rem - 1u;
+                        uint32_t cur_p = s->be.slot_seq_pos(s->be.ctx, s->slots[dec_slots[b]].slot_id);
+                        uint32_t to_pg = CHONK_KV_PAGE_TOKENS - (cur_p % CHONK_KV_PAGE_TOKENS);
+                        if (to_pg <= kb) kb = to_pg - 1u;
                         batch_k_req[b] = kb;
                         sum_k += kb;
                     }
@@ -1299,6 +1561,9 @@ int chonk_sched_step(chonk_sched_t *s) {
                     uint32_t start = s->mtp_rr++ % n_elig;
                     for (uint32_t i = 0; i < budget && i < n_elig; i++) {
                         uint32_t b = elig[(start + i) % n_elig];
+                        uint32_t cur_p = s->be.slot_seq_pos(s->be.ctx, s->slots[dec_slots[b]].slot_id);
+                        uint32_t to_pg = CHONK_KV_PAGE_TOKENS - (cur_p % CHONK_KV_PAGE_TOKENS);
+                        if (to_pg <= 1u) continue;
                         batch_k_req[b] = 1u;
                         sum_k++;
                     }
@@ -1312,6 +1577,9 @@ int chonk_sched_step(chonk_sched_t *s) {
             uint32_t rem = r->max_tokens - r->generated;
             uint32_t k_req = s->cfg.mtp_k;
             if (k_req >= rem) k_req = (rem > 0) ? (rem - 1u) : 0u;
+            uint32_t cur_p = s->be.slot_seq_pos(s->be.ctx, sl0->slot_id);
+            uint32_t to_pg = CHONK_KV_PAGE_TOKENS - (cur_p % CHONK_KV_PAGE_TOKENS);
+            if (to_pg <= k_req) k_req = to_pg - 1u;
             int32_t draft[CHONK_MTP_MAX_K];
             int nd = 0;
             const bool use_sparse_mtp = (s->be.mtp_draft_sparse != NULL);
@@ -1389,7 +1657,10 @@ int chonk_sched_step(chonk_sched_t *s) {
                 done = emit_sampled_token(s, sl0, draft[j]);
             }
             if (!done) {
-                (void)emit_sampled_token(s, sl0, bonus);
+                done = emit_sampled_token(s, sl0, bonus);
+            }
+            if (!done) {
+                maybe_snapshot_decode_boundary(s, sl0);
             }
         } else if (try_mtp_batch) {
             /* Ragged batched multi-slot MTP (B = 2..5, sum(k_req) <= 4, T <= 8):
@@ -1439,10 +1710,7 @@ int chonk_sched_step(chonk_sched_t *s) {
             }
 
             /* Ensure KV pool has enough free pages if any slot crosses a page boundary. */
-            chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
-            if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < n_dec) {
-                chonk_prefix_evict_pages(s->ptree, n_dec, on_ptree_evict_ckpt, s);
-            }
+            ensure_kv_free_pages(s, n_dec);
 
             const bool zc_lg = (s->be.logits_ptr != NULL);
             if (s->be.mtp_verify_batch(s->be.ctx, dec_slots, id_last, drafts_flat,
@@ -1538,7 +1806,10 @@ int chonk_sched_step(chonk_sched_t *s) {
                     done = emit_sampled_token(s, sl, dr[j]);
                 }
                 if (!done) {
-                    (void)emit_sampled_token(s, sl, bonus[b]);
+                    done = emit_sampled_token(s, sl, bonus[b]);
+                }
+                if (!done) {
+                    maybe_snapshot_decode_boundary(s, sl);
                 }
             }
         } else {
@@ -1560,10 +1831,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 }
             }
             /* Ensure KV pool has >= n_dec free pages if any slot crosses page boundary. */
-            chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
-            if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < n_dec) {
-                chonk_prefix_evict_pages(s->ptree, n_dec, on_ptree_evict_ckpt, s);
-            }
+            ensure_kv_free_pages(s, n_dec);
             const bool zc_lg = (s->be.logits_ptr != NULL);
             if (s->be.decode_batch(s->be.ctx, dec_slots, in_toks, n_dec,
                                    zc_lg ? NULL : s->logits_buf) != 0) {
@@ -1586,7 +1854,9 @@ int chonk_sched_step(chonk_sched_t *s) {
                 sched_slot_t *sl = &s->slots[dec_slots[b]];
                 req_mtp_on_skip(sl->req);
                 int32_t tok = sample_for_req_row(s, sl->req, lg_base, b, zc_lg);
-                (void)emit_sampled_token(s, sl, tok);
+                if (!emit_sampled_token(s, sl, tok)) {
+                    maybe_snapshot_decode_boundary(s, sl);
+                }
             }
         }
         /* After a prefill slice, pay back decode debt before resuming prefill
@@ -1746,10 +2016,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                                        rb->n_image_spans == 0) ? 1u : 0u;
                         need_p += (bat_chunks[b] + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
                     }
-                    chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
-                    if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < need_p) {
-                        chonk_prefix_evict_pages(s->ptree, need_p, on_ptree_evict_ckpt, s);
-                    }
+                    ensure_kv_free_pages(s, need_p);
                 }
             }
         }
@@ -1874,11 +2141,8 @@ int chonk_sched_step(chonk_sched_t *s) {
             is_last = (r->prefill_done + chunk == r->n_prompt);
 
             /* Evict L1 prefix leaves if KV pool needs pages for this prefill chunk. */
-            chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
             uint32_t need_p = (chunk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
-            if (kvp && s->ptree && chonk_kv_pool_total_free_pages(kvp) < need_p) {
-                chonk_prefix_evict_pages(s->ptree, need_p, on_ptree_evict_ckpt, s);
-            }
+            ensure_kv_free_pages(s, need_p);
 
             /* Keep Layer 40 KV synced incrementally across ALL main slots & prefill chunks
              * (including L1 prefix cache hits where r->mtp_synced was restored!). */
@@ -1999,18 +2263,22 @@ int chonk_sched_step(chonk_sched_t *s) {
 
 uint32_t chonk_sched_flush_shelf(chonk_sched_t *s) {
     if (!s || !s->cfg.shelf) return 0u;
+    drain_async_spills(s);
     uint64_t before = s->stats.shelf_spills;
 
     /* 1) Spill all L1 RAM checkpoints not yet on shelf. */
     for (uint32_t i = 0; i < s->ckpt_count; i++) {
-        ckpt_spill_to_shelf(s, &s->ckpts[i]);
+        ckpt_spill_to_shelf_sync(s, &s->ckpts[i]);
     }
     /* 2) Spill all active slots that have >= 1 full 64-token page. */
     for (uint32_t i = 0; i < s->n_slots; i++) {
-        if (s->slots[i].req && s->slots[i].req->prefill_done >= CHONK_KV_PAGE_TOKENS) {
+        if (s->slots[i].req &&
+            (s->slots[i].req->prefill_done >= CHONK_KV_PAGE_TOKENS ||
+             s->slots[i].req->dec_ckpt_n_full > 0u)) {
             save_slot_checkpoint(s, &s->slots[i], true /* spill now */);
         }
     }
+    drain_async_spills(s);
     return (uint32_t)(s->stats.shelf_spills - before);
 }
 

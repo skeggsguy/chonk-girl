@@ -562,6 +562,22 @@ int chonk_shelf_peek(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
     return rc;
 }
 
+uint32_t chonk_shelf_prune_without_mtp(chonk_shelf *s) {
+    if (!s) return 0u;
+    pthread_mutex_lock(&s->lock);
+    uint32_t pruned = 0u;
+    for (shelf_entry *e = s->mru; e; ) {
+        shelf_entry *next = e->next;
+        if (e->mtp_bytes == 0) {
+            drop_entry(s, e);
+            pruned++;
+        }
+        e = next;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return pruned;
+}
+
 int chonk_shelf_stats(chonk_shelf *s, chonk_shelf_stats_t *out) {
     if (!s || !out)
         return CHONK_SHELF_EINVAL;
