@@ -45,7 +45,9 @@ enum {
     K_MOE_MXFP4_UP_GRP,
     K_MOE_MXFP4_DOWN_GRP,
     K_MOE_MXFP4_UP_GEMM,
+    K_MOE_MXFP4_UP_GEMM_M32,
     K_MOE_MXFP4_DOWN_GEMM,
+    K_MOE_MXFP4_DOWN_GEMM_M32,
     K_MOE_WEIGHTED_RED,
     K_KV_STORE_Q8_PAGED,
     K_INDEXER_SCORE_PAGED,
@@ -97,7 +99,9 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_moe_mxfp4_up_grouped",
     "chonk_ops_moe_mxfp4_down_grouped",
     "chonk_ops_moe_mxfp4_up_gemm",
+    "chonk_ops_moe_mxfp4_up_gemm_m32",
     "chonk_ops_moe_mxfp4_down_gemm",
+    "chonk_ops_moe_mxfp4_down_gemm_m32",
     "chonk_ops_moe_weighted_reduce",
     "chonk_ops_kv_store_q8_paged",
     "chonk_ops_indexer_score_paged",
@@ -630,6 +634,29 @@ bool chonk_ops_moe_mxfp4_up_gemm(chonk_ops_ctx        *ops,
                     (D_ff + 63u) / 64u, n_active);
 }
 
+bool chonk_ops_moe_mxfp4_up_gemm_m32(chonk_ops_ctx        *ops,
+                                     chonk_metal_cmd       *cmd,
+                                     chonk_metal_buf_arg_t  x_lat,
+                                     chonk_metal_buf_arg_t  pool_buf,
+                                     chonk_metal_buf_arg_t  expert_byte_offsets,
+                                     chonk_metal_buf_arg_t  grp_exp_id,
+                                     chonk_metal_buf_arg_t  grp_start,
+                                     chonk_metal_buf_arg_t  grp_count,
+                                     chonk_metal_buf_arg_t  grp_pairs,
+                                     chonk_metal_buf_arg_t  out_mid,
+                                     uint32_t n_active, uint32_t k,
+                                     uint32_t D_lat, uint32_t D_ff,
+                                     float relu_clamp) {
+    if (n_active == 0u) return true;
+    chonk_args_moe_grp_t args = { k, D_lat, D_ff, relu_clamp };
+    const chonk_metal_buf_arg_t bufs[8] = {
+        x_lat, pool_buf, expert_byte_offsets, grp_exp_id,
+        grp_start, grp_count, grp_pairs, out_mid
+    };
+    return dispatch(ops, K_MOE_MXFP4_UP_GEMM_M32, cmd, bufs, 8, &args, sizeof(args),
+                    (D_ff + 63u) / 64u, n_active);
+}
+
 bool chonk_ops_moe_mxfp4_down_gemm(chonk_ops_ctx        *ops,
                                    chonk_metal_cmd       *cmd,
                                    chonk_metal_buf_arg_t  mid,
@@ -652,6 +679,31 @@ bool chonk_ops_moe_mxfp4_down_gemm(chonk_ops_ctx        *ops,
         grp_start, grp_count, grp_pairs, out_pair_lat
     };
     return dispatch(ops, K_MOE_MXFP4_DOWN_GEMM, cmd, bufs, 8, &args, sizeof(args),
+                    (D_lat + 63u) / 64u, n_active);
+}
+
+bool chonk_ops_moe_mxfp4_down_gemm_m32(chonk_ops_ctx        *ops,
+                                       chonk_metal_cmd       *cmd,
+                                       chonk_metal_buf_arg_t  mid,
+                                       chonk_metal_buf_arg_t  pool_buf,
+                                       chonk_metal_buf_arg_t  expert_byte_offsets,
+                                       chonk_metal_buf_arg_t  grp_exp_id,
+                                       chonk_metal_buf_arg_t  grp_start,
+                                       chonk_metal_buf_arg_t  grp_count,
+                                       chonk_metal_buf_arg_t  grp_pairs,
+                                       chonk_metal_buf_arg_t  out_pair_lat,
+                                       uint32_t n_active, uint32_t k,
+                                       uint32_t D_lat, uint32_t D_ff,
+                                       uint32_t up_bytes) {
+    if (n_active == 0u) return true;
+    float ub_bits;
+    memcpy(&ub_bits, &up_bytes, sizeof(ub_bits));
+    chonk_args_moe_grp_t args = { k, D_lat, D_ff, ub_bits };
+    const chonk_metal_buf_arg_t bufs[8] = {
+        mid, pool_buf, expert_byte_offsets, grp_exp_id,
+        grp_start, grp_count, grp_pairs, out_pair_lat
+    };
+    return dispatch(ops, K_MOE_MXFP4_DOWN_GEMM_M32, cmd, bufs, 8, &args, sizeof(args),
                     (D_lat + 63u) / 64u, n_active);
 }
 

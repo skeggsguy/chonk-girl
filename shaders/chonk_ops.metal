@@ -127,6 +127,11 @@ constant int8_t kvalues_fp4[16] = {
      0, -1, -2, -3, -4, -6, -8,-12,
 };
 
+constant half kvalues_fp4_h[16] = {
+     0.0h,  1.0h,  2.0h,  3.0h,  4.0h,  6.0h,  8.0h, 12.0h,
+     0.0h, -1.0h, -2.0h, -3.0h, -4.0h, -6.0h, -8.0h,-12.0h,
+};
+
 // Bit-exact port of ggml_e8m0_to_fp32_half: 0.5 * 2^(x - 127).
 static inline float chonk_e8m0_to_f32_half(uint8_t x) {
     uint32_t bits;
@@ -693,7 +698,8 @@ kernel void chonk_ops_linear_q8_0_batch(
 
 // ---------------------------------------------------------------------------
 // 7b) chonk_ops_linear_q8_0_gemm — Double-buffered Metal 4 matmul2d Q8_0 GEMM
-//     for prefill. Tile BM=64, BN=64, BK=32, execution_simdgroups<4> (TG 128).
+//     for prefill (R3-15: transpose_right=true + half4 vectorized dequant).
+//     Tile BM=64, BN=64, BK=32, execution_simdgroups<4> (TG 128).
 //     Double-buffered sA[2] + sB[2] (16 KiB SRAM, 1 barrier/K-step, ZERO sC).
 //     Grid (ceil(N/64), ceil(T/64), 1). Zero caller padding required.
 // ---------------------------------------------------------------------------
@@ -714,27 +720,27 @@ kernel void chonk_ops_linear_q8_0_gemm(
     if (m0 >= args.T || n0 >= args.N) return;
 
     threadgroup half sA[2][BM * BK]; // 2 x [64, 32] = 8 KiB
-    threadgroup half sB[2][BK * BN]; // 2 x [32, 64] = 8 KiB (total 16 KiB < 24 KiB cliff!)
+    threadgroup half sB[2][BN * BK]; // 2 x [64, 32] = 8 KiB (transposed B, 0 bank conflicts!)
 
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(
-            BM, BN, BK, false, false, false,
+            BM, BN, BK, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
         metal::execution_simdgroups<4>> mm0;
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(
-            BM, BN, BK, false, false, false,
+            BM, BN, BK, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         metal::execution_simdgroups<4>> mm;
 
     auto tA0 = tensor(sA[0], dextents<int32_t, 2>(int(BK), int(BM)),
                       array<int, 2>({1, int(BK)}));
-    auto tB0 = tensor(sB[0], dextents<int32_t, 2>(int(BN), int(BK)),
-                      array<int, 2>({1, int(BN)}));
+    auto tB0 = tensor(sB[0], dextents<int32_t, 2>(int(BK), int(BN)),
+                      array<int, 2>({1, int(BK)}));
     auto tA1 = tensor(sA[1], dextents<int32_t, 2>(int(BK), int(BM)),
                       array<int, 2>({1, int(BK)}));
-    auto tB1 = tensor(sB[1], dextents<int32_t, 2>(int(BN), int(BK)),
-                      array<int, 2>({1, int(BN)}));
+    auto tB1 = tensor(sB[1], dextents<int32_t, 2>(int(BK), int(BN)),
+                      array<int, 2>({1, int(BK)}));
     auto cT = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0),
                                                      float>();
 
@@ -745,8 +751,6 @@ kernel void chonk_ops_linear_q8_0_gemm(
     const bool valid_n = (gn < args.N);
     const uint64_t w_row_off = valid_n ? (uint64_t(gn) * nblk * 34u) : 0u;
 
-    // Lambda-style inline tile load into ping/pong buffer `buf` for block `b`
-    // (128 threads: sA = 16 elems/thread as 4 float4s; sB = 16 elems/thread)
     const uint a_r0 = tid >> 1;          // 0..63
     const uint a_c0 = (tid & 1u) * 16u;  // 0 or 16
     const uint gm_a = m0 + a_r0;
@@ -755,35 +759,25 @@ kernel void chonk_ops_linear_q8_0_gemm(
 
     // Load block 0 into stage 0
     {
+        threadgroup half4 *adst = (threadgroup half4 *)(sA[0] + a_r0 * BK + a_c0);
         if (valid_m) {
             device const float4 *x4 = (device const float4 *)(x + x_row_off + a_c0);
-            threadgroup half *dst = sA[0] + a_r0 * BK + a_c0;
-            for (uint g = 0u; g < 4u; g++) {
-                float4 v = x4[g];
-                dst[g * 4u + 0u] = half(v.x);
-                dst[g * 4u + 1u] = half(v.y);
-                dst[g * 4u + 2u] = half(v.z);
-                dst[g * 4u + 3u] = half(v.w);
-            }
+            for (uint g = 0u; g < 4u; g++) adst[g] = half4(x4[g]);
         } else {
-            threadgroup half *dst = sA[0] + a_r0 * BK + a_c0;
-            for (uint j = 0u; j < 16u; j++) dst[j] = half(0.0h);
+            for (uint g = 0u; g < 4u; g++) adst[g] = half4(0.0h);
         }
+        threadgroup half4 *bdst = (threadgroup half4 *)(sB[0] + rn * BK + hhalf);
         if (valid_n) {
             device const chonk_block_q8_0 *blk =
                 (device const chonk_block_q8_0 *)(W + w_row_off);
-            const float df = float(as_type<half>(blk->d));
+            const half dh = as_type<half>(blk->d);
             device const packed_char4 *q4 = (device const packed_char4 *)(blk->qs + hhalf);
             for (uint g = 0u; g < 4u; g++) {
                 const packed_char4 qv = q4[g];
-                const uint base_k = hhalf + g * 4u;
-                sB[0][(base_k + 0u) * BN + rn] = half((float)qv.x * df);
-                sB[0][(base_k + 1u) * BN + rn] = half((float)qv.y * df);
-                sB[0][(base_k + 2u) * BN + rn] = half((float)qv.z * df);
-                sB[0][(base_k + 3u) * BN + rn] = half((float)qv.w * df);
+                bdst[g] = half4(half(qv.x), half(qv.y), half(qv.z), half(qv.w)) * dh;
             }
         } else {
-            for (uint j = 0u; j < 16u; j++) sB[0][(hhalf + j) * BN + rn] = half(0.0h);
+            for (uint g = 0u; g < 4u; g++) bdst[g] = half4(0.0h);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -791,41 +785,29 @@ kernel void chonk_ops_linear_q8_0_gemm(
     for (uint b = 0u; b < nblk; b++) {
         const uint cur = b & 1u;
         const uint nxt = cur ^ 1u;
-        // Prefetch next block into `nxt` while current block sits in `cur`
         if (b + 1u < nblk) {
             const uint k0 = (b + 1u) * 32u;
+            threadgroup half4 *adst = (threadgroup half4 *)(sA[nxt] + a_r0 * BK + a_c0);
             if (valid_m) {
                 device const float4 *x4 = (device const float4 *)(x + x_row_off + k0 + a_c0);
-                threadgroup half *dst = sA[nxt] + a_r0 * BK + a_c0;
-                for (uint g = 0u; g < 4u; g++) {
-                    float4 v = x4[g];
-                    dst[g * 4u + 0u] = half(v.x);
-                    dst[g * 4u + 1u] = half(v.y);
-                    dst[g * 4u + 2u] = half(v.z);
-                    dst[g * 4u + 3u] = half(v.w);
-                }
+                for (uint g = 0u; g < 4u; g++) adst[g] = half4(x4[g]);
             } else {
-                threadgroup half *dst = sA[nxt] + a_r0 * BK + a_c0;
-                for (uint j = 0u; j < 16u; j++) dst[j] = half(0.0h);
+                for (uint g = 0u; g < 4u; g++) adst[g] = half4(0.0h);
             }
+            threadgroup half4 *bdst = (threadgroup half4 *)(sB[nxt] + rn * BK + hhalf);
             if (valid_n) {
                 device const chonk_block_q8_0 *blk =
                     (device const chonk_block_q8_0 *)(W + w_row_off + uint64_t(b + 1u) * 34u);
-                const float df = float(as_type<half>(blk->d));
+                const half dh = as_type<half>(blk->d);
                 device const packed_char4 *q4 = (device const packed_char4 *)(blk->qs + hhalf);
                 for (uint g = 0u; g < 4u; g++) {
                     const packed_char4 qv = q4[g];
-                    const uint base_k = hhalf + g * 4u;
-                    sB[nxt][(base_k + 0u) * BN + rn] = half((float)qv.x * df);
-                    sB[nxt][(base_k + 1u) * BN + rn] = half((float)qv.y * df);
-                    sB[nxt][(base_k + 2u) * BN + rn] = half((float)qv.z * df);
-                    sB[nxt][(base_k + 3u) * BN + rn] = half((float)qv.w * df);
+                    bdst[g] = half4(half(qv.x), half(qv.y), half(qv.z), half(qv.w)) * dh;
                 }
             } else {
-                for (uint j = 0u; j < 16u; j++) sB[nxt][(hhalf + j) * BN + rn] = half(0.0h);
+                for (uint g = 0u; g < 4u; g++) bdst[g] = half4(0.0h);
             }
         }
-        // Compute current tile from `cur`
         if (b == 0u) {
             mm0.run(tA0, tB0, cT);
         } else if (cur == 0u) {
@@ -833,7 +815,6 @@ kernel void chonk_ops_linear_q8_0_gemm(
         } else {
             mm.run(tA1, tB1, cT);
         }
-        // Single barrier per K-step!
         if (b + 1u < nblk) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -2473,402 +2454,349 @@ kernel void chonk_ops_moe_mxfp4_down_grouped(
     }
 }
 
-// 21b) chonk_ops_moe_mxfp4_up_gemm — Double-buffered Metal 4 matmul2d Tensor Core
-//      grouped MoE up-projection for prefill (T >= 16).
-//      Tile BM=64, BN=64, BK=32 (4 SGs), 16 KiB union SRAM (sA[2]+sB[2] | sC),
-//      1 barrier per K-step! Callers may split hot experts into BM=64 work-tiles.
+// 21b) chonk_ops_moe_mxfp4_up_gemm (_m32) — Double-buffered Metal 4 matmul2d
+//      Tensor Core grouped MoE up-projection for prefill (T >= 16).
+//      R3-15: transpose_right=true + half4 LUT dequant + float4 coalesced sC
+//      epilogue + hybrid BM=64 (count > 32, 16 KiB SRAM) & BM=32 (count <= 32,
+//      12 KiB SRAM, 1.45x faster on tail/medium tiles!).
 //      Grid (ceil(D_ff/64), n_tiles, 1), TG (128, 1, 1).
-kernel void chonk_ops_moe_mxfp4_up_gemm(
-        device const float          *x_lat     [[buffer(0)]],
-        device const uint8_t        *pool      [[buffer(1)]],
-        device const uint64_t       *offs      [[buffer(2)]],
-        device const uint32_t       *grp_exp   [[buffer(3)]],
-        device const uint32_t       *grp_start [[buffer(4)]],
-        device const uint32_t       *grp_count [[buffer(5)]],
-        device const uint32_t       *grp_pairs [[buffer(6)]], // (t << 4) | j
-        device float                *out_mid   [[buffer(7)]], // [T, k, D_ff]
-        constant chonk_args_moe_grp &args      [[buffer(8)]],
-        uint2 tgid [[threadgroup_position_in_grid]],
-        uint  tid  [[thread_index_in_threadgroup]]) {
-    constexpr uint BM = 64u;
-    constexpr uint BN = 64u;
-    constexpr uint BK = 32u;
-
-    const uint n0 = tgid.x * BN;
-    const uint a  = tgid.y;
-    if (n0 >= args.D_ff) return;
-
-    const uint e = grp_exp[a];
-    const uint64_t base = offs[e];
-    if (base == ~uint64_t(0)) return;
-
-    const uint start = grp_start[a];
-    const uint count = grp_count[a];
-    const uint nblk  = args.D_lat / 32u;
-    device const uint8_t *wbase = pool + base;
-
-    // 16 KiB aliased SRAM (< 24 KiB Apple10 cliff): sA[2]+sB[2] during K-loop, sC at epilogue
-    union MoeTileSmem {
-        struct {
-            half sA[2][BM * BK]; // 2 x [64, 32] = 8 KiB
-            half sB[2][BK * BN]; // 2 x [32, 64] = 8 KiB
-        } ab;
-        float sC[BM * BN];       // [64, 64] = 16 KiB
-    };
-    threadgroup MoeTileSmem smem;
-    threadgroup uint32_t s_t[BM];
-    threadgroup uint32_t s_tj[BM];
-
-    mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(
-            BM, BN, BK, false, false, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
-        metal::execution_simdgroups<4>> mm0;
-    mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(
-            BM, BN, BK, false, false, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        metal::execution_simdgroups<4>> mm;
-
-    auto tA0 = tensor(smem.ab.sA[0], dextents<int32_t, 2>(int(BK), int(BM)), array<int, 2>({1, int(BK)}));
-    auto tB0 = tensor(smem.ab.sB[0], dextents<int32_t, 2>(int(BN), int(BK)), array<int, 2>({1, int(BN)}));
-    auto tA1 = tensor(smem.ab.sA[1], dextents<int32_t, 2>(int(BK), int(BM)), array<int, 2>({1, int(BK)}));
-    auto tB1 = tensor(smem.ab.sB[1], dextents<int32_t, 2>(int(BN), int(BK)), array<int, 2>({1, int(BN)}));
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
-
-    const uint rn = tid >> 1;            // 0..63
-    const uint g0 = (tid & 1u) * 2u;     // 0 or 2
-    const uint gn = n0 + rn;
-    const bool valid_n = (gn < args.D_ff);
-    const uint64_t w_row_off = valid_n ? (uint64_t(gn) * nblk * 17u) : 0u;
-    const uint a_r0 = tid >> 1;          // 0..63
-    const uint a_c0 = (tid & 1u) * 16u;  // 0 or 16
-
-    for (uint m0 = 0u; m0 < count; m0 += BM) {
-        const uint m_rem = min(BM, count - m0);
-        if (tid < BM) {
-            if (tid < m_rem) {
-                uint32_t p = grp_pairs[start + m0 + tid];
-                s_t[tid]  = p >> 4;
-                s_tj[tid] = (p >> 4) * args.k + (p & 15u);
-            } else {
-                s_t[tid]  = 0u;
-                s_tj[tid] = 0u;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const bool valid_m = (a_r0 < m_rem);
-        const uint64_t x_row_off = valid_m ? (uint64_t(s_t[a_r0]) * args.D_lat) : 0u;
-
-        // Preload block 0 into stage 0
-        {
-            threadgroup half *dst = smem.ab.sA[0] + a_r0 * BK + a_c0;
-            if (valid_m) {
-                device const float4 *x4 = (device const float4 *)(x_lat + x_row_off + a_c0);
-                for (uint g = 0u; g < 4u; g++) {
-                    float4 v = x4[g];
-                    dst[g * 4u + 0u] = half(v.x);
-                    dst[g * 4u + 1u] = half(v.y);
-                    dst[g * 4u + 2u] = half(v.z);
-                    dst[g * 4u + 3u] = half(v.w);
-                }
-            } else {
-                for (uint j = 0u; j < 16u; j++) dst[j] = half(0.0h);
-            }
-            if (valid_n) {
-                device const chonk_block_mxfp4 *blk =
-                    (device const chonk_block_mxfp4 *)(wbase + w_row_off);
-                const float sc = chonk_e8m0_to_f32_half(blk->e);
-                device const packed_uchar4 *q4 = (device const packed_uchar4 *)blk->qs;
-                for (uint dg = 0u; dg < 2u; dg++) {
-                    const packed_uchar4 qv = q4[g0 + dg];
-                    const uint bk = (g0 + dg) * 4u;
-                    smem.ab.sB[0][(bk +  0u) * BN + rn] = half((float)kvalues_fp4[qv.x & 0x0Fu] * sc);
-                    smem.ab.sB[0][(bk + 16u) * BN + rn] = half((float)kvalues_fp4[qv.x >> 4]    * sc);
-                    smem.ab.sB[0][(bk +  1u) * BN + rn] = half((float)kvalues_fp4[qv.y & 0x0Fu] * sc);
-                    smem.ab.sB[0][(bk + 17u) * BN + rn] = half((float)kvalues_fp4[qv.y >> 4]    * sc);
-                    smem.ab.sB[0][(bk +  2u) * BN + rn] = half((float)kvalues_fp4[qv.z & 0x0Fu] * sc);
-                    smem.ab.sB[0][(bk + 18u) * BN + rn] = half((float)kvalues_fp4[qv.z >> 4]    * sc);
-                    smem.ab.sB[0][(bk +  3u) * BN + rn] = half((float)kvalues_fp4[qv.w & 0x0Fu] * sc);
-                    smem.ab.sB[0][(bk + 19u) * BN + rn] = half((float)kvalues_fp4[qv.w >> 4]    * sc);
-                }
-            } else {
-                for (uint dg = 0u; dg < 2u; dg++) {
-                    const uint bk = (g0 + dg) * 4u;
-                    for (uint u = 0u; u < 4u; u++) {
-                        smem.ab.sB[0][(bk + u)       * BN + rn] = half(0.0h);
-                        smem.ab.sB[0][(bk + u + 16u) * BN + rn] = half(0.0h);
-                    }
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint b = 0u; b < nblk; b++) {
-            const uint cur = b & 1u;
-            const uint nxt = cur ^ 1u;
-            if (b + 1u < nblk) {
-                const uint k0 = (b + 1u) * 32u;
-                threadgroup half *dst = smem.ab.sA[nxt] + a_r0 * BK + a_c0;
-                if (valid_m) {
-                    device const float4 *x4 = (device const float4 *)(x_lat + x_row_off + k0 + a_c0);
-                    for (uint g = 0u; g < 4u; g++) {
-                        float4 v = x4[g];
-                        dst[g * 4u + 0u] = half(v.x);
-                        dst[g * 4u + 1u] = half(v.y);
-                        dst[g * 4u + 2u] = half(v.z);
-                        dst[g * 4u + 3u] = half(v.w);
-                    }
-                } else {
-                    for (uint j = 0u; j < 16u; j++) dst[j] = half(0.0h);
-                }
-                if (valid_n) {
-                    device const chonk_block_mxfp4 *blk =
-                        (device const chonk_block_mxfp4 *)(wbase + w_row_off + uint64_t(b + 1u) * 17u);
-                    const float sc = chonk_e8m0_to_f32_half(blk->e);
-                    device const packed_uchar4 *q4 = (device const packed_uchar4 *)blk->qs;
-                    for (uint dg = 0u; dg < 2u; dg++) {
-                        const packed_uchar4 qv = q4[g0 + dg];
-                        const uint bk = (g0 + dg) * 4u;
-                        smem.ab.sB[nxt][(bk +  0u) * BN + rn] = half((float)kvalues_fp4[qv.x & 0x0Fu] * sc);
-                        smem.ab.sB[nxt][(bk + 16u) * BN + rn] = half((float)kvalues_fp4[qv.x >> 4]    * sc);
-                        smem.ab.sB[nxt][(bk +  1u) * BN + rn] = half((float)kvalues_fp4[qv.y & 0x0Fu] * sc);
-                        smem.ab.sB[nxt][(bk + 17u) * BN + rn] = half((float)kvalues_fp4[qv.y >> 4]    * sc);
-                        smem.ab.sB[nxt][(bk +  2u) * BN + rn] = half((float)kvalues_fp4[qv.z & 0x0Fu] * sc);
-                        smem.ab.sB[nxt][(bk + 18u) * BN + rn] = half((float)kvalues_fp4[qv.z >> 4]    * sc);
-                        smem.ab.sB[nxt][(bk +  3u) * BN + rn] = half((float)kvalues_fp4[qv.w & 0x0Fu] * sc);
-                        smem.ab.sB[nxt][(bk + 19u) * BN + rn] = half((float)kvalues_fp4[qv.w >> 4]    * sc);
-                    }
-                } else {
-                    for (uint dg = 0u; dg < 2u; dg++) {
-                        const uint bk = (g0 + dg) * 4u;
-                        for (uint u = 0u; u < 4u; u++) {
-                            smem.ab.sB[nxt][(bk + u)       * BN + rn] = half(0.0h);
-                            smem.ab.sB[nxt][(bk + u + 16u) * BN + rn] = half(0.0h);
-                        }
-                    }
-                }
-            }
-            if (b == 0u)          mm0.run(tA0, tB0, cT);
-            else if (cur == 0u)   mm.run(tA0, tB0, cT);
-            else                  mm.run(tA1, tB1, cT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        auto tC = tensor(smem.sC, dextents<int32_t, 2>(int(BN), int(BM)), array<int, 2>({1, int(BN)}));
-        cT.store(tC);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint i = tid; i < BM * BN; i += 128u) {
-            const uint r = i >> 6;
-            const uint c = i & 63u;
-            if (r < m_rem && n0 + c < args.D_ff) {
-                float v = chonk_relu_sqr_clamp_val(smem.sC[i], args.relu_clamp);
-                out_mid[uint64_t(s_tj[r]) * args.D_ff + n0 + c] = v;
-            }
-        }
-        if (m0 + BM < count) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
+#define DEF_CHONK_MOE_UP_GEMM(KERNEL_NAME, BM_VAL) \
+kernel void KERNEL_NAME( \
+        device const float          *x_lat     [[buffer(0)]], \
+        device const uint8_t        *pool      [[buffer(1)]], \
+        device const uint64_t       *offs      [[buffer(2)]], \
+        device const uint32_t       *grp_exp   [[buffer(3)]], \
+        device const uint32_t       *grp_start [[buffer(4)]], \
+        device const uint32_t       *grp_count [[buffer(5)]], \
+        device const uint32_t       *grp_pairs [[buffer(6)]], \
+        device float                *out_mid   [[buffer(7)]], \
+        constant chonk_args_moe_grp &args      [[buffer(8)]], \
+        uint2 tgid [[threadgroup_position_in_grid]], \
+        uint  tid  [[thread_index_in_threadgroup]]) { \
+    constexpr uint BM = (BM_VAL); \
+    constexpr uint BN = 64u; \
+    constexpr uint BK = 32u; \
+    const uint n0 = tgid.x * BN; \
+    const uint a  = tgid.y; \
+    if (n0 >= args.D_ff) return; \
+    const uint e = grp_exp[a]; \
+    const uint64_t base = offs[e]; \
+    if (base == ~uint64_t(0)) return; \
+    const uint start = grp_start[a]; \
+    const uint count = grp_count[a]; \
+    const uint nblk  = args.D_lat / 32u; \
+    device const uint8_t *wbase = pool + base; \
+    union MoeTileSmem { \
+        struct { \
+            half sA[2][BM * BK]; \
+            half sB[2][BN * BK]; \
+        } ab; \
+        float sC[BM * BN]; \
+    }; \
+    threadgroup MoeTileSmem smem; \
+    threadgroup uint32_t s_t[BM]; \
+    threadgroup uint32_t s_tj[BM]; \
+    mpp::tensor_ops::matmul2d< \
+        mpp::tensor_ops::matmul2d_descriptor( \
+            BM, BN, BK, false, true, false, \
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply), \
+        metal::execution_simdgroups<4>> mm0; \
+    mpp::tensor_ops::matmul2d< \
+        mpp::tensor_ops::matmul2d_descriptor( \
+            BM, BN, BK, false, true, false, \
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), \
+        metal::execution_simdgroups<4>> mm; \
+    auto tA0 = tensor(smem.ab.sA[0], dextents<int32_t, 2>(int(BK), int(BM)), array<int, 2>({1, int(BK)})); \
+    auto tB0 = tensor(smem.ab.sB[0], dextents<int32_t, 2>(int(BK), int(BN)), array<int, 2>({1, int(BK)})); \
+    auto tA1 = tensor(smem.ab.sA[1], dextents<int32_t, 2>(int(BK), int(BM)), array<int, 2>({1, int(BK)})); \
+    auto tB1 = tensor(smem.ab.sB[1], dextents<int32_t, 2>(int(BK), int(BN)), array<int, 2>({1, int(BK)})); \
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>(); \
+    const uint rn = tid >> 1; \
+    const uint g0 = (tid & 1u) * 2u; \
+    const uint gn = n0 + rn; \
+    const bool valid_n = (gn < args.D_ff); \
+    const uint64_t w_row_off = valid_n ? (uint64_t(gn) * nblk * 17u) : 0u; \
+    constexpr uint A_TPR = 128u / BM; \
+    constexpr uint A_EPT = 32u / A_TPR; \
+    const uint a_r0 = tid / A_TPR; \
+    const uint a_c0 = (tid % A_TPR) * A_EPT; \
+    for (uint m0 = 0u; m0 < count; m0 += BM) { \
+        const uint m_rem = min(BM, count - m0); \
+        if (tid < BM) { \
+            if (tid < m_rem) { \
+                uint32_t p = grp_pairs[start + m0 + tid]; \
+                s_t[tid]  = p >> 4; \
+                s_tj[tid] = (p >> 4) * args.k + (p & 15u); \
+            } else { \
+                s_t[tid]  = 0u; \
+                s_tj[tid] = 0u; \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        const bool valid_m = (a_r0 < m_rem); \
+        const uint64_t x_row_off = valid_m ? (uint64_t(s_t[a_r0]) * args.D_lat) : 0u; \
+        { \
+            threadgroup half4 *adst = (threadgroup half4 *)(smem.ab.sA[0] + a_r0 * BK + a_c0); \
+            if (valid_m) { \
+                device const float4 *x4 = (device const float4 *)(x_lat + x_row_off + a_c0); \
+                for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(x4[g]); \
+            } else { \
+                for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(0.0h); \
+            } \
+            threadgroup half *bbase = smem.ab.sB[0] + rn * BK; \
+            if (valid_n) { \
+                device const chonk_block_mxfp4 *blk = (device const chonk_block_mxfp4 *)(wbase + w_row_off); \
+                const half sc = half(chonk_e8m0_to_f32_half(blk->e)); \
+                device const packed_uchar4 *q4 = (device const packed_uchar4 *)blk->qs; \
+                for (uint dg = 0u; dg < 2u; dg++) { \
+                    const packed_uchar4 qv = q4[g0 + dg]; \
+                    const uint bk = (g0 + dg) * 4u; \
+                    *(threadgroup half4 *)(bbase + bk)       = half4(kvalues_fp4_h[qv.x & 15u], kvalues_fp4_h[qv.y & 15u], kvalues_fp4_h[qv.z & 15u], kvalues_fp4_h[qv.w & 15u]) * sc; \
+                    *(threadgroup half4 *)(bbase + bk + 16u) = half4(kvalues_fp4_h[qv.x >> 4],  kvalues_fp4_h[qv.y >> 4],  kvalues_fp4_h[qv.z >> 4],  kvalues_fp4_h[qv.w >> 4])  * sc; \
+                } \
+            } else { \
+                for (uint dg = 0u; dg < 2u; dg++) { \
+                    const uint bk = (g0 + dg) * 4u; \
+                    *(threadgroup half4 *)(bbase + bk)       = half4(0.0h); \
+                    *(threadgroup half4 *)(bbase + bk + 16u) = half4(0.0h); \
+                } \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint b = 0u; b < nblk; b++) { \
+            const uint cur = b & 1u; \
+            const uint nxt = cur ^ 1u; \
+            if (b + 1u < nblk) { \
+                const uint k0 = (b + 1u) * 32u; \
+                threadgroup half4 *adst = (threadgroup half4 *)(smem.ab.sA[nxt] + a_r0 * BK + a_c0); \
+                if (valid_m) { \
+                    device const float4 *x4 = (device const float4 *)(x_lat + x_row_off + k0 + a_c0); \
+                    for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(x4[g]); \
+                } else { \
+                    for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(0.0h); \
+                } \
+                threadgroup half *bbase = smem.ab.sB[nxt] + rn * BK; \
+                if (valid_n) { \
+                    device const chonk_block_mxfp4 *blk = (device const chonk_block_mxfp4 *)(wbase + w_row_off + uint64_t(b + 1u) * 17u); \
+                    const half sc = half(chonk_e8m0_to_f32_half(blk->e)); \
+                    device const packed_uchar4 *q4 = (device const packed_uchar4 *)blk->qs; \
+                    for (uint dg = 0u; dg < 2u; dg++) { \
+                        const packed_uchar4 qv = q4[g0 + dg]; \
+                        const uint bk = (g0 + dg) * 4u; \
+                        *(threadgroup half4 *)(bbase + bk)       = half4(kvalues_fp4_h[qv.x & 15u], kvalues_fp4_h[qv.y & 15u], kvalues_fp4_h[qv.z & 15u], kvalues_fp4_h[qv.w & 15u]) * sc; \
+                        *(threadgroup half4 *)(bbase + bk + 16u) = half4(kvalues_fp4_h[qv.x >> 4],  kvalues_fp4_h[qv.y >> 4],  kvalues_fp4_h[qv.z >> 4],  kvalues_fp4_h[qv.w >> 4])  * sc; \
+                    } \
+                } else { \
+                    for (uint dg = 0u; dg < 2u; dg++) { \
+                        const uint bk = (g0 + dg) * 4u; \
+                        *(threadgroup half4 *)(bbase + bk)       = half4(0.0h); \
+                        *(threadgroup half4 *)(bbase + bk + 16u) = half4(0.0h); \
+                    } \
+                } \
+            } \
+            if (b == 0u)          mm0.run(tA0, tB0, cT); \
+            else if (cur == 0u)   mm.run(tA0, tB0, cT); \
+            else                  mm.run(tA1, tB1, cT); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+        } \
+        auto tC = tensor(smem.sC, dextents<int32_t, 2>(int(BN), int(BM)), array<int, 2>({1, int(BN)})); \
+        cT.store(tC); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint i = tid; i < BM * 16u; i += 128u) { \
+            const uint r  = i >> 4; \
+            const uint c4 = (i & 15u) * 4u; \
+            if (r < m_rem) { \
+                if (n0 + c4 + 3u < args.D_ff) { \
+                    float4 v = *(threadgroup const float4 *)(smem.sC + r * BN + c4); \
+                    *(device float4 *)(out_mid + uint64_t(s_tj[r]) * args.D_ff + n0 + c4) = float4( \
+                        chonk_relu_sqr_clamp_val(v.x, args.relu_clamp), \
+                        chonk_relu_sqr_clamp_val(v.y, args.relu_clamp), \
+                        chonk_relu_sqr_clamp_val(v.z, args.relu_clamp), \
+                        chonk_relu_sqr_clamp_val(v.w, args.relu_clamp)); \
+                } else { \
+                    for (uint u = 0u; u < 4u && n0 + c4 + u < args.D_ff; u++) { \
+                        out_mid[uint64_t(s_tj[r]) * args.D_ff + n0 + c4 + u] = \
+                            chonk_relu_sqr_clamp_val(smem.sC[r * BN + c4 + u], args.relu_clamp); \
+                    } \
+                } \
+            } \
+        } \
+        if (m0 + BM < count) { \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+        } \
+    } \
 }
 
-// 21c) chonk_ops_moe_mxfp4_down_gemm — Double-buffered Metal 4 matmul2d Tensor Core
-//      grouped MoE down-projection for prefill (T >= 16).
-//      Tile BM=64, BN=64, BK=32 (4 SGs), 16 KiB union SRAM, 1 barrier/K-step.
+DEF_CHONK_MOE_UP_GEMM(chonk_ops_moe_mxfp4_up_gemm,     64u)
+DEF_CHONK_MOE_UP_GEMM(chonk_ops_moe_mxfp4_up_gemm_m32, 32u)
+
+// 21c) chonk_ops_moe_mxfp4_down_gemm (_m32) — Double-buffered Metal 4 matmul2d
+//      Tensor Core grouped MoE down-projection for prefill (T >= 16).
+//      R3-15: transpose_right=true + half4 LUT dequant + float4 coalesced sC
+//      epilogue + hybrid BM=64 & BM=32!
 //      Grid (ceil(D_lat/64), n_tiles, 1), TG (128, 1, 1).
-kernel void chonk_ops_moe_mxfp4_down_gemm(
-        device const float          *mid       [[buffer(0)]], // [T, k, D_ff]
-        device const uint8_t        *pool      [[buffer(1)]],
-        device const uint64_t       *offs      [[buffer(2)]],
-        device const uint32_t       *grp_exp   [[buffer(3)]],
-        device const uint32_t       *grp_start [[buffer(4)]],
-        device const uint32_t       *grp_count [[buffer(5)]],
-        device const uint32_t       *grp_pairs [[buffer(6)]], // (t << 4) | j
-        device float                *pair_lat  [[buffer(7)]], // [T, k, D_lat]
-        constant chonk_args_moe_grp &args      [[buffer(8)]],
-        uint2 tgid [[threadgroup_position_in_grid]],
-        uint  tid  [[thread_index_in_threadgroup]]) {
-    constexpr uint BM = 64u;
-    constexpr uint BN = 64u;
-    constexpr uint BK = 32u;
-
-    const uint n0 = tgid.x * BN;
-    const uint a  = tgid.y;
-    if (n0 >= args.D_lat) return;
-
-    const uint e = grp_exp[a];
-    const uint64_t base0 = offs[e];
-    if (base0 == ~uint64_t(0)) return;
-    const uint32_t up_bytes = as_type<uint32_t>(args.relu_clamp);
-    device const uint8_t *wbase = pool + base0 + uint64_t(up_bytes);
-
-    const uint start = grp_start[a];
-    const uint count = grp_count[a];
-    const uint nblk  = args.D_ff / 32u;
-
-    union MoeTileSmem {
-        struct {
-            half sA[2][BM * BK]; // 8 KiB
-            half sB[2][BK * BN]; // 8 KiB
-        } ab;
-        float sC[BM * BN];       // 16 KiB
-    };
-    threadgroup MoeTileSmem smem;
-    threadgroup uint32_t s_tj[BM];
-
-    mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(
-            BM, BN, BK, false, false, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
-        metal::execution_simdgroups<4>> mm0;
-    mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(
-            BM, BN, BK, false, false, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        metal::execution_simdgroups<4>> mm;
-
-    auto tA0 = tensor(smem.ab.sA[0], dextents<int32_t, 2>(int(BK), int(BM)), array<int, 2>({1, int(BK)}));
-    auto tB0 = tensor(smem.ab.sB[0], dextents<int32_t, 2>(int(BN), int(BK)), array<int, 2>({1, int(BN)}));
-    auto tA1 = tensor(smem.ab.sA[1], dextents<int32_t, 2>(int(BK), int(BM)), array<int, 2>({1, int(BK)}));
-    auto tB1 = tensor(smem.ab.sB[1], dextents<int32_t, 2>(int(BN), int(BK)), array<int, 2>({1, int(BN)}));
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>();
-
-    const uint rn = tid >> 1;
-    const uint g0 = (tid & 1u) * 2u;
-    const uint gn = n0 + rn;
-    const bool valid_n = (gn < args.D_lat);
-    const uint64_t w_row_off = valid_n ? (uint64_t(gn) * nblk * 17u) : 0u;
-    const uint a_r0 = tid >> 1;
-    const uint a_c0 = (tid & 1u) * 16u;
-
-    for (uint m0 = 0u; m0 < count; m0 += BM) {
-        const uint m_rem = min(BM, count - m0);
-        if (tid < BM) {
-            if (tid < m_rem) {
-                uint32_t p = grp_pairs[start + m0 + tid];
-                s_tj[tid] = (p >> 4) * args.k + (p & 15u);
-            } else {
-                s_tj[tid] = 0u;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const bool valid_m = (a_r0 < m_rem);
-        const uint64_t m_row_off = valid_m ? (uint64_t(s_tj[a_r0]) * args.D_ff) : 0u;
-
-        // Preload block 0 into stage 0
-        {
-            threadgroup half *dst = smem.ab.sA[0] + a_r0 * BK + a_c0;
-            if (valid_m) {
-                device const float4 *x4 = (device const float4 *)(mid + m_row_off + a_c0);
-                for (uint g = 0u; g < 4u; g++) {
-                    float4 v = x4[g];
-                    dst[g * 4u + 0u] = half(v.x);
-                    dst[g * 4u + 1u] = half(v.y);
-                    dst[g * 4u + 2u] = half(v.z);
-                    dst[g * 4u + 3u] = half(v.w);
-                }
-            } else {
-                for (uint j = 0u; j < 16u; j++) dst[j] = half(0.0h);
-            }
-            if (valid_n) {
-                device const chonk_block_mxfp4 *blk =
-                    (device const chonk_block_mxfp4 *)(wbase + w_row_off);
-                const float sc = chonk_e8m0_to_f32_half(blk->e);
-                device const packed_uchar4 *q4 = (device const packed_uchar4 *)blk->qs;
-                for (uint dg = 0u; dg < 2u; dg++) {
-                    const packed_uchar4 qv = q4[g0 + dg];
-                    const uint bk = (g0 + dg) * 4u;
-                    smem.ab.sB[0][(bk +  0u) * BN + rn] = half((float)kvalues_fp4[qv.x & 0x0Fu] * sc);
-                    smem.ab.sB[0][(bk + 16u) * BN + rn] = half((float)kvalues_fp4[qv.x >> 4]    * sc);
-                    smem.ab.sB[0][(bk +  1u) * BN + rn] = half((float)kvalues_fp4[qv.y & 0x0Fu] * sc);
-                    smem.ab.sB[0][(bk + 17u) * BN + rn] = half((float)kvalues_fp4[qv.y >> 4]    * sc);
-                    smem.ab.sB[0][(bk +  2u) * BN + rn] = half((float)kvalues_fp4[qv.z & 0x0Fu] * sc);
-                    smem.ab.sB[0][(bk + 18u) * BN + rn] = half((float)kvalues_fp4[qv.z >> 4]    * sc);
-                    smem.ab.sB[0][(bk +  3u) * BN + rn] = half((float)kvalues_fp4[qv.w & 0x0Fu] * sc);
-                    smem.ab.sB[0][(bk + 19u) * BN + rn] = half((float)kvalues_fp4[qv.w >> 4]    * sc);
-                }
-            } else {
-                for (uint dg = 0u; dg < 2u; dg++) {
-                    const uint bk = (g0 + dg) * 4u;
-                    for (uint u = 0u; u < 4u; u++) {
-                        smem.ab.sB[0][(bk + u)       * BN + rn] = half(0.0h);
-                        smem.ab.sB[0][(bk + u + 16u) * BN + rn] = half(0.0h);
-                    }
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint b = 0u; b < nblk; b++) {
-            const uint cur = b & 1u;
-            const uint nxt = cur ^ 1u;
-            if (b + 1u < nblk) {
-                const uint k0 = (b + 1u) * 32u;
-                threadgroup half *dst = smem.ab.sA[nxt] + a_r0 * BK + a_c0;
-                if (valid_m) {
-                    device const float4 *x4 = (device const float4 *)(mid + m_row_off + k0 + a_c0);
-                    for (uint g = 0u; g < 4u; g++) {
-                        float4 v = x4[g];
-                        dst[g * 4u + 0u] = half(v.x);
-                        dst[g * 4u + 1u] = half(v.y);
-                        dst[g * 4u + 2u] = half(v.z);
-                        dst[g * 4u + 3u] = half(v.w);
-                    }
-                } else {
-                    for (uint j = 0u; j < 16u; j++) dst[j] = half(0.0h);
-                }
-                if (valid_n) {
-                    device const chonk_block_mxfp4 *blk =
-                        (device const chonk_block_mxfp4 *)(wbase + w_row_off + uint64_t(b + 1u) * 17u);
-                    const float sc = chonk_e8m0_to_f32_half(blk->e);
-                    device const packed_uchar4 *q4 = (device const packed_uchar4 *)blk->qs;
-                    for (uint dg = 0u; dg < 2u; dg++) {
-                        const packed_uchar4 qv = q4[g0 + dg];
-                        const uint bk = (g0 + dg) * 4u;
-                        smem.ab.sB[nxt][(bk +  0u) * BN + rn] = half((float)kvalues_fp4[qv.x & 0x0Fu] * sc);
-                        smem.ab.sB[nxt][(bk + 16u) * BN + rn] = half((float)kvalues_fp4[qv.x >> 4]    * sc);
-                        smem.ab.sB[nxt][(bk +  1u) * BN + rn] = half((float)kvalues_fp4[qv.y & 0x0Fu] * sc);
-                        smem.ab.sB[nxt][(bk + 17u) * BN + rn] = half((float)kvalues_fp4[qv.y >> 4]    * sc);
-                        smem.ab.sB[nxt][(bk +  2u) * BN + rn] = half((float)kvalues_fp4[qv.z & 0x0Fu] * sc);
-                        smem.ab.sB[nxt][(bk + 18u) * BN + rn] = half((float)kvalues_fp4[qv.z >> 4]    * sc);
-                        smem.ab.sB[nxt][(bk +  3u) * BN + rn] = half((float)kvalues_fp4[qv.w & 0x0Fu] * sc);
-                        smem.ab.sB[nxt][(bk + 19u) * BN + rn] = half((float)kvalues_fp4[qv.w >> 4]    * sc);
-                    }
-                } else {
-                    for (uint dg = 0u; dg < 2u; dg++) {
-                        const uint bk = (g0 + dg) * 4u;
-                        for (uint u = 0u; u < 4u; u++) {
-                            smem.ab.sB[nxt][(bk + u)       * BN + rn] = half(0.0h);
-                            smem.ab.sB[nxt][(bk + u + 16u) * BN + rn] = half(0.0h);
-                        }
-                    }
-                }
-            }
-            if (b == 0u)          mm0.run(tA0, tB0, cT);
-            else if (cur == 0u)   mm.run(tA0, tB0, cT);
-            else                  mm.run(tA1, tB1, cT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        auto tC = tensor(smem.sC, dextents<int32_t, 2>(int(BN), int(BM)), array<int, 2>({1, int(BN)}));
-        cT.store(tC);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint i = tid; i < BM * BN; i += 128u) {
-            const uint r = i >> 6;
-            const uint c = i & 63u;
-            if (r < m_rem && n0 + c < args.D_lat) {
-                pair_lat[uint64_t(s_tj[r]) * args.D_lat + n0 + c] = smem.sC[i];
-            }
-        }
-        if (m0 + BM < count) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
+#define DEF_CHONK_MOE_DOWN_GEMM(KERNEL_NAME, BM_VAL) \
+kernel void KERNEL_NAME( \
+        device const float          *mid       [[buffer(0)]], \
+        device const uint8_t        *pool      [[buffer(1)]], \
+        device const uint64_t       *offs      [[buffer(2)]], \
+        device const uint32_t       *grp_exp   [[buffer(3)]], \
+        device const uint32_t       *grp_start [[buffer(4)]], \
+        device const uint32_t       *grp_count [[buffer(5)]], \
+        device const uint32_t       *grp_pairs [[buffer(6)]], \
+        device float                *pair_lat  [[buffer(7)]], \
+        constant chonk_args_moe_grp &args      [[buffer(8)]], \
+        uint2 tgid [[threadgroup_position_in_grid]], \
+        uint  tid  [[thread_index_in_threadgroup]]) { \
+    constexpr uint BM = (BM_VAL); \
+    constexpr uint BN = 64u; \
+    constexpr uint BK = 32u; \
+    const uint n0 = tgid.x * BN; \
+    const uint a  = tgid.y; \
+    if (n0 >= args.D_lat) return; \
+    const uint e = grp_exp[a]; \
+    const uint64_t base0 = offs[e]; \
+    if (base0 == ~uint64_t(0)) return; \
+    const uint32_t up_bytes = as_type<uint32_t>(args.relu_clamp); \
+    device const uint8_t *wbase = pool + base0 + uint64_t(up_bytes); \
+    const uint start = grp_start[a]; \
+    const uint count = grp_count[a]; \
+    const uint nblk  = args.D_ff / 32u; \
+    union MoeTileSmem { \
+        struct { \
+            half sA[2][BM * BK]; \
+            half sB[2][BN * BK]; \
+        } ab; \
+        float sC[BM * BN]; \
+    }; \
+    threadgroup MoeTileSmem smem; \
+    threadgroup uint32_t s_tj[BM]; \
+    mpp::tensor_ops::matmul2d< \
+        mpp::tensor_ops::matmul2d_descriptor( \
+            BM, BN, BK, false, true, false, \
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply), \
+        metal::execution_simdgroups<4>> mm0; \
+    mpp::tensor_ops::matmul2d< \
+        mpp::tensor_ops::matmul2d_descriptor( \
+            BM, BN, BK, false, true, false, \
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), \
+        metal::execution_simdgroups<4>> mm; \
+    auto tA0 = tensor(smem.ab.sA[0], dextents<int32_t, 2>(int(BK), int(BM)), array<int, 2>({1, int(BK)})); \
+    auto tB0 = tensor(smem.ab.sB[0], dextents<int32_t, 2>(int(BK), int(BN)), array<int, 2>({1, int(BK)})); \
+    auto tA1 = tensor(smem.ab.sA[1], dextents<int32_t, 2>(int(BK), int(BM)), array<int, 2>({1, int(BK)})); \
+    auto tB1 = tensor(smem.ab.sB[1], dextents<int32_t, 2>(int(BK), int(BN)), array<int, 2>({1, int(BK)})); \
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA0), decltype(tB0), float>(); \
+    const uint rn = tid >> 1; \
+    const uint g0 = (tid & 1u) * 2u; \
+    const uint gn = n0 + rn; \
+    const bool valid_n = (gn < args.D_lat); \
+    const uint64_t w_row_off = valid_n ? (uint64_t(gn) * nblk * 17u) : 0u; \
+    constexpr uint A_TPR = 128u / BM; \
+    constexpr uint A_EPT = 32u / A_TPR; \
+    const uint a_r0 = tid / A_TPR; \
+    const uint a_c0 = (tid % A_TPR) * A_EPT; \
+    for (uint m0 = 0u; m0 < count; m0 += BM) { \
+        const uint m_rem = min(BM, count - m0); \
+        if (tid < BM) { \
+            if (tid < m_rem) { \
+                uint32_t p = grp_pairs[start + m0 + tid]; \
+                s_tj[tid] = (p >> 4) * args.k + (p & 15u); \
+            } else { \
+                s_tj[tid] = 0u; \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        const bool valid_m = (a_r0 < m_rem); \
+        const uint64_t m_row_off = valid_m ? (uint64_t(s_tj[a_r0]) * args.D_ff) : 0u; \
+        { \
+            threadgroup half4 *adst = (threadgroup half4 *)(smem.ab.sA[0] + a_r0 * BK + a_c0); \
+            if (valid_m) { \
+                device const float4 *x4 = (device const float4 *)(mid + m_row_off + a_c0); \
+                for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(x4[g]); \
+            } else { \
+                for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(0.0h); \
+            } \
+            threadgroup half *bbase = smem.ab.sB[0] + rn * BK; \
+            if (valid_n) { \
+                device const chonk_block_mxfp4 *blk = (device const chonk_block_mxfp4 *)(wbase + w_row_off); \
+                const half sc = half(chonk_e8m0_to_f32_half(blk->e)); \
+                device const packed_uchar4 *q4 = (device const packed_uchar4 *)blk->qs; \
+                for (uint dg = 0u; dg < 2u; dg++) { \
+                    const packed_uchar4 qv = q4[g0 + dg]; \
+                    const uint bk = (g0 + dg) * 4u; \
+                    *(threadgroup half4 *)(bbase + bk)       = half4(kvalues_fp4_h[qv.x & 15u], kvalues_fp4_h[qv.y & 15u], kvalues_fp4_h[qv.z & 15u], kvalues_fp4_h[qv.w & 15u]) * sc; \
+                    *(threadgroup half4 *)(bbase + bk + 16u) = half4(kvalues_fp4_h[qv.x >> 4],  kvalues_fp4_h[qv.y >> 4],  kvalues_fp4_h[qv.z >> 4],  kvalues_fp4_h[qv.w >> 4])  * sc; \
+                } \
+            } else { \
+                for (uint dg = 0u; dg < 2u; dg++) { \
+                    const uint bk = (g0 + dg) * 4u; \
+                    *(threadgroup half4 *)(bbase + bk)       = half4(0.0h); \
+                    *(threadgroup half4 *)(bbase + bk + 16u) = half4(0.0h); \
+                } \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint b = 0u; b < nblk; b++) { \
+            const uint cur = b & 1u; \
+            const uint nxt = cur ^ 1u; \
+            if (b + 1u < nblk) { \
+                const uint k0 = (b + 1u) * 32u; \
+                threadgroup half4 *adst = (threadgroup half4 *)(smem.ab.sA[nxt] + a_r0 * BK + a_c0); \
+                if (valid_m) { \
+                    device const float4 *x4 = (device const float4 *)(mid + m_row_off + k0 + a_c0); \
+                    for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(x4[g]); \
+                } else { \
+                    for (uint g = 0u; g < A_EPT / 4u; g++) adst[g] = half4(0.0h); \
+                } \
+                threadgroup half *bbase = smem.ab.sB[nxt] + rn * BK; \
+                if (valid_n) { \
+                    device const chonk_block_mxfp4 *blk = (device const chonk_block_mxfp4 *)(wbase + w_row_off + uint64_t(b + 1u) * 17u); \
+                    const half sc = half(chonk_e8m0_to_f32_half(blk->e)); \
+                    device const packed_uchar4 *q4 = (device const packed_uchar4 *)blk->qs; \
+                    for (uint dg = 0u; dg < 2u; dg++) { \
+                        const packed_uchar4 qv = q4[g0 + dg]; \
+                        const uint bk = (g0 + dg) * 4u; \
+                        *(threadgroup half4 *)(bbase + bk)       = half4(kvalues_fp4_h[qv.x & 15u], kvalues_fp4_h[qv.y & 15u], kvalues_fp4_h[qv.z & 15u], kvalues_fp4_h[qv.w & 15u]) * sc; \
+                        *(threadgroup half4 *)(bbase + bk + 16u) = half4(kvalues_fp4_h[qv.x >> 4],  kvalues_fp4_h[qv.y >> 4],  kvalues_fp4_h[qv.z >> 4],  kvalues_fp4_h[qv.w >> 4])  * sc; \
+                    } \
+                } else { \
+                    for (uint dg = 0u; dg < 2u; dg++) { \
+                        const uint bk = (g0 + dg) * 4u; \
+                        *(threadgroup half4 *)(bbase + bk)       = half4(0.0h); \
+                        *(threadgroup half4 *)(bbase + bk + 16u) = half4(0.0h); \
+                    } \
+                } \
+            } \
+            if (b == 0u)          mm0.run(tA0, tB0, cT); \
+            else if (cur == 0u)   mm.run(tA0, tB0, cT); \
+            else                  mm.run(tA1, tB1, cT); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+        } \
+        auto tC = tensor(smem.sC, dextents<int32_t, 2>(int(BN), int(BM)), array<int, 2>({1, int(BN)})); \
+        cT.store(tC); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint i = tid; i < BM * 16u; i += 128u) { \
+            const uint r  = i >> 4; \
+            const uint c4 = (i & 15u) * 4u; \
+            if (r < m_rem) { \
+                if (n0 + c4 + 3u < args.D_lat) { \
+                    *(device float4 *)(pair_lat + uint64_t(s_tj[r]) * args.D_lat + n0 + c4) = \
+                        *(threadgroup const float4 *)(smem.sC + r * BN + c4); \
+                } else { \
+                    for (uint u = 0u; u < 4u && n0 + c4 + u < args.D_lat; u++) { \
+                        pair_lat[uint64_t(s_tj[r]) * args.D_lat + n0 + c4 + u] = smem.sC[r * BN + c4 + u]; \
+                    } \
+                } \
+            } \
+        } \
+        if (m0 + BM < count) { \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+        } \
+    } \
 }
+
+DEF_CHONK_MOE_DOWN_GEMM(chonk_ops_moe_mxfp4_down_gemm,     64u)
+DEF_CHONK_MOE_DOWN_GEMM(chonk_ops_moe_mxfp4_down_gemm_m32, 32u)
 
 // 22) chonk_ops_moe_weighted_reduce — fixed j=0..k-1 deterministic sum.
 //     Grid (ceil(D_lat/128), T, 1).
@@ -3004,10 +2932,8 @@ kernel void chonk_ops_indexer_score_paged(
 
 // 24b) chonk_ops_indexer_score_paged_gemm — Metal 4 matmul2d Tensor Core
 //      Chunked Lightning Indexer for prefill (T >= 16, D_idx == 128).
-//      Tile BQ=32 queries x BK=32 keys, 18 KiB SRAM (< 24 KiB Apple10 cliff):
-//        sK[128 * 32] (8 KiB) dequantized ONCE per TG for all H_idx heads!
-//        sQ[32 * 32]  (2 KiB) per 32-dim slice
-//        sAcc[32 * 32] (4 KiB) + sTmp[32 * 32] (4 KiB)
+//      R3-15: transpose_right=true + half4 vectorized dequant + double-buffered
+//      sQ[2] + register acc[8] (16 KiB SRAM, 2x fewer barriers, 0 bank conflicts!).
 //      Grid (ceil(n_kv/32), ceil(T/32), 1), TG (128, 1, 1).
 kernel void chonk_ops_indexer_score_paged_gemm(
         device const float            *q_idx      [[buffer(0)]], // [T, H_idx, 128]
@@ -3039,106 +2965,121 @@ kernel void chonk_ops_indexer_score_paged_gemm(
         return;
     }
 
-    threadgroup half  sK[128u * BK];  // [128, 32] = 8 KiB (loaded ONCE!)
-    threadgroup half  sQ[BQ * BD];    // [32, 32]  = 2 KiB
-    threadgroup float sAcc[BQ * BK];  // [32, 32]  = 4 KiB
-    threadgroup float sTmp[BQ * BK];  // [32, 32]  = 4 KiB (total 18 KiB < 24 KiB!)
+    threadgroup half  sK[4u * BK * BD]; // [4, 32, 32] = 8 KiB (transposed K, loaded ONCE!)
+    threadgroup half  sQ[2][BQ * BD];   // 2 x [32, 32] = 4 KiB (double-buffered!)
+    threadgroup float sTmp[BQ * BK];    // [32, 32] = 4 KiB (total 16 KiB < 24 KiB!)
 
-    // 1) Zero sAcc and dequantize 32 Q8_0 key rows ONCE into sK[128, 32]
-    //    128 threads = 32 keys x 4 Q8_0 blocks (each thread loads 1 block = 32 dims!)
-    for (uint i = tid; i < BQ * BK; i += 128u) sAcc[i] = 0.0f;
-
+    // 1) Dequantize 32 Q8_0 key rows ONCE into sK[blk_k, dk, 0..31] (contiguous half4!)
     const uint dk_load = tid >> 2;  // 0..31 key within tile
     const uint blk_k   = tid & 3u;  // 0..3 block (d = blk_k * 32 .. +31)
+    threadgroup half4 *kdst = (threadgroup half4 *)(sK + (blk_k * BK + dk_load) * BD);
     if (dk_load < k_rem) {
         const uint ik = ik0 + dk_load;
         device const chonk_block_q8_0 *krow =
             kv_paged_row(slab_ptrs, page_table, args.idx_layer_off, ik, 4u * 34u);
-        const float sc = float(as_type<half>(krow[blk_k].d));
+        const half sc = as_type<half>(krow[blk_k].d);
         device const packed_char4 *q4 = (device const packed_char4 *)krow[blk_k].qs;
-        const uint d_base = blk_k * 32u;
         for (uint g = 0u; g < 8u; g++) {
             const packed_char4 qv = q4[g];
-            sK[(d_base + g * 4u + 0u) * BK + dk_load] = half((float)qv.x * sc);
-            sK[(d_base + g * 4u + 1u) * BK + dk_load] = half((float)qv.y * sc);
-            sK[(d_base + g * 4u + 2u) * BK + dk_load] = half((float)qv.z * sc);
-            sK[(d_base + g * 4u + 3u) * BK + dk_load] = half((float)qv.w * sc);
+            kdst[g] = half4(half(qv.x), half(qv.y), half(qv.z), half(qv.w)) * sc;
         }
     } else {
-        const uint d_base = blk_k * 32u;
-        for (uint d = 0u; d < 32u; d++) {
-            sK[(d_base + d) * BK + dk_load] = half(0.0h);
-        }
+        for (uint g = 0u; g < 8u; g++) kdst[g] = half4(0.0h);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(
-            BQ, BK, BD, false, false, false,
+            BQ, BK, BD, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
         metal::execution_simdgroups<4>> mm0;
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(
-            BQ, BK, BD, false, false, false,
+            BQ, BK, BD, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         metal::execution_simdgroups<4>> mm;
 
-    auto tQ = tensor(sQ, dextents<int32_t, 2>(int(BD), int(BQ)), array<int, 2>({1, int(BD)}));
-    auto tTmp = tensor(sTmp, dextents<int32_t, 2>(int(BK), int(BQ)), array<int, 2>({1, int(BK)}));
+    auto tQ0  = tensor(sQ[0], dextents<int32_t, 2>(int(BD), int(BQ)), array<int, 2>({1, int(BD)}));
+    auto tQ1  = tensor(sQ[1], dextents<int32_t, 2>(int(BD), int(BQ)), array<int, 2>({1, int(BD)}));
+    auto tTmp = tensor(sTmp,  dextents<int32_t, 2>(int(BK), int(BQ)), array<int, 2>({1, int(BK)}));
 
     const uint qr = tid >> 2;          // 0..31 query row
     const uint qc = (tid & 3u) * 8u;   // 0, 8, 16, 24 within 32-dim slice
     const bool valid_q = (qr < t_rem);
 
-    // 2) Loop over all H_idx heads: Tensor Core MMA [32, 128] x [128, 32]
+    float acc[8];
+    #pragma unroll
+    for (uint u = 0u; u < 8u; u++) acc[u] = 0.0f;
+
+    // 2) Loop over all H_idx heads: double-buffered Tensor Core MMA [32, 128] x [32, 128]^T
     for (uint h = 0u; h < args.H_idx; h++) {
-        auto cT = mm.get_destination_cooperative_tensor<decltype(tQ), decltype(tQ), float>();
+        auto cT = mm.get_destination_cooperative_tensor<decltype(tQ0), decltype(tQ0), float>();
         const uint64_t q_off = valid_q
             ? ((uint64_t(t0 + qr) * args.H_idx + h) * 128u)
             : 0u;
-        for (uint db = 0u; db < 4u; db++) {
-            threadgroup half *qdst = sQ + qr * BD + qc;
+        // Preload db=0 into sQ[0]
+        {
+            threadgroup half4 *qdst = (threadgroup half4 *)(sQ[0] + qr * BD + qc);
             if (valid_q) {
-                device const float4 *q4 = (device const float4 *)(q_idx + q_off + db * 32u + qc);
-                float4 v0 = q4[0];
-                float4 v1 = q4[1];
-                qdst[0] = half(v0.x); qdst[1] = half(v0.y);
-                qdst[2] = half(v0.z); qdst[3] = half(v0.w);
-                qdst[4] = half(v1.x); qdst[5] = half(v1.y);
-                qdst[6] = half(v1.z); qdst[7] = half(v1.w);
+                device const float4 *q4 = (device const float4 *)(q_idx + q_off + qc);
+                qdst[0] = half4(q4[0]);
+                qdst[1] = half4(q4[1]);
             } else {
-                for (uint j = 0u; j < 8u; j++) qdst[j] = half(0.0h);
+                qdst[0] = half4(0.0h);
+                qdst[1] = half4(0.0h);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            auto tK = tensor(sK + db * 32u * BK, dextents<int32_t, 2>(int(BK), int(BD)),
-                             array<int, 2>({1, int(BK)}));
-            if (db == 0u) mm0.run(tQ, tK, cT);
-            else          mm.run(tQ, tK, cT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint db = 0u; db < 4u; db++) {
+            const uint cur = db & 1u;
+            const uint nxt = cur ^ 1u;
+            if (db + 1u < 4u) {
+                threadgroup half4 *qdst = (threadgroup half4 *)(sQ[nxt] + qr * BD + qc);
+                if (valid_q) {
+                    device const float4 *q4 = (device const float4 *)(q_idx + q_off + (db + 1u) * 32u + qc);
+                    qdst[0] = half4(q4[0]);
+                    qdst[1] = half4(q4[1]);
+                } else {
+                    qdst[0] = half4(0.0h);
+                    qdst[1] = half4(0.0h);
+                }
+            }
+            auto tK = tensor(sK + db * (BK * BD), dextents<int32_t, 2>(int(BD), int(BK)),
+                             array<int, 2>({1, int(BD)}));
+            if (db == 0u)        mm0.run(tQ0, tK, cT);
+            else if (cur == 0u)  mm.run(tQ0, tK, cT);
+            else                 mm.run(tQ1, tK, cT);
+            if (db + 1u < 4u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
         cT.store(tTmp);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // ReLU + weight accumulation: 128 threads x 8 elems
-        for (uint i = tid; i < BQ * BK; i += 128u) {
-            const uint dt = i >> 5;
+        // ReLU + weight accumulation in registers (zero sAcc SRAM traffic!)
+        #pragma unroll
+        for (uint u = 0u; u < 8u; u++) {
+            const uint idx = tid + u * 128u;
+            const uint dt  = idx >> 5;
             if (dt < t_rem) {
                 const float ws = w_idx[uint64_t(t0 + dt) * args.H_idx + h] * args.w_scale;
-                sAcc[i] = fma(max(sTmp[i], 0.0f), ws, sAcc[i]);
+                acc[u] = fma(max(sTmp[idx], 0.0f), ws, acc[u]);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 3) Store final scores with causal mask
-    for (uint i = tid; i < BQ * BK; i += 128u) {
-        const uint dt = i >> 5;
-        const uint dk = i & 31u;
+    // 3) Store final scores with causal mask (coalesced across 32 lanes!)
+    #pragma unroll
+    for (uint u = 0u; u < 8u; u++) {
+        const uint idx = tid + u * 128u;
+        const uint dt  = idx >> 5;
+        const uint dk  = idx & 31u;
         if (dt < t_rem && dk < k_rem) {
             const uint t  = t0 + dt;
             const uint ik = ik0 + dk;
             scores[uint64_t(t) * args.n_kv + ik] =
-                (ik <= args.pos0 + t) ? sAcc[i] : -INFINITY;
+                (ik <= args.pos0 + t) ? acc[u] : -INFINITY;
         }
     }
 }
