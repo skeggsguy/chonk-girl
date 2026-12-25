@@ -1,0 +1,99 @@
+{
+  "context_sweep": [
+    {
+      "label": "~512",
+      "prompt_tokens": 646,
+      "cached_tokens": 0,
+      "ttft_ms": 2853.0,
+      "pp_tps": 226.4,
+      "tg_tps": 45.85,
+      "p99_itl_ms": 55.65,
+      "completion_tokens": 96
+    },
+    {
+      "label": "~4K",
+      "prompt_tokens": 5786,
+      "cached_tokens": 0,
+      "ttft_ms": 4801.1,
+      "pp_tps": 1205.1,
+      "tg_tps": 39.72,
+      "p99_itl_ms": 57.68,
+      "completion_tokens": 96
+    },
+    {
+      "label": "~16K",
+      "prompt_tokens": 23000,
+      "cached_tokens": 0,
+      "ttft_ms": 19780.0,
+      "pp_tps": 1162.8,
+      "tg_tps": 40.25,
+      "p99_itl_ms": 69.72,
+      "completion_tokens": 96
+    },
+    {
+      "label": "~32K",
+      "prompt_tokens": 45955,
+      "cached_tokens": 0,
+      "ttft_ms": 40879.5,
+      "pp_tps": 1124.2,
+      "tg_tps": 40.44,
+      "p99_itl_ms": 71.88,
+      "completion_tokens": 96
+    },
+    {
+      "label": "~64K",
+      "prompt_tokens": 92009,
+      "cached_tokens": 0,
+      "ttft_ms": 85953.7,
+      "pp_tps": 1070.4,
+      "tg_tps": 35.07,
+      "p99_itl_ms": 80.72,
+      "completion_tokens": 96
+    }
+  ],
+  "concurrent_32k": [
+    {
+      "sessions": 1,
+      "prompt_tokens_each": [
+        46868
+      ],
+      "cached_tokens_total": 0,
+      "max_ttft_ms": 40136.6,
+      "agg_pp_tps": 1167.7,
+      "agg_tg_tps": 31.52,
+      "per_user_tg_tps": 31.52,
+      "max_p99_itl_ms": 104.0,
+      "wall_s": 43.15
+    },
+    {
+      "sessions": 2,
+      "prompt_tokens_each": [
+        46868,
+        46864
+      ],
+      "cached_tokens_total": 0,
+      "max_ttft_ms": 79753.3,
+      "agg_pp_tps": 1175.3,
+      "agg_tg_tps": 57.97,
+      "per_user_tg_tps": 28.98,
+      "max_p99_itl_ms": 67.2,
+      "wall_s": 83.23
+    },
+    {
+      "sessions": 4,
+      "prompt_tokens_each": [
+        46868,
+        46864,
+        46866,
+        46869
+      ],
+      "cached_tokens_total": 0,
+      "max_ttft_ms": 158579.6,
+      "agg_pp_tps": 1182.2,
+      "agg_tg_tps": 85.85,
+      "per_user_tg_tps": 21.46,
+      "max_p99_itl_ms": 109.0,
+      "wall_s": 163.13
+    }
+  ]
+}
