@@ -827,6 +827,65 @@ int main(void) {
                (unsigned long long)(st2.mtp_accepted - st1.mtp_accepted));
     }
 
-    printf("test_scheduler: ALL 10 SCENARIOS PASSED\n");
+    /* ---- S11: Utility lane skips 64-tok checkpoint split & never evicts MAIN L1 ckpts ---- */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 5u, false);
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .prefill_chunk_active = 128u, .prefill_chunk_idle = 256u,
+            .max_ram_ckpts = 1u, /* tiny cap: a utility ckpt would evict MAIN! */
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        /* 1) Run MAIN prompt (128 tok) -> populates the single L1 RAM checkpoint slot. */
+        rec_t rm1 = {0}, ru = {0}, rm2 = {0};
+        chonk_sched_req_t rq_m1 = {
+            .prompt_tokens = prompt_a, .n_prompt = 128u, .max_tokens = 4u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &rm1,
+        };
+        rq_m1.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq_m1, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(rm1.done);
+
+        /* 2) Run UTILITY prompt (90 tok > 64) -> must complete in ONE prefill chunk
+         *    (no 64+26 checkpoint split) and must NOT evict MAIN's L1 checkpoint! */
+        int32_t util_p[90];
+        for (int i = 0; i < 90; i++) util_p[i] = 900 + i;
+        chonk_sched_stats_t st_before;
+        chonk_sched_get_stats(sc, &st_before);
+        chonk_sched_req_t rq_u = {
+            .prompt_tokens = util_p, .n_prompt = 90u, .max_tokens = 4u,
+            .lane = CHONK_LANE_UTILITY, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &ru,
+        };
+        rq_u.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq_u, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(ru.done && ru.n_toks == 4u);
+        chonk_sched_stats_t st_after;
+        chonk_sched_get_stats(sc, &st_after);
+        assert(st_after.prefill_chunks == st_before.prefill_chunks + 1u);
+
+        /* 3) Follow-up MAIN prompt sharing 128 tok MUST still hit L1 RAM cache! */
+        chonk_sched_req_t rq_m2 = {
+            .prompt_tokens = prompt_a, .n_prompt = 140u, .max_tokens = 4u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &rm2,
+        };
+        rq_m2.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq_m2, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(rm2.done && rm2.cache_src == CHONK_CACHE_L1_RAM && rm2.cache_read == 128u);
+
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+        printf("  [PASS] S11: utility lane 1-pass prefill (no 64-tok split) + MAIN L1 ckpt preserved\n");
+    }
+
+    printf("test_scheduler: ALL 11 SCENARIOS PASSED\n");
     return 0;
 }

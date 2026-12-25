@@ -376,7 +376,7 @@ static void on_ptree_evict_ckpt(uint64_t ckpt_id, void *ctx) {
  * HYBRID INVARIANT: GDP recurrent state is only valid at an EXACT multiple of
  * CHONK_KV_PAGE_TOKENS (64); never tag a mid-page GDP state with n_full*64! */
 static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_spill_now) {
-    if (!sl || !sl->req || !s->ptree) return;
+    if (!sl || !sl->req || !s->ptree || sl->lane == CHONK_LANE_UTILITY) return;
     sched_req_item_t *r = sl->req;
     uint32_t cur_pos = s->be.slot_seq_pos(s->be.ctx, sl->slot_id);
     if (cur_pos == 0 || (cur_pos % CHONK_KV_PAGE_TOKENS) != 0) {
@@ -1438,7 +1438,9 @@ int chonk_sched_step(chonk_sched_t *s) {
                 if (!ri || ri->n_image_spans > 0) continue;
                 uint32_t rem_i = ri->n_prompt - ri->prefill_done;
                 uint32_t cm = rem_i < cap_tot ? rem_i : cap_tot;
-                uint32_t full_end = (ri->n_prompt / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS;
+                uint32_t full_end = (s->slots[sid].lane == CHONK_LANE_MAIN)
+                                    ? (ri->n_prompt / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS
+                                    : 0u;
                 if (ri->align_target > ri->prefill_done && ri->prefill_done + cm > ri->align_target) {
                     cm = ri->align_target - ri->prefill_done;
                 } else if (full_end > ri->prefill_done && ri->prefill_done + cm > full_end) {
@@ -1622,9 +1624,12 @@ int chonk_sched_step(chonk_sched_t *s) {
             chunk = rem < cap ? rem : cap;
 
             /* Respect prefix-tree checkpoint alignment boundary (or prompt's last
-             * full 64-token page boundary) so GDP state is snapshotted at an exact
-             * page boundary for CoW & L2 shelf reuse! */
-            uint32_t full_prompt_end = (r->n_prompt / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS;
+             * full 64-token page boundary on MAIN lane) so GDP state is snapshotted
+             * at an exact page boundary for CoW & L2 shelf reuse. One-shot UTILITY
+             * lane prompts skip the 64-tok split to avoid a 2nd 40-layer sweep! */
+            uint32_t full_prompt_end = (sl->lane == CHONK_LANE_MAIN)
+                                       ? (r->n_prompt / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS
+                                       : 0u;
             if (r->align_target > r->prefill_done && r->prefill_done + chunk > r->align_target) {
                 chunk = r->align_target - r->prefill_done;
             } else if (full_prompt_end > r->prefill_done &&
@@ -1666,7 +1671,8 @@ int chonk_sched_step(chonk_sched_t *s) {
                 s->pf_active_last[0]   = is_last ? 1u : 0u;
                 s->pf_active_mtp[0]    = use_mtp_pf ? 1u : 0u;
                 if (n_dec > 0) {
-                    double debt = dt_pf * 1.25;
+                    double mult = (sl->lane == CHONK_LANE_UTILITY && chunk <= 128u) ? 0.6 : 1.25;
+                    double debt = dt_pf * mult;
                     if (debt > 200.0) debt = 200.0;
                     s->pf_debt_ms = debt;
                 }
@@ -1677,7 +1683,8 @@ int chonk_sched_step(chonk_sched_t *s) {
             if (prc == 0) {
                 if (use_mtp_pf) r->mtp_synced = true;
                 if (n_dec > 0) {
-                    double debt = dt_pf * 1.25;
+                    double mult = (sl->lane == CHONK_LANE_UTILITY && chunk <= 128u) ? 0.6 : 1.25;
+                    double debt = dt_pf * mult;
                     if (debt > 200.0) debt = 200.0;
                     s->pf_debt_ms = debt;
                 }

@@ -369,6 +369,7 @@ typedef struct srv_conn {
     bool            active;
     uint64_t        gen;
     bool            in_done;
+    bool            read_in_flight;
     bool            is_sse;
     bool            close_after_write;
     bool            want_write_ev;
@@ -425,10 +426,13 @@ typedef struct chonk_server {
     pthread_mutex_t    wake_mu;
     pthread_cond_t     wake_cv;
     bool               engine_stop;
+    bool               wake_signaled;
+    bool               pending_engine_wake; /* I/O thread batch-wakeup flag */
 
     /* Connection table + outgoing buffer lock */
     pthread_mutex_t    io_mu;
     srv_conn_t         conns[SRV_MAX_CONNS];
+    int32_t            in_flight_reads;
     uint64_t           next_gen;
     uint64_t           next_resp_seq;
 } chonk_server_t;
@@ -445,8 +449,19 @@ static void srv_wake_io(chonk_server_t *srv) {
 
 static void srv_wake_engine(chonk_server_t *srv) {
     pthread_mutex_lock(&srv->wake_mu);
+    srv->wake_signaled = true;
     pthread_cond_signal(&srv->wake_cv);
     pthread_mutex_unlock(&srv->wake_mu);
+}
+
+static void conn_finish_read_in_flight(chonk_server_t *srv, int idx) {
+    pthread_mutex_lock(&srv->io_mu);
+    srv_conn_t *c = &srv->conns[idx];
+    if (c->active && c->read_in_flight) {
+        c->read_in_flight = false;
+        if (srv->in_flight_reads > 0) srv->in_flight_reads--;
+    }
+    pthread_mutex_unlock(&srv->io_mu);
 }
 
 static void conn_enqueue_locked(chonk_server_t *srv, int idx, uint64_t gen,
@@ -1470,7 +1485,9 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
     srv->conns[idx].req_ctx = rc;
     rc->req_id = req_id;
     pthread_mutex_unlock(&srv->io_mu);
-    srv_wake_engine(srv);
+    /* Defer wakeup until the current kqueue batch finishes reading/tokenizing
+     * all ready sockets so concurrent arrivals batch from token 0! */
+    srv->pending_engine_wake = true;
     return;
 
 bad_req:
@@ -1544,6 +1561,10 @@ static void conn_close(chonk_server_t *srv, int idx) {
     if (!c->active) { pthread_mutex_unlock(&srv->io_mu); return; }
     cancel_id = c->req_id;
     int fd = c->fd;
+    if (c->read_in_flight) {
+        c->read_in_flight = false;
+        if (srv->in_flight_reads > 0) srv->in_flight_reads--;
+    }
     c->active = false;
     c->fd = -1;
     c->req_id = 0;
@@ -1628,6 +1649,7 @@ static void conn_try_read(chonk_server_t *srv, int idx) {
                         send_http_error(srv, idx, 431, "Request Header Fields Too Large",
                                         "invalid_request_error", "headers exceed cap");
                         c->in_done = true;
+                        conn_finish_read_in_flight(srv, idx);
                         conn_try_write(srv, idx);
                         return;
                     }
@@ -1644,6 +1666,7 @@ static void conn_try_read(chonk_server_t *srv, int idx) {
                         send_http_error(srv, idx, 413, "Payload Too Large",
                                         "invalid_request_error", "request body exceeds size limit");
                         c->in_done = true;
+                        conn_finish_read_in_flight(srv, idx);
                         conn_try_write(srv, idx);
                         return;
                     }
@@ -1656,12 +1679,14 @@ static void conn_try_read(chonk_server_t *srv, int idx) {
                     send_http_error(srv, idx, 413, "Payload Too Large",
                                     "invalid_request_error", "request body exceeds size limit");
                     c->in_done = true;
+                    conn_finish_read_in_flight(srv, idx);
                     conn_try_write(srv, idx);
                     return;
                 }
                 if (got_body >= c->content_len) {
                     c->in_done = true;
                     dispatch_http_request(srv, idx);
+                    conn_finish_read_in_flight(srv, idx);
                     conn_try_write(srv, idx);
                     return;
                 }
@@ -1684,18 +1709,41 @@ static void conn_try_read(chonk_server_t *srv, int idx) {
 
 static void *engine_thread_main(void *arg) {
     chonk_server_t *srv = (chonk_server_t *)arg;
+    bool was_idle = true;
     for (;;) {
         pthread_mutex_lock(&srv->wake_mu);
         if (srv->engine_stop) {
             pthread_mutex_unlock(&srv->wake_mu);
             break;
         }
+        bool woke_from_signal = srv->wake_signaled;
+        srv->wake_signaled = false;
         pthread_mutex_unlock(&srv->wake_mu);
 
+        /* Idle-to-prefill micro-coalesce: when waking from completely idle
+         * (0 active decode/prefill slots), wait briefly (1.5 ms) so sibling
+         * concurrent requests arriving in the same millisecond burst — plus
+         * any HTTP bodies still actively reading/tokenizing on the I/O thread
+         * (up to 20 ms cap) — enter ragged batch prefill together from token 0
+         * instead of letting slot 0 launch solo and preempt its peers! */
+        if (was_idle && woke_from_signal && !srv->mock_engine) {
+            usleep(1500u);
+            for (int w = 0; w < 37; w++) {
+                pthread_mutex_lock(&srv->io_mu);
+                int32_t inflight = srv->in_flight_reads;
+                pthread_mutex_unlock(&srv->io_mu);
+                if (inflight <= 0 || srv->engine_stop) break;
+                usleep(500u);
+            }
+        }
+
         int did = chonk_sched_step(srv->sched);
-        if (did <= 0) {
+        if (did > 0) {
+            was_idle = false;
+        } else {
+            was_idle = true;
             pthread_mutex_lock(&srv->wake_mu);
-            if (!srv->engine_stop) {
+            if (!srv->engine_stop && !srv->wake_signaled) {
                 struct timespec ts;
                 struct timeval tv;
                 gettimeofday(&tv, NULL);
@@ -2062,6 +2110,8 @@ int main(int argc, char **argv) {
                     memset(cn, 0, sizeof(*cn));
                     cn->fd = cfd;
                     cn->active = true;
+                    cn->read_in_flight = true;
+                    srv.in_flight_reads++;
                     cn->gen = ++srv.next_gen;
                     cn->last_write_sec = monotonic_sec();
                     pthread_mutex_unlock(&srv.io_mu);
@@ -2083,6 +2133,10 @@ int main(int argc, char **argv) {
             }
             if (e->filter == EVFILT_READ) conn_try_read(&srv, cidx);
             else if (e->filter == EVFILT_WRITE) conn_try_write(&srv, cidx);
+        }
+        if (srv.pending_engine_wake) {
+            srv.pending_engine_wake = false;
+            srv_wake_engine(&srv);
         }
     }
 
