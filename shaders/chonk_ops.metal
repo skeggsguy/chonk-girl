@@ -69,6 +69,11 @@ struct chonk_args_gdp {
     float    rms_eps;
 };
 
+struct chonk_args_gdp_chunk {
+    uint32_t T, H, D, V, R;
+    uint32_t t_base, n_chunks, is_last_sb;
+};
+
 struct chonk_args_kv_store {
     uint32_t pos0, T, D_kv, D_idx;
 };
@@ -102,6 +107,8 @@ static_assert(sizeof(chonk_args_n) == 16,
               "chonk_args_n must be 16 bytes (host/MSL layout lock)");
 static_assert(sizeof(chonk_args_gdp) == 24,
               "chonk_args_gdp must be 24 bytes (host/MSL layout lock)");
+static_assert(sizeof(chonk_args_gdp_chunk) == 32,
+              "chonk_args_gdp_chunk must be 32 bytes (host/MSL layout lock)");
 
 // Q8_0 block (mirror chonk_types.h byte-for-byte).
 typedef struct {
@@ -1550,6 +1557,443 @@ kernel void chonk_ops_gdp_step_oct(
     if (d0 < D) {
         #pragma unroll
         for (uint u = 0u; u < 8u; u++) *(device float4 *)(Sj + u * D + d0) = s[u];
+    }
+}
+
+// 16c) chonk_ops_gdp_chunk_s1 — Fused causal conv1d+silu + L2-norm + 3x16
+//      block triangular inversion + WY representation (W, U, Ks, Qn, M, Ge)
+//      for chunk-wise parallel Metal 4 Tensor Core GDP (BC=16, R=3 -> M=48,
+//      D=128, V=64). Reads conv_state[3, C] read-only (updated in-place by S2).
+static inline float4 chonk_silu4(float4 x) {
+    return x / (float4(1.0f) + exp(-x));
+}
+
+kernel void chonk_ops_gdp_chunk_s1(
+        device const float *q_raw     [[buffer(0)]],
+        device const float *k_raw     [[buffer(1)]],
+        device const float *v_raw     [[buffer(2)]],
+        device const float *conv_st   [[buffer(3)]], // [3, C] read-only
+        device const float *conv_w    [[buffer(4)]], // [C, 4]
+        device const float *alpha_raw [[buffer(5)]],
+        device const float *beta_raw  [[buffer(6)]],
+        device const float *ssm_a     [[buffer(7)]],
+        device const float *ssm_dt_b  [[buffer(8)]],
+        device half        *out_W     [[buffer(9)]],
+        device half        *out_U     [[buffer(10)]],
+        device half        *out_Ks    [[buffer(11)]],
+        device half        *out_Qn    [[buffer(12)]],
+        device half        *out_M     [[buffer(13)]],
+        device float       *out_Ge    [[buffer(14)]],
+        constant chonk_args_gdp_chunk &args [[buffer(15)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BC = 16u, M = 48u, D = 128u, V = 64u, R = 3u;
+    const uint c = tgid.x, h = tgid.y;
+    if (c >= args.n_chunks || h >= args.H) return;
+    const uint t0 = args.t_base + c * BC;
+    const uint bc_rem = (t0 < args.T) ? min(BC, args.T - t0) : 0u;
+    const uint m_rem  = bc_rem * R;
+    const uint H = args.H;
+    const uint qsize = H * D, ksize = H * D * R, vsize = H * V * R;
+    const uint C = qsize + ksize + vsize;
+    const uint lane = tid & 31u;
+    const float a_h = ssm_a[h], dt_h = ssm_dt_b[h];
+    const uint ch_idx = c * H + h;
+
+    threadgroup half  sK[M * D];    // 12 KiB (48 x 128)
+    threadgroup half  sT[M * M];    // 4.5 KiB (48 x 48, also holds sQ[16, 128] = 4 KiB)
+    threadgroup half  sM[32 * 32];  // 2 KiB (M_attn[16, 48] + block-inv scratch)
+    threadgroup float sG[M], sB[M]; // 384 B
+
+    // 1) Cumulative log-decay G[0..47] and beta B[0..47]
+    if (tid < BC) {
+        float g_val = (tid < bc_rem)
+            ? (chonk_softplus(alpha_raw[uint64_t(t0 + tid) * H + h] + dt_h) * a_h)
+            : 0.0f;
+        float g_cum = simd_prefix_inclusive_sum(g_val);
+        sG[tid * 3u + 0u] = g_cum;
+        sG[tid * 3u + 1u] = g_cum;
+        sG[tid * 3u + 2u] = g_cum;
+        if (tid < bc_rem) {
+            sB[tid * 3u + 0u] = chonk_sigmoid(beta_raw[uint64_t(t0 + tid) * (H * R) + 0u * H + h]);
+            sB[tid * 3u + 1u] = chonk_sigmoid(beta_raw[uint64_t(t0 + tid) * (H * R) + 1u * H + h]);
+            sB[tid * 3u + 2u] = chonk_sigmoid(beta_raw[uint64_t(t0 + tid) * (H * R) + 2u * H + h]);
+        } else {
+            sB[tid * 3u + 0u] = 0.0f;
+            sB[tid * 3u + 1u] = 0.0f;
+            sB[tid * 3u + 2u] = 0.0f;
+        }
+    }
+
+    // 2) Fused Conv1D+SiLU + L2-norm for K (48 keys = 16 tok x R=3) -> sK
+    for (uint r = 0u; r < R; r++) {
+        const uint col_loc = (r * H + h) * D + lane * 4u;
+        const uint col_glb = qsize + col_loc;
+        float4 rw0 = *(device const float4 *)(conv_w + uint64_t(col_glb + 0u) * 4u);
+        float4 rw1 = *(device const float4 *)(conv_w + uint64_t(col_glb + 1u) * 4u);
+        float4 rw2 = *(device const float4 *)(conv_w + uint64_t(col_glb + 2u) * 4u);
+        float4 rw3 = *(device const float4 *)(conv_w + uint64_t(col_glb + 3u) * 4u);
+        float4 wt0 = float4(rw0.x, rw1.x, rw2.x, rw3.x);
+        float4 wt1 = float4(rw0.y, rw1.y, rw2.y, rw3.y);
+        float4 wt2 = float4(rw0.z, rw1.z, rw2.z, rw3.z);
+        float4 wt3 = float4(rw0.w, rw1.w, rw2.w, rw3.w);
+        const uint tau_s = sg * 4u;
+        const uint tau_e = tau_s + 4u;
+        auto rd_k = [&](int tt) -> float4 {
+            if (tt < 0) return *(device const float4 *)(conv_st + uint64_t(tt + 3) * C + col_glb);
+            return *(device const float4 *)(k_raw + uint64_t(tt) * ksize + col_loc);
+        };
+        float4 s0 = (tau_s < bc_rem) ? rd_k(int(t0 + tau_s) - 3) : float4(0.0f);
+        float4 s1 = (tau_s < bc_rem) ? rd_k(int(t0 + tau_s) - 2) : float4(0.0f);
+        float4 s2 = (tau_s < bc_rem) ? rd_k(int(t0 + tau_s) - 1) : float4(0.0f);
+        for (uint tau = tau_s; tau < tau_e; tau++) {
+            float4 kv = float4(0.0f);
+            if (tau < bc_rem) {
+                float4 x = *(device const float4 *)(k_raw + uint64_t(t0 + tau) * ksize + col_loc);
+                kv = chonk_silu4(fma(wt3, x, fma(wt2, s2, fma(wt1, s1, wt0 * s0))));
+                kv *= chonk_l2_scale(simd_sum(dot(kv, kv)), 1e-6f);
+                s0 = s1; s1 = s2; s2 = x;
+            }
+            *(threadgroup half4 *)(sK + (tau * 3u + r) * D + lane * 4u) = half4(kv);
+        }
+    }
+
+    // 3) Fused Conv1D+SiLU + L2-norm for Q (16 queries) -> sT
+    {
+        const uint col_loc = h * D + lane * 4u;
+        const uint col_glb = col_loc;
+        float4 rw0 = *(device const float4 *)(conv_w + uint64_t(col_glb + 0u) * 4u);
+        float4 rw1 = *(device const float4 *)(conv_w + uint64_t(col_glb + 1u) * 4u);
+        float4 rw2 = *(device const float4 *)(conv_w + uint64_t(col_glb + 2u) * 4u);
+        float4 rw3 = *(device const float4 *)(conv_w + uint64_t(col_glb + 3u) * 4u);
+        float4 wt0 = float4(rw0.x, rw1.x, rw2.x, rw3.x);
+        float4 wt1 = float4(rw0.y, rw1.y, rw2.y, rw3.y);
+        float4 wt2 = float4(rw0.z, rw1.z, rw2.z, rw3.z);
+        float4 wt3 = float4(rw0.w, rw1.w, rw2.w, rw3.w);
+        const uint tau_s = sg * 4u;
+        const uint tau_e = tau_s + 4u;
+        auto rd_q = [&](int tt) -> float4 {
+            if (tt < 0) return *(device const float4 *)(conv_st + uint64_t(tt + 3) * C + col_glb);
+            return *(device const float4 *)(q_raw + uint64_t(tt) * qsize + col_loc);
+        };
+        float4 s0 = (tau_s < bc_rem) ? rd_q(int(t0 + tau_s) - 3) : float4(0.0f);
+        float4 s1 = (tau_s < bc_rem) ? rd_q(int(t0 + tau_s) - 2) : float4(0.0f);
+        float4 s2 = (tau_s < bc_rem) ? rd_q(int(t0 + tau_s) - 1) : float4(0.0f);
+        for (uint tau = tau_s; tau < tau_e; tau++) {
+            float4 qv = float4(0.0f);
+            if (tau < bc_rem) {
+                float4 x = *(device const float4 *)(q_raw + uint64_t(t0 + tau) * qsize + col_loc);
+                qv = chonk_silu4(fma(wt3, x, fma(wt2, s2, fma(wt1, s1, wt0 * s0))));
+                qv *= chonk_l2_scale(simd_sum(dot(qv, qv)), 1e-6f);
+                s0 = s1; s1 = s2; s2 = x;
+            }
+            *(threadgroup half4 *)(sT + tau * D + lane * 4u) = half4(qv);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float g_end = (m_rem > 0u) ? sG[m_rem - 1u] : 0.0f;
+    if (tid == 0u) out_Ge[ch_idx] = exp(g_end);
+
+    // Write out_Ks [48, 128] & out_Qn [16, 128]
+    device half *ks_dst = out_Ks + uint64_t(ch_idx) * (M * D);
+    for (uint i = tid; i < M * 32u; i += 128u) {
+        const uint ki = i >> 5, c4 = (i & 31u) * 4u;
+        const half sc = (ki < m_rem) ? half(exp(g_end - sG[ki])) : half(0.0h);
+        *(device half4 *)(ks_dst + ki * D + c4) = *(threadgroup const half4 *)(sK + ki * D + c4) * sc;
+    }
+    device half *qn_dst = out_Qn + uint64_t(ch_idx) * (BC * D);
+    for (uint i = tid; i < BC * 32u; i += 128u) {
+        const uint qi = i >> 5, c4 = (i & 31u) * 4u;
+        const half sc = (qi < bc_rem) ? half(exp(sG[qi * 3u + 2u])) : half(0.0h);
+        *(device half4 *)(qn_dst + qi * D + c4) = *(threadgroup const half4 *)(sT + qi * D + c4) * sc;
+    }
+
+    // M_attn = Q @ K^T [16, 48]
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 48, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply), metal::execution_simdgroups<4>> mm_qk;
+    auto tQ = tensor(sT, dextents<int32_t, 2>(128, 16), array<int, 2>({1, 128}));
+    auto tK = tensor(sK, dextents<int32_t, 2>(128, 48), array<int, 2>({1, 128}));
+    auto cM = mm_qk.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), half>();
+    mm_qk.run(tQ, tK, cM);
+    auto tM_s = tensor(sM, dextents<int32_t, 2>(48, 16), array<int, 2>({1, 48}));
+    cM.store(tM_s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device half *m_dst = out_M + uint64_t(ch_idx) * (BC * M);
+    for (uint idx = tid; idx < BC * M; idx += 128u) {
+        const uint qi = idx / M, j = idx % M;
+        const uint q_step = qi * 3u + 2u;
+        m_dst[idx] = (qi < bc_rem && j <= q_step)
+            ? half(float(sM[idx]) * exp(sG[q_step] - sG[j])) : half(0.0h);
+    }
+
+    // A = K @ K^T [48, 48]
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(48, 48, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply), metal::execution_simdgroups<4>> mm_kk;
+    auto cA = mm_kk.get_destination_cooperative_tensor<decltype(tK), decltype(tK), half>();
+    mm_kk.run(tK, tK, cA);
+    auto tT = tensor(sT, dextents<int32_t, 2>(48, 48), array<int, 2>({1, 48}));
+    cA.store(tT);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < M * M; idx += 128u) {
+        const uint i = idx / M, j = idx % M;
+        sT[idx] = (i > j && i < m_rem)
+            ? half(float(sT[idx]) * sB[i] * exp(sG[i] - sG[j]))
+            : ((i == j) ? half(1.0h) : half(0.0h));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3x16 Block Inversion: sg 0,1,2 invert three 16x16 diagonal blocks in
+    // parallel (col[16] = zero spill), then merge 16->32->48 on Tensor Cores.
+    {
+        float col[16];
+        if (sg < 3u && lane < 16u) {
+            const uint blk = sg * 16u, j = lane;
+            for (uint i = 0u; i < 16u; i++) col[i] = (i == j) ? 1.0f : 0.0f;
+            for (uint i = j + 1u; i < 16u; i++) {
+                float acc = 0.0f;
+                for (uint p = j; p < i; p++)
+                    acc = fma(float(sT[(blk + i) * M + (blk + p)]), col[p], acc);
+                col[i] = -acc;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 3u && lane < 16u) {
+            const uint blk = sg * 16u, j = lane;
+            for (uint i = j + 1u; i < 16u; i++)
+                sT[(blk + i) * M + (blk + j)] = half(col[i]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    {
+        mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 16, 16, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply), metal::execution_simdgroups<4>> mm16;
+        auto tD1  = tensor(sT + 16u * M + 16u, dextents<int32_t, 2>(16, 16), array<int, 2>({1, 48}));
+        auto tL   = tensor(sT + 16u * M,       dextents<int32_t, 2>(16, 16), array<int, 2>({1, 48}));
+        auto tD0  = tensor(sT,                 dextents<int32_t, 2>(16, 16), array<int, 2>({1, 48}));
+        auto tTmp = tensor(sM,                 dextents<int32_t, 2>(16, 16), array<int, 2>({1, 16}));
+        auto c1 = mm16.get_destination_cooperative_tensor<decltype(tD1), decltype(tL), half>();
+        mm16.run(tD1, tL, c1);
+        c1.store(tTmp);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto c2 = mm16.get_destination_cooperative_tensor<decltype(tTmp), decltype(tD0), half>();
+        mm16.run(tTmp, tD0, c2);
+        for (uint16_t i = 0; i < c2.get_capacity(); i++) {
+            if (c2.is_valid_element(i)) c2[i] = -c2[i];
+        }
+        c2.store(tL);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    {
+        mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply), metal::execution_simdgroups<4>> mm16_32_16;
+        mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 32, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply), metal::execution_simdgroups<4>> mm16_32_32;
+        auto tD2   = tensor(sT + 32u * M + 32u, dextents<int32_t, 2>(16, 16), array<int, 2>({1, 48}));
+        auto tL2   = tensor(sT + 32u * M,       dextents<int32_t, 2>(32, 16), array<int, 2>({1, 48}));
+        auto tT01  = tensor(sT,                 dextents<int32_t, 2>(32, 32), array<int, 2>({1, 48}));
+        auto tTmp2 = tensor(sM,                 dextents<int32_t, 2>(32, 16), array<int, 2>({1, 32}));
+        auto c1 = mm16_32_16.get_destination_cooperative_tensor<decltype(tD2), decltype(tL2), half>();
+        mm16_32_16.run(tD2, tL2, c1);
+        c1.store(tTmp2);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto c2 = mm16_32_32.get_destination_cooperative_tensor<decltype(tTmp2), decltype(tT01), half>();
+        mm16_32_32.run(tTmp2, tT01, c2);
+        for (uint16_t i = 0; i < c2.get_capacity(); i++) {
+            if (c2.is_valid_element(i)) c2[i] = -c2[i];
+        }
+        c2.store(tL2);
+    }
+
+    // Scale sK by b * exp(G) -> W = T_mat @ sK [48, 128]
+    for (uint i = tid; i < M * 32u; i += 128u) {
+        const uint ki = i >> 5, c4 = (i & 31u) * 4u;
+        const half sc = (ki < m_rem) ? half(sB[ki] * exp(sG[ki])) : half(0.0h);
+        *(threadgroup half4 *)(sK + ki * D + c4) *= sc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(48, 128, 48, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply), metal::execution_simdgroups<4>> mm_w;
+    auto cW = mm_w.get_destination_cooperative_tensor<decltype(tT), decltype(tK), half>();
+    mm_w.run(tT, tK, cW);
+    auto tW_out = tensor(out_W + uint64_t(ch_idx) * (M * D), dextents<int32_t, 2>(128, 48), array<int, 2>({1, 128}));
+    cW.store(tW_out);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Fused Conv1D+SiLU for V (48 rows x 64 cols) -> U = T_mat @ V_b [48, 64]
+    for (uint r = 0u; r < R; r++) {
+        if (lane < 16u) {
+            const uint col_loc = (r * H + h) * V + lane * 4u;
+            const uint col_glb = qsize + ksize + col_loc;
+            float4 rw0 = *(device const float4 *)(conv_w + uint64_t(col_glb + 0u) * 4u);
+            float4 rw1 = *(device const float4 *)(conv_w + uint64_t(col_glb + 1u) * 4u);
+            float4 rw2 = *(device const float4 *)(conv_w + uint64_t(col_glb + 2u) * 4u);
+            float4 rw3 = *(device const float4 *)(conv_w + uint64_t(col_glb + 3u) * 4u);
+            float4 wt0 = float4(rw0.x, rw1.x, rw2.x, rw3.x);
+            float4 wt1 = float4(rw0.y, rw1.y, rw2.y, rw3.y);
+            float4 wt2 = float4(rw0.z, rw1.z, rw2.z, rw3.z);
+            float4 wt3 = float4(rw0.w, rw1.w, rw2.w, rw3.w);
+            const uint tau_s = sg * 4u;
+            const uint tau_e = tau_s + 4u;
+            auto rd_v = [&](int tt) -> float4 {
+                if (tt < 0) return *(device const float4 *)(conv_st + uint64_t(tt + 3) * C + col_glb);
+                return *(device const float4 *)(v_raw + uint64_t(tt) * vsize + col_loc);
+            };
+            float4 s0 = (tau_s < bc_rem) ? rd_v(int(t0 + tau_s) - 3) : float4(0.0f);
+            float4 s1 = (tau_s < bc_rem) ? rd_v(int(t0 + tau_s) - 2) : float4(0.0f);
+            float4 s2 = (tau_s < bc_rem) ? rd_v(int(t0 + tau_s) - 1) : float4(0.0f);
+            for (uint tau = tau_s; tau < tau_e; tau++) {
+                float4 vv = float4(0.0f);
+                if (tau < bc_rem) {
+                    float4 x = *(device const float4 *)(v_raw + uint64_t(t0 + tau) * vsize + col_loc);
+                    vv = chonk_silu4(fma(wt3, x, fma(wt2, s2, fma(wt1, s1, wt0 * s0)))) * sB[tau * 3u + r];
+                    s0 = s1; s1 = s2; s2 = x;
+                }
+                *(threadgroup half4 *)(sK + (tau * 3u + r) * V + lane * 4u) = half4(vv);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(48, 64, 48, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply), metal::execution_simdgroups<4>> mm_u;
+    auto tVb = tensor(sK, dextents<int32_t, 2>(64, 48), array<int, 2>({1, 64}));
+    auto cU = mm_u.get_destination_cooperative_tensor<decltype(tT), decltype(tVb), half>();
+    mm_u.run(tT, tVb, cU);
+    auto tU_out = tensor(out_U + uint64_t(ch_idx) * (M * V), dextents<int32_t, 2>(64, 48), array<int, 2>({1, 64}));
+    cU.store(tU_out);
+}
+
+// 16d) chonk_ops_gdp_chunk_s2 — Register-resident FP32 state S[16, 128]
+//      chunk-wise recurrence (VT=16 -> 4*H=96 TGs, ONLY 6.5 KiB SRAM -> max
+//      occupancy) + exact in-place conv_state[3, C] update on is_last_sb != 0.
+kernel void chonk_ops_gdp_chunk_s2(
+        device half        *in_W      [[buffer(0)]],
+        device const half  *in_U      [[buffer(1)]],
+        device half        *in_Ks     [[buffer(2)]],
+        device half        *in_Qn     [[buffer(3)]],
+        device half        *in_M      [[buffer(4)]],
+        device const float *in_Ge     [[buffer(5)]],
+        device const float *gate_raw  [[buffer(6)]],
+        device float       *state     [[buffer(7)]],
+        device float       *out       [[buffer(8)]],
+        device const float *q_raw     [[buffer(9)]],
+        device const float *k_raw     [[buffer(10)]],
+        device const float *v_raw     [[buffer(11)]],
+        device float       *conv_st   [[buffer(12)]],
+        constant chonk_args_gdp_chunk &args [[buffer(13)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]]) {
+    constexpr uint BC = 16u, M = 48u, VT = 16u, D = 128u, V = 64u, R = 3u;
+    const uint v0 = tgid.x * VT, h = tgid.y;
+    const uint H = args.H;
+    if (v0 >= V || h >= H) return;
+    const float inv_sqrt_D = 1.0f / sqrt((float)D);
+
+    threadgroup half  sSh[VT * D];   // 4.0 KiB: FP16 view of S[16, 128]
+    threadgroup half  sVh[M * VT];   // 1.5 KiB: V_new[48, 16]
+    threadgroup float sO[BC * VT];   // 1.0 KiB: O[16, 16] -> 6.5 KiB total SRAM
+
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(48, 16, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply), metal::execution_simdgroups<4>> mm_ws;
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 16, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply), metal::execution_simdgroups<4>> mm_qs;
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 16, 48, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), metal::execution_simdgroups<4>> mm_mv;
+    mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 128, 48, true, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), metal::execution_simdgroups<4>> mm_vk_acc;
+
+    auto tSh = tensor(sSh, dextents<int32_t, 2>(128, 16), array<int, 2>({1, 128}));
+    auto tVh = tensor(sVh, dextents<int32_t, 2>(16, 48),  array<int, 2>({1, 16}));
+    auto tO  = tensor(sO,  dextents<int32_t, 2>(16, 16),  array<int, 2>({1, 16}));
+
+    device float *s_dev = state + (uint64_t(h) * V + v0) * D;
+    auto tS_dev = tensor(s_dev, dextents<int32_t, 2>(128, 16), array<int, 2>({1, 128}));
+    auto tKs_dummy = tensor(in_Ks, dextents<int32_t, 2>(128, 48), array<int, 2>({1, 128}));
+    auto cS  = mm_vk_acc.get_destination_cooperative_tensor<decltype(tVh), decltype(tKs_dummy), float>();
+    auto cSh = mm_vk_acc.get_destination_cooperative_tensor<decltype(tVh), decltype(tKs_dummy), half>();
+    cS.load(tS_dev);
+    for (uint16_t i = 0; i < cS.get_capacity(); i++) {
+        if (cS.is_valid_element(i)) cSh[i] = half(cS[i]);
+    }
+    cSh.store(tSh);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint c = 0u; c < args.n_chunks; c++) {
+        const uint ch_idx = c * H + h;
+        const uint t0 = args.t_base + c * BC;
+        const uint bc_rem = (t0 < args.T) ? min(BC, args.T - t0) : 0u;
+
+        // 1) V_new = U - W @ S^T
+        auto tW = tensor(in_W + uint64_t(ch_idx) * (M * D), dextents<int32_t, 2>(128, 48), array<int, 2>({1, 128}));
+        auto cWS = mm_ws.get_destination_cooperative_tensor<decltype(tW), decltype(tSh), half>();
+        mm_ws.run(tW, tSh, cWS);
+        cWS.store(tVh);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device const half *u_src = in_U + uint64_t(ch_idx) * (M * V) + v0;
+        for (uint i = tid; i < M * 4u; i += 128u) {
+            const uint r = i >> 2, c4 = (i & 3u) * 4u;
+            threadgroup half4 *vp = (threadgroup half4 *)(sVh + r * VT + c4);
+            *vp = *(device const half4 *)(u_src + r * V + c4) - (*vp);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2) O = Qn @ S^T + M @ V_new
+        auto tQn = tensor(in_Qn + uint64_t(ch_idx) * (BC * D), dextents<int32_t, 2>(128, 16), array<int, 2>({1, 128}));
+        auto tM  = tensor(in_M  + uint64_t(ch_idx) * (BC * M), dextents<int32_t, 2>(48, 16),  array<int, 2>({1, 48}));
+        auto cO  = mm_qs.get_destination_cooperative_tensor<decltype(tQn), decltype(tSh), float>();
+        mm_qs.run(tQn, tSh, cO);
+        mm_mv.run(tM, tVh, cO);
+        cO.store(tO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < BC * VT; idx += 128u) {
+            const uint qi = idx >> 4, vj = idx & 15u;
+            if (qi < bc_rem) {
+                const uint64_t oidx = uint64_t(t0 + qi) * (H * V) + h * V + v0 + vj;
+                out[oidx] = (sO[idx] * inv_sqrt_D) * chonk_silu(gate_raw[oidx]);
+            }
+        }
+
+        // 3) cS = eg_end * cS + V_new^T @ Ks (resident in FP32 registers)
+        const float eg_end = in_Ge[ch_idx];
+        for (uint16_t i = 0; i < cS.get_capacity(); i++) {
+            if (cS.is_valid_element(i)) cS[i] *= eg_end;
+        }
+        auto tKs = tensor(in_Ks + uint64_t(ch_idx) * (M * D), dextents<int32_t, 2>(128, 48), array<int, 2>({1, 128}));
+        mm_vk_acc.run(tVh, tKs, cS);
+        if (c + 1u < args.n_chunks) {
+            for (uint16_t i = 0; i < cS.get_capacity(); i++) {
+                if (cS.is_valid_element(i)) cSh[i] = half(cS[i]);
+            }
+            cSh.store(tSh);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    cS.store(tS_dev);
+
+    // 4) On the final super-block (T >= 3), update conv_state[3, C] in place
+    //    from raw q/k/v tokens T-3, T-2, T-1 (bit-exact vs gdp_conv1d_silu).
+    if (args.is_last_sb != 0u && args.T >= 3u) {
+        const uint qsize = H * D, ksize = H * D * R, vsize = H * V * R;
+        const uint C = qsize + ksize + vsize;
+        const uint t_tail = args.T - 3u;
+        if (tgid.x == 0u) {
+            if (tid < 32u) {
+                const uint col_loc = h * D + tid * 4u;
+                for (uint kk = 0u; kk < 3u; kk++) {
+                    *(device float4 *)(conv_st + uint64_t(kk) * C + col_loc) =
+                        *(device const float4 *)(q_raw + uint64_t(t_tail + kk) * qsize + col_loc);
+                }
+            } else {
+                const uint u = tid - 32u; // 0..95 -> r=0..2, c4=0..124
+                const uint r = u >> 5, c4 = (u & 31u) * 4u;
+                const uint col_loc = (r * H + h) * D + c4;
+                const uint col_glb = qsize + col_loc;
+                for (uint kk = 0u; kk < 3u; kk++) {
+                    *(device float4 *)(conv_st + uint64_t(kk) * C + col_glb) =
+                        *(device const float4 *)(k_raw + uint64_t(t_tail + kk) * ksize + col_loc);
+                }
+            }
+        } else if (tgid.x == 1u && tid < 48u) {
+            const uint r = tid >> 4, c4 = (tid & 15u) * 4u;
+            const uint col_loc = (r * H + h) * V + c4;
+            const uint col_glb = qsize + ksize + col_loc;
+            for (uint kk = 0u; kk < 3u; kk++) {
+                *(device float4 *)(conv_st + uint64_t(kk) * C + col_glb) =
+                    *(device const float4 *)(v_raw + uint64_t(t_tail + kk) * vsize + col_loc);
+            }
+        }
     }
 }
 

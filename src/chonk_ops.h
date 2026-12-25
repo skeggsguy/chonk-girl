@@ -349,6 +349,22 @@ typedef struct chonk_args_gdp {
 _Static_assert(sizeof(chonk_args_gdp_t) == 24,
                "chonk_args_gdp_t must be 24 bytes (host/MSL layout lock)");
 
+/* Chunk-wise parallel Metal 4 Tensor Core GDP (BC=32, M=64, D=128, V=96, R=2).
+ * 32 bytes, all 4-byte fields. */
+typedef struct chonk_args_gdp_chunk {
+    uint32_t T;
+    uint32_t H;
+    uint32_t D;
+    uint32_t V;
+    uint32_t R;
+    uint32_t t_base;
+    uint32_t n_chunks;
+    uint32_t is_last_sb;
+} chonk_args_gdp_chunk_t;
+
+_Static_assert(sizeof(chonk_args_gdp_chunk_t) == 32,
+               "chonk_args_gdp_chunk_t must be 32 bytes (host/MSL layout lock)");
+
 /* Causal depthwise conv1d (k=4) + silu over the per-token concatenation
  * [q[t, H*D] | k[t, H*D*R] | v[t, H*V*R]] => out_mixed[t, C], where
  * C = H*(D + R*(D+V)). conv_w is [C, 4] (index 0=oldest .. 3=current);
@@ -435,6 +451,97 @@ bool chonk_ops_gdp_step_snap(chonk_ops_ctx        *ops,
                              uint32_t               V,
                              uint32_t               R,
                              float                  rms_eps);
+
+/* Workspace bytes per BC=16 chunk per head for fused chunk-wise TC GDP
+ * (D=128, V=64, R=3, M=48):
+ * W(48x128 f16) + U(48x64 f16) + Ks(48x128 f16) + Qn(16x128 f16) +
+ * M(16x48 f16) + Ge(1 f32) = 36,356 bytes. */
+#define CHONK_GDP_CHUNK_BYTES_PER_HEAD 36356u
+
+/* Stage 1 of fused chunk-wise Metal 4 TC GDP (D=128, V=96, R=2, BC=32, M=64):
+ * Fuses causal conv1d+silu (reading conv_state read-only) + L2-norm + 4x16
+ * block triangular inversion + WY representation (W, U, Ks, Qn, M, Ge) into
+ * caller-supplied `workspace` (reuses `mixed_buf` at zero extra RAM!). */
+bool chonk_ops_gdp_chunk_s1(chonk_ops_ctx        *ops,
+                            chonk_metal_cmd       *cmd,
+                            chonk_metal_buf_arg_t  q,
+                            chonk_metal_buf_arg_t  k,
+                            chonk_metal_buf_arg_t  v,
+                            chonk_metal_buf_arg_t  conv_state,
+                            chonk_metal_buf_arg_t  conv_w,
+                            chonk_metal_buf_arg_t  alpha_raw,
+                            chonk_metal_buf_arg_t  beta_raw,
+                            chonk_metal_buf_arg_t  ssm_a,
+                            chonk_metal_buf_arg_t  ssm_dt_b,
+                            chonk_metal_buf_arg_t  workspace,
+                            uint32_t               T,
+                            uint32_t               H,
+                            uint32_t               D,
+                            uint32_t               V,
+                            uint32_t               R,
+                            uint32_t               t_base,
+                            uint32_t               n_chunks);
+
+/* Stage 2 of fused chunk-wise Metal 4 TC GDP: register-resident FP32 state S
+ * recurrence across n_chunks, writing out[t, H*V] (pre-RMSNorm) and updating
+ * state[H, V, D] in place. When is_last_sb != 0 (and T >= 3), also updates
+ * conv_state[3, C] in place from raw q/k/v tokens T-3..T-1 (memcmp==0). */
+bool chonk_ops_gdp_chunk_s2(chonk_ops_ctx        *ops,
+                            chonk_metal_cmd       *cmd,
+                            chonk_metal_buf_arg_t  workspace,
+                            chonk_metal_buf_arg_t  gate_raw,
+                            chonk_metal_buf_arg_t  state,
+                            chonk_metal_buf_arg_t  out,
+                            chonk_metal_buf_arg_t  q,
+                            chonk_metal_buf_arg_t  k,
+                            chonk_metal_buf_arg_t  v,
+                            chonk_metal_buf_arg_t  conv_state,
+                            uint32_t               T,
+                            uint32_t               H,
+                            uint32_t               D,
+                            uint32_t               V,
+                            uint32_t               R,
+                            uint32_t               t_base,
+                            uint32_t               n_chunks,
+                            uint32_t               is_last_sb);
+
+/* Standalone per-head RMSNorm * ssm_norm over out[T, H*V]. */
+bool chonk_ops_gdp_post_norm(chonk_ops_ctx        *ops,
+                             chonk_metal_cmd       *cmd,
+                             chonk_metal_buf_arg_t  out,
+                             chonk_metal_buf_arg_t  ssm_norm,
+                             uint32_t               T,
+                             uint32_t               H,
+                             uint32_t               D,
+                             uint32_t               V,
+                             uint32_t               R,
+                             float                  rms_eps);
+
+/* Full single-slot fused conv1d+silu + chunk-wise Metal 4 TC GDP prefill
+ * (handles multi-super-block tiling automatically inside workspace_bytes). */
+bool chonk_ops_gdp_fused_prefill_tc(chonk_ops_ctx        *ops,
+                                    chonk_metal_cmd       *cmd,
+                                    chonk_metal_buf_arg_t  q,
+                                    chonk_metal_buf_arg_t  k,
+                                    chonk_metal_buf_arg_t  v,
+                                    chonk_metal_buf_arg_t  conv_state,
+                                    chonk_metal_buf_arg_t  conv_w,
+                                    chonk_metal_buf_arg_t  alpha_raw,
+                                    chonk_metal_buf_arg_t  beta_raw,
+                                    chonk_metal_buf_arg_t  gate_raw,
+                                    chonk_metal_buf_arg_t  ssm_a,
+                                    chonk_metal_buf_arg_t  ssm_dt_b,
+                                    chonk_metal_buf_arg_t  ssm_norm,
+                                    chonk_metal_buf_arg_t  state,
+                                    chonk_metal_buf_arg_t  out,
+                                    chonk_metal_buf_arg_t  workspace,
+                                    size_t                 workspace_bytes,
+                                    uint32_t               T,
+                                    uint32_t               H,
+                                    uint32_t               D,
+                                    uint32_t               V,
+                                    uint32_t               R,
+                                    float                  rms_eps);
 
 /* ------------------------------------------------------------------ */
 /* Step 2 Chunk 2C: Sparse MQA + Lightning Indexer + Q8_0 KV store.    */

@@ -1399,6 +1399,114 @@ int main(void) {
             chonk_buf_free(os1); chonk_buf_free(os2); chonk_buf_free(oo1); chonk_buf_free(oo2);
         }
 
+        /* R6-1: Fused conv1d_silu + chunk-wise Metal 4 TC GDP (BC=16, R=3, M=48):
+         * verify both multi-super-block (T=33) and single-super-block (T=97)
+         * against gdp_conv1d_silu + gdp_step with non-zero initial conv_state & S! */
+        {
+            const uint32_t GH = 4u, GD = 128u, GV = 64u, GR = 3u;
+            const uint32_t GC = GH * (GD + GR * (GD + GV));
+            const uint32_t test_Ts[2] = { 33u, 97u };
+            double worst_cos = 1.0;
+            float worst_do = 0.0f, worst_ds = 0.0f;
+            for (int ti = 0; ti < 2; ti++) {
+                const uint32_t GT = test_Ts[ti];
+                const size_t ws_b = (size_t)GT * (size_t)GC * sizeof(float);
+                chonk_metal_buffer *gq  = chonk_buf_new(ctx, (size_t)GT * GH * GD * sizeof(float));
+                chonk_metal_buffer *gk  = chonk_buf_new(ctx, (size_t)GT * GH * GD * GR * sizeof(float));
+                chonk_metal_buffer *gv  = chonk_buf_new(ctx, (size_t)GT * GH * GV * GR * sizeof(float));
+                chonk_metal_buffer *gcw = chonk_buf_new(ctx, (size_t)GC * 4u * sizeof(float));
+                chonk_metal_buffer *gcs0 = chonk_buf_new(ctx, (size_t)3u * GC * sizeof(float));
+                chonk_metal_buffer *gcs1 = chonk_buf_new(ctx, (size_t)3u * GC * sizeof(float));
+                chonk_metal_buffer *gmx  = chonk_buf_new(ctx, ws_b);
+                chonk_metal_buffer *gws  = chonk_buf_new(ctx, ws_b);
+                chonk_metal_buffer *gal  = chonk_buf_new(ctx, (size_t)GT * GH * sizeof(float));
+                chonk_metal_buffer *gbe  = chonk_buf_new(ctx, (size_t)GT * GH * GR * sizeof(float));
+                chonk_metal_buffer *gga  = chonk_buf_new(ctx, (size_t)GT * GH * GV * sizeof(float));
+                chonk_metal_buffer *gsa  = chonk_buf_new(ctx, (size_t)GH * sizeof(float));
+                chonk_metal_buffer *gdt  = chonk_buf_new(ctx, (size_t)GH * sizeof(float));
+                chonk_metal_buffer *gsn  = chonk_buf_new(ctx, (size_t)GH * GV * sizeof(float));
+                chonk_metal_buffer *gst0 = chonk_buf_new(ctx, (size_t)GH * GV * GD * sizeof(float));
+                chonk_metal_buffer *gst1 = chonk_buf_new(ctx, (size_t)GH * GV * GD * sizeof(float));
+                chonk_metal_buffer *go0  = chonk_buf_new(ctx, (size_t)GT * GH * GV * sizeof(float));
+                chonk_metal_buffer *go1  = chonk_buf_new(ctx, (size_t)GT * GH * GV * sizeof(float));
+                for (size_t i = 0; i < (size_t)GT * GH * GD; i++) ((float *)chonk_buf_ptr(gq))[i] = frand() * 0.4f;
+                for (size_t i = 0; i < (size_t)GT * GH * GD * GR; i++) ((float *)chonk_buf_ptr(gk))[i] = frand() * 0.4f;
+                for (size_t i = 0; i < (size_t)GT * GH * GV * GR; i++) ((float *)chonk_buf_ptr(gv))[i] = frand() * 0.4f;
+                for (size_t i = 0; i < (size_t)GC * 4u; i++) ((float *)chonk_buf_ptr(gcw))[i] = frand() * 0.5f;
+                for (size_t i = 0; i < (size_t)3u * GC; i++) {
+                    float v = frand() * 0.3f;
+                    ((float *)chonk_buf_ptr(gcs0))[i] = v;
+                    ((float *)chonk_buf_ptr(gcs1))[i] = v;
+                }
+                for (size_t i = 0; i < (size_t)GT * GH; i++) ((float *)chonk_buf_ptr(gal))[i] = frand() - 1.0f;
+                for (size_t i = 0; i < (size_t)GT * GH * GR; i++) ((float *)chonk_buf_ptr(gbe))[i] = frand();
+                for (size_t i = 0; i < (size_t)GT * GH * GV; i++) ((float *)chonk_buf_ptr(gga))[i] = frand();
+                for (uint32_t i = 0; i < GH; i++) {
+                    ((float *)chonk_buf_ptr(gsa))[i] = -0.5f - 0.1f * (float)i;
+                    ((float *)chonk_buf_ptr(gdt))[i] = -0.8f;
+                }
+                for (size_t i = 0; i < (size_t)GH * GV; i++) ((float *)chonk_buf_ptr(gsn))[i] = 1.0f + 0.1f * frand();
+                for (size_t i = 0; i < (size_t)GH * GV * GD; i++) {
+                    float v = frand() * 0.1f;
+                    ((float *)chonk_buf_ptr(gst0))[i] = v;
+                    ((float *)chonk_buf_ptr(gst1))[i] = v;
+                }
+                cmd = chonk_metal_cmd_begin(ctx, true);
+                assert(chonk_ops_gdp_conv1d_silu(ops, cmd, arg(gq), arg(gk), arg(gv),
+                                                 arg(gcs0), arg(gcw), arg(gmx), GT, GH, GD, GV, GR));
+                chonk_metal_cmd_barrier(cmd);
+                assert(chonk_ops_gdp_step(ops, cmd, arg(gmx), arg(gal), arg(gbe), arg(gga),
+                                          arg(gsa), arg(gdt), arg(gsn), arg(gst0), arg(go0),
+                                          GT, GH, GD, GV, GR, 1e-5f));
+                assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+                chonk_metal_cmd_free(cmd);
+
+                cmd = chonk_metal_cmd_begin(ctx, true);
+                assert(chonk_ops_gdp_fused_prefill_tc(ops, cmd, arg(gq), arg(gk), arg(gv),
+                                                      arg(gcs1), arg(gcw), arg(gal), arg(gbe), arg(gga),
+                                                      arg(gsa), arg(gdt), arg(gsn), arg(gst1), arg(go1),
+                                                      arg(gws), ws_b, GT, GH, GD, GV, GR, 1e-5f));
+                assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+                chonk_metal_cmd_free(cmd);
+
+                /* conv_state must be bit-exact (memcmp == 0). */
+                assert(memcmp(chonk_buf_ptr(gcs0), chonk_buf_ptr(gcs1), (size_t)3u * GC * sizeof(float)) == 0);
+
+                const float *p0 = (const float *)chonk_buf_ptr(go0);
+                const float *p1 = (const float *)chonk_buf_ptr(go1);
+                double dp = 0.0, n0 = 0.0, n1 = 0.0;
+                float mdo = 0.0f, mds = 0.0f;
+                for (size_t i = 0; i < (size_t)GT * GH * GV; i++) {
+                    float d = fabsf(p0[i] - p1[i]);
+                    if (d > mdo) mdo = d;
+                    dp += (double)p0[i] * p1[i];
+                    n0 += (double)p0[i] * p0[i];
+                    n1 += (double)p1[i] * p1[i];
+                }
+                const float *s0 = (const float *)chonk_buf_ptr(gst0);
+                const float *s1 = (const float *)chonk_buf_ptr(gst1);
+                for (size_t i = 0; i < (size_t)GH * GV * GD; i++) {
+                    float d = fabsf(s0[i] - s1[i]);
+                    if (d > mds) mds = d;
+                }
+                double cosv = dp / sqrt(n0 * n1);
+                if (cosv < worst_cos) worst_cos = cosv;
+                if (mdo > worst_do) worst_do = mdo;
+                if (mds > worst_ds) worst_ds = mds;
+                assert(cosv >= 0.99995);
+                assert(mdo < 5e-3f);
+                assert(mds < 5e-3f);
+
+                chonk_buf_free(gq); chonk_buf_free(gk); chonk_buf_free(gv); chonk_buf_free(gcw);
+                chonk_buf_free(gcs0); chonk_buf_free(gcs1); chonk_buf_free(gmx); chonk_buf_free(gws);
+                chonk_buf_free(gal); chonk_buf_free(gbe); chonk_buf_free(gga);
+                chonk_buf_free(gsa); chonk_buf_free(gdt); chonk_buf_free(gsn);
+                chonk_buf_free(gst0); chonk_buf_free(gst1); chonk_buf_free(go0); chonk_buf_free(go1);
+            }
+            printf("  r6-1  (fused TC GDP T=33/97: conv_state memcmp==0, cos=%.7f, max_do=%.2e, max_ds=%.2e)\n",
+                   worst_cos, worst_do, worst_ds);
+        }
+
         chonk_metal_residency_remove(ctx, slab);
         chonk_metal_residency_commit(ctx);
         chonk_buf_free(slab); chonk_buf_free(sptrs); chonk_buf_free(ptab);

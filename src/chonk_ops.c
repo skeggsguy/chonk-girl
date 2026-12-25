@@ -41,6 +41,8 @@ enum {
     K_GDP_STEP_QUAD,
     K_GDP_STEP_OCT,
     K_GDP_STEP_SNAP,
+    K_GDP_CHUNK_S1,
+    K_GDP_CHUNK_S2,
     K_KV_STORE_Q8,
     K_INDEXER_SCORE,
     K_INDEXER_TOPK,
@@ -101,6 +103,8 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_gdp_step_quad",
     "chonk_ops_gdp_step_oct",
     "chonk_ops_gdp_step_snap",
+    "chonk_ops_gdp_chunk_s1",
+    "chonk_ops_gdp_chunk_s2",
     "chonk_ops_kv_store_q8",
     "chonk_ops_indexer_score",
     "chonk_ops_indexer_topk",
@@ -514,6 +518,129 @@ bool chonk_ops_gdp_step_snap(chonk_ops_ctx       *ops,
     chonk_metal_cmd_barrier(cmd);
     const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
     return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &args, sizeof(args), H, T);
+}
+
+static void gdp_chunk_ws_slices(chonk_metal_buf_arg_t ws,
+                                uint32_t H,
+                                uint32_t n_chunks,
+                                chonk_metal_buf_arg_t out_slices[6]) {
+    const size_t nh = (size_t)n_chunks * (size_t)H;
+    const size_t sz_W  = nh * 48u * 128u * 2u;
+    const size_t sz_U  = nh * 48u * 64u  * 2u;
+    const size_t sz_Ks = nh * 48u * 128u * 2u;
+    const size_t sz_Qn = nh * 16u * 128u * 2u;
+    const size_t sz_M  = nh * 16u * 48u  * 2u;
+    size_t off = 0u;
+    out_slices[0] = ws; out_slices[0].offset += off; off += sz_W;
+    out_slices[1] = ws; out_slices[1].offset += off; off += sz_U;
+    out_slices[2] = ws; out_slices[2].offset += off; off += sz_Ks;
+    out_slices[3] = ws; out_slices[3].offset += off; off += sz_Qn;
+    out_slices[4] = ws; out_slices[4].offset += off; off += sz_M;
+    out_slices[5] = ws; out_slices[5].offset += off;
+}
+
+bool chonk_ops_gdp_chunk_s1(chonk_ops_ctx       *ops,
+                            chonk_metal_cmd      *cmd,
+                            chonk_metal_buf_arg_t q,
+                            chonk_metal_buf_arg_t k,
+                            chonk_metal_buf_arg_t v,
+                            chonk_metal_buf_arg_t conv_state,
+                            chonk_metal_buf_arg_t conv_w,
+                            chonk_metal_buf_arg_t alpha_raw,
+                            chonk_metal_buf_arg_t beta_raw,
+                            chonk_metal_buf_arg_t ssm_a,
+                            chonk_metal_buf_arg_t ssm_dt_b,
+                            chonk_metal_buf_arg_t workspace,
+                            uint32_t T, uint32_t H, uint32_t D,
+                            uint32_t V, uint32_t R,
+                            uint32_t t_base, uint32_t n_chunks) {
+    chonk_metal_buf_arg_t ws[6];
+    gdp_chunk_ws_slices(workspace, H, n_chunks, ws);
+    chonk_args_gdp_chunk_t args = { T, H, D, V, R, t_base, n_chunks, 0u };
+    const chonk_metal_buf_arg_t bufs[15] = {
+        q, k, v, conv_state, conv_w, alpha_raw, beta_raw, ssm_a, ssm_dt_b,
+        ws[0], ws[1], ws[2], ws[3], ws[4], ws[5]
+    };
+    return dispatch(ops, K_GDP_CHUNK_S1, cmd, bufs, 15, &args, sizeof(args),
+                    n_chunks, H);
+}
+
+bool chonk_ops_gdp_chunk_s2(chonk_ops_ctx       *ops,
+                            chonk_metal_cmd      *cmd,
+                            chonk_metal_buf_arg_t workspace,
+                            chonk_metal_buf_arg_t gate_raw,
+                            chonk_metal_buf_arg_t state,
+                            chonk_metal_buf_arg_t out,
+                            chonk_metal_buf_arg_t q,
+                            chonk_metal_buf_arg_t k,
+                            chonk_metal_buf_arg_t v,
+                            chonk_metal_buf_arg_t conv_state,
+                            uint32_t T, uint32_t H, uint32_t D,
+                            uint32_t V, uint32_t R,
+                            uint32_t t_base, uint32_t n_chunks,
+                            uint32_t is_last_sb) {
+    chonk_metal_buf_arg_t ws[6];
+    gdp_chunk_ws_slices(workspace, H, n_chunks, ws);
+    chonk_args_gdp_chunk_t args = { T, H, D, V, R, t_base, n_chunks, is_last_sb };
+    const chonk_metal_buf_arg_t bufs[13] = {
+        ws[0], ws[1], ws[2], ws[3], ws[4], ws[5],
+        gate_raw, state, out, q, k, v, conv_state
+    };
+    return dispatch(ops, K_GDP_CHUNK_S2, cmd, bufs, 13, &args, sizeof(args),
+                    V / 16u, H);
+}
+
+bool chonk_ops_gdp_post_norm(chonk_ops_ctx       *ops,
+                             chonk_metal_cmd      *cmd,
+                             chonk_metal_buf_arg_t out,
+                             chonk_metal_buf_arg_t ssm_norm,
+                             uint32_t T, uint32_t H, uint32_t D,
+                             uint32_t V, uint32_t R, float rms_eps) {
+    chonk_args_gdp_t args = { T, H, D, V, R, rms_eps };
+    const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
+    return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &args, sizeof(args), H, T);
+}
+
+bool chonk_ops_gdp_fused_prefill_tc(chonk_ops_ctx       *ops,
+                                    chonk_metal_cmd      *cmd,
+                                    chonk_metal_buf_arg_t q,
+                                    chonk_metal_buf_arg_t k,
+                                    chonk_metal_buf_arg_t v,
+                                    chonk_metal_buf_arg_t conv_state,
+                                    chonk_metal_buf_arg_t conv_w,
+                                    chonk_metal_buf_arg_t alpha_raw,
+                                    chonk_metal_buf_arg_t beta_raw,
+                                    chonk_metal_buf_arg_t gate_raw,
+                                    chonk_metal_buf_arg_t ssm_a,
+                                    chonk_metal_buf_arg_t ssm_dt_b,
+                                    chonk_metal_buf_arg_t ssm_norm,
+                                    chonk_metal_buf_arg_t state,
+                                    chonk_metal_buf_arg_t out,
+                                    chonk_metal_buf_arg_t workspace,
+                                    size_t                workspace_bytes,
+                                    uint32_t T, uint32_t H, uint32_t D,
+                                    uint32_t V, uint32_t R, float rms_eps) {
+    if (D != 128u || V != 64u || R != 3u || T < 3u) return false;
+    const size_t bytes_per_chunk = (size_t)H * (size_t)CHONK_GDP_CHUNK_BYTES_PER_HEAD;
+    const uint32_t sb_cap = (uint32_t)(workspace_bytes / bytes_per_chunk);
+    if (sb_cap == 0u) return false;
+    for (uint32_t tb = 0u; tb < T; tb += sb_cap * 16u) {
+        const uint32_t rem = T - tb;
+        uint32_t nc = (rem + 15u) / 16u;
+        if (nc > sb_cap) nc = sb_cap;
+        const uint32_t is_last = (tb + nc * 16u >= T) ? 1u : 0u;
+        if (!chonk_ops_gdp_chunk_s1(ops, cmd, q, k, v, conv_state, conv_w,
+                                    alpha_raw, beta_raw, ssm_a, ssm_dt_b,
+                                    workspace, T, H, D, V, R, tb, nc))
+            return false;
+        chonk_metal_cmd_barrier(cmd);
+        if (!chonk_ops_gdp_chunk_s2(ops, cmd, workspace, gate_raw, state, out,
+                                    q, k, v, conv_state,
+                                    T, H, D, V, R, tb, nc, is_last))
+            return false;
+        chonk_metal_cmd_barrier(cmd);
+    }
+    return chonk_ops_gdp_post_norm(ops, cmd, out, ssm_norm, T, H, D, V, R, rms_eps);
 }
 
 /* ------------------------------------------------------------------ */

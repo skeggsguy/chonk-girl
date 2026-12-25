@@ -2170,6 +2170,21 @@ static int forward_chunk_ex(chonk_model_t               *m,
                 const size_t a_row_b  = (size_t)H_gdp * sizeof(float);
                 const size_t b_row_b  = (size_t)H_gdp * R_gdp * sizeof(float);
                 const size_t g_row_b  = (size_t)H_gdp * V_gdp * sizeof(float);
+                const bool tc_dims    = (D_gdp == 128u && V_gdp == 64u && R_gdp == 3u);
+                const size_t bpc      = (size_t)H_gdp * (size_t)CHONK_GDP_CHUNK_BYTES_PER_HEAD;
+
+                /* R6-1: Single-super-block fused conv1d+TC GDP across all eligible
+                 * slots concurrently (Wave 1: S1, Wave 2: S2, Wave 3: post_norm). */
+                bool slot_tc1[CHONK_MAX_SLOTS];
+                bool any_tc1 = false, all_tc1 = true;
+                for (uint32_t b = 0; b < ragged_n_slots; b++) {
+                    uint32_t rc = ragged_row_cnt[b];
+                    uint32_t nc = (rc + 15u) / 16u;
+                    bool ok = tc_dims && rc >= 32u &&
+                              ((size_t)nc * bpc <= (size_t)rc * c_row_b);
+                    slot_tc1[b] = ok;
+                    if (ok) any_tc1 = true; else all_tc1 = false;
+                }
 
                 for (uint32_t b = 0; b < ragged_n_slots; b++) {
                     uint32_t s = ragged_slot_ids[b], r0 = pf_r_off[b], rc = ragged_row_cnt[b];
@@ -2179,24 +2194,73 @@ static int forward_chunk_ex(chonk_model_t               *m,
                     chonk_metal_buf_arg_t mb = m->sc.mixed_buf; mb.offset += (size_t)r0 * c_row_b;
                     chonk_metal_buf_arg_t sc_conv = m->gdp_conv[l->recr_idx];
                     sc_conv.offset += (size_t)s * m->gdp_slot_stride_bytes;
-                    if (!chonk_ops_gdp_conv1d_silu(m->ops, cmd, qb, kb, vb, sc_conv, l->ssm_conv1d.arg,
-                                                   mb, rc, H_gdp, D_gdp, V_gdp, R_gdp))
-                        goto fail;
+                    if (slot_tc1[b]) {
+                        chonk_metal_buf_arg_t ab = m->sc.alpha_buf; ab.offset += (size_t)r0 * a_row_b;
+                        chonk_metal_buf_arg_t bb = m->sc.beta_buf;  bb.offset += (size_t)r0 * b_row_b;
+                        uint32_t nc = (rc + 15u) / 16u;
+                        if (!chonk_ops_gdp_chunk_s1(m->ops, cmd, qb, kb, vb, sc_conv, l->ssm_conv1d.arg,
+                                                    ab, bb, l->ssm_a.arg, l->ssm_dt_b.arg, mb,
+                                                    rc, H_gdp, D_gdp, V_gdp, R_gdp, 0u, nc))
+                            goto fail;
+                    } else {
+                        if (!chonk_ops_gdp_conv1d_silu(m->ops, cmd, qb, kb, vb, sc_conv, l->ssm_conv1d.arg,
+                                                       mb, rc, H_gdp, D_gdp, V_gdp, R_gdp))
+                            goto fail;
+                    }
                 }
                 chonk_metal_cmd_barrier(cmd);
-                for (uint32_t b = 0; b < ragged_n_slots; b++) {
-                    uint32_t s = ragged_slot_ids[b], r0 = pf_r_off[b], rc = ragged_row_cnt[b];
-                    chonk_metal_buf_arg_t mb = m->sc.mixed_buf; mb.offset += (size_t)r0 * c_row_b;
-                    chonk_metal_buf_arg_t ab = m->sc.alpha_buf; ab.offset += (size_t)r0 * a_row_b;
-                    chonk_metal_buf_arg_t bb = m->sc.beta_buf;  bb.offset += (size_t)r0 * b_row_b;
-                    chonk_metal_buf_arg_t gb = m->sc.gate_buf;  gb.offset += (size_t)r0 * g_row_b;
-                    chonk_metal_buf_arg_t ob = m->sc.gdp_out;   ob.offset += (size_t)r0 * g_row_b;
-                    chonk_metal_buf_arg_t sc_st = m->gdp_state[l->recr_idx];
-                    sc_st.offset += (size_t)s * m->gdp_slot_stride_bytes;
-                    if (!chonk_ops_gdp_step(m->ops, cmd, mb, ab, bb, gb,
-                                            l->ssm_a.arg, l->ssm_dt_b.arg, l->ssm_norm.arg,
-                                            sc_st, ob, rc, H_gdp, D_gdp, V_gdp, R_gdp, hp->rms_eps))
-                        goto fail;
+                if (any_tc1) {
+                    for (uint32_t b = 0; b < ragged_n_slots; b++) {
+                        if (!slot_tc1[b]) continue;
+                        uint32_t s = ragged_slot_ids[b], r0 = pf_r_off[b], rc = ragged_row_cnt[b];
+                        chonk_metal_buf_arg_t qb = m->sc.q_buf;     qb.offset += (size_t)r0 * q_row_b;
+                        chonk_metal_buf_arg_t kb = m->sc.k_buf;     kb.offset += (size_t)r0 * k_row_b;
+                        chonk_metal_buf_arg_t vb = m->sc.v_buf;     vb.offset += (size_t)r0 * v_row_b;
+                        chonk_metal_buf_arg_t mb = m->sc.mixed_buf; mb.offset += (size_t)r0 * c_row_b;
+                        chonk_metal_buf_arg_t gb = m->sc.gate_buf;  gb.offset += (size_t)r0 * g_row_b;
+                        chonk_metal_buf_arg_t ob = m->sc.gdp_out;   ob.offset += (size_t)r0 * g_row_b;
+                        chonk_metal_buf_arg_t sc_conv = m->gdp_conv[l->recr_idx];
+                        chonk_metal_buf_arg_t sc_st   = m->gdp_state[l->recr_idx];
+                        sc_conv.offset += (size_t)s * m->gdp_slot_stride_bytes;
+                        sc_st.offset   += (size_t)s * m->gdp_slot_stride_bytes;
+                        uint32_t nc = (rc + 15u) / 16u;
+                        if (!chonk_ops_gdp_chunk_s2(m->ops, cmd, mb, gb, sc_st, ob,
+                                                    qb, kb, vb, sc_conv,
+                                                    rc, H_gdp, D_gdp, V_gdp, R_gdp, 0u, nc, 1u))
+                            goto fail;
+                    }
+                    chonk_metal_cmd_barrier(cmd);
+                    if (all_tc1) {
+                        if (!chonk_ops_gdp_post_norm(m->ops, cmd, m->sc.gdp_out, l->ssm_norm.arg,
+                                                     T, H_gdp, D_gdp, V_gdp, R_gdp, hp->rms_eps))
+                            goto fail;
+                    } else {
+                        for (uint32_t b = 0; b < ragged_n_slots; b++) {
+                            if (!slot_tc1[b]) continue;
+                            uint32_t r0 = pf_r_off[b], rc = ragged_row_cnt[b];
+                            chonk_metal_buf_arg_t ob = m->sc.gdp_out; ob.offset += (size_t)r0 * g_row_b;
+                            if (!chonk_ops_gdp_post_norm(m->ops, cmd, ob, l->ssm_norm.arg,
+                                                         rc, H_gdp, D_gdp, V_gdp, R_gdp, hp->rms_eps))
+                                goto fail;
+                        }
+                    }
+                }
+                if (!all_tc1) {
+                    for (uint32_t b = 0; b < ragged_n_slots; b++) {
+                        if (slot_tc1[b]) continue;
+                        uint32_t s = ragged_slot_ids[b], r0 = pf_r_off[b], rc = ragged_row_cnt[b];
+                        chonk_metal_buf_arg_t mb = m->sc.mixed_buf; mb.offset += (size_t)r0 * c_row_b;
+                        chonk_metal_buf_arg_t ab = m->sc.alpha_buf; ab.offset += (size_t)r0 * a_row_b;
+                        chonk_metal_buf_arg_t bb = m->sc.beta_buf;  bb.offset += (size_t)r0 * b_row_b;
+                        chonk_metal_buf_arg_t gb = m->sc.gate_buf;  gb.offset += (size_t)r0 * g_row_b;
+                        chonk_metal_buf_arg_t ob = m->sc.gdp_out;   ob.offset += (size_t)r0 * g_row_b;
+                        chonk_metal_buf_arg_t sc_st = m->gdp_state[l->recr_idx];
+                        sc_st.offset += (size_t)s * m->gdp_slot_stride_bytes;
+                        if (!chonk_ops_gdp_step(m->ops, cmd, mb, ab, bb, gb,
+                                                l->ssm_a.arg, l->ssm_dt_b.arg, l->ssm_norm.arg,
+                                                sc_st, ob, rc, H_gdp, D_gdp, V_gdp, R_gdp, hp->rms_eps))
+                            goto fail;
+                    }
                 }
             } else if (is_ragged) {
                 if (ragged_row_cnt != NULL && save_gdp_snaps && ragged_total_snaps > 0u) {
@@ -2262,6 +2326,19 @@ static int forward_chunk_ex(chonk_model_t               *m,
                                                  slot_state, m->sc.gdp_out,
                                                  m->mtp.gdp_state_snaps[l->recr_idx],
                                                  T, H_gdp, D_gdp, V_gdp, R_gdp, hp->rms_eps))
+                        goto fail;
+                } else if (T >= 32u && D_gdp == 128u && V_gdp == 64u && R_gdp == 3u) {
+                    const size_t ws_bytes = (size_t)T * (size_t)H_gdp *
+                        (size_t)(D_gdp + R_gdp * (D_gdp + V_gdp)) * sizeof(float);
+                    if (!chonk_ops_gdp_fused_prefill_tc(
+                            m->ops, cmd,
+                            m->sc.q_buf, m->sc.k_buf, m->sc.v_buf,
+                            slot_conv, l->ssm_conv1d.arg,
+                            m->sc.alpha_buf, m->sc.beta_buf, m->sc.gate_buf,
+                            l->ssm_a.arg, l->ssm_dt_b.arg, l->ssm_norm.arg,
+                            slot_state, m->sc.gdp_out,
+                            m->sc.mixed_buf, ws_bytes,
+                            T, H_gdp, D_gdp, V_gdp, R_gdp, hp->rms_eps))
                         goto fail;
                 } else {
                     if (!chonk_ops_gdp_conv1d_silu(m->ops, cmd,
