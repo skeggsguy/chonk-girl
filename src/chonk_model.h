@@ -26,6 +26,7 @@
 #include "chonk_desk.h"
 #include "chonk_gguf.h"
 #include "chonk_kv_pool.h"
+#include "chonk_sampler.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -128,6 +129,17 @@ int chonk_model_slot_mtp_draft(chonk_model_t         *m,
                                int32_t               *out_draft_ids,
                                float                 *out_draft_probs_flat,
                                chonk_model_profile_t *prof);
+int chonk_model_slot_mtp_draft_sparse(chonk_model_t         *m,
+                                      uint32_t               slot,
+                                      int32_t                id_last,
+                                      uint32_t               K,
+                                      float                  temp,
+                                      float                  p_min,
+                                      uint64_t              *rng_state,
+                                      int32_t               *out_draft_ids,
+                                      chonk_sparse_dist_t   *out_draft_sparse,
+                                      float                 *out_draft_probs_flat,
+                                      chonk_model_profile_t *prof);
 int chonk_model_slot_mtp_verify(chonk_model_t         *m,
                                 uint32_t               slot,
                                 int32_t                id_last,
@@ -167,6 +179,21 @@ int chonk_model_mtp_draft_batch(chonk_model_t         *m,
                                 float                 *out_draft_probs_flat,
                                 uint32_t              *out_prob_off,
                                 chonk_model_profile_t *prof);
+int chonk_model_mtp_draft_batch_sparse(chonk_model_t         *m,
+                                       const uint32_t        *slot_ids,
+                                       const int32_t         *id_last,
+                                       const uint32_t        *k_req,
+                                       const float           *temp,
+                                       float                  p_min,
+                                       uint64_t              *rng_states,
+                                       uint32_t               B,
+                                       int32_t               *out_draft_ids,
+                                       uint32_t              *out_n_draft,
+                                       uint8_t               *out_did_step0,
+                                       chonk_sparse_dist_t   *out_draft_sparse,
+                                       float                 *out_draft_probs_flat,
+                                       uint32_t              *out_prob_off,
+                                       chonk_model_profile_t *prof);
 int chonk_model_mtp_verify_batch(chonk_model_t         *m,
                                  const uint32_t        *slot_ids,
                                  const int32_t         *id_last,
@@ -343,6 +370,9 @@ const chonk_hparams_t *chonk_model_hparams(const chonk_model_t *m);
 uint32_t               chonk_model_seq_pos(const chonk_model_t *m);
 const float           *chonk_model_logits_ptr(const chonk_model_t *m);
 int32_t                chonk_model_logit_argmax(const chonk_model_t *m, uint32_t row);
+int                    chonk_model_logit_stats(const chonk_model_t *m,
+                                               uint32_t             row,
+                                               chonk_logit_hint_t  *out_hint);
 int                    chonk_model_desk_stats(const chonk_model_t *m,
                                               chonk_desk_stats_t  *out);
 void                   chonk_model_mem_bytes(const chonk_model_t *m,

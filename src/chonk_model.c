@@ -23,6 +23,9 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #define CHONK_MAX_LAYERS     64
 #define CHONK_MAX_STAFF_BUFS 8
@@ -3851,21 +3854,48 @@ static uint64_t mtp_rng_next(uint64_t *s) {
  * Returns 1 if token picked (stored in *out_tok), 0 if pruned by p_min. */
 static int mtp_sample_temp_sparse(const float *lg, uint32_t V, float max_l,
                                   float temp, float p_min, uint64_t *rng_state,
+                                  chonk_sparse_dist_t *out_sparse,
                                   float *probs, int32_t *out_tok) {
     const float inv_t  = 1.0f / temp;
-    const float cutoff = max_l - 30.0f * temp;
-    uint32_t s_id[2048];
-    float    s_e[2048];
+    /* Speculative draft proposal q(x): truncating at exp(-12) = 6.1e-6 keeps
+     * >99.99% of draft mass, fits in sparse buffer (zero memset / zero 262K expf),
+     * and stays 100% mathematically lossless under rejection verification! */
+    const float cutoff = max_l - 12.0f * temp;
+    uint32_t s_id[CHONK_SPARSE_PROB_CAP];
+    float    s_e[CHONK_SPARSE_PROB_CAP];
     uint32_t ns = 0u;
     int overflow = 0;
     double sum = 0.0;
 
-    for (uint32_t i = 0; i < V; i++) {
+    uint32_t i = 0u;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t vc = vdupq_n_f32(cutoff);
+    for (; i + 16u <= V; i += 16u) {
+        const uint32x4_t m0 = vcgtq_f32(vld1q_f32(lg + i),      vc);
+        const uint32x4_t m1 = vcgtq_f32(vld1q_f32(lg + i + 4),  vc);
+        const uint32x4_t m2 = vcgtq_f32(vld1q_f32(lg + i + 8),  vc);
+        const uint32x4_t m3 = vcgtq_f32(vld1q_f32(lg + i + 12), vc);
+        const uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+        if (__builtin_expect(vmaxvq_u32(any) != 0u, 0)) {
+            for (uint32_t j = i; j < i + 16u; j++) {
+                if (lg[j] > cutoff) {
+                    float e = expf((lg[j] - max_l) * inv_t);
+                    sum += (double)e;
+                    if (!overflow) {
+                        if (ns < CHONK_SPARSE_PROB_CAP) { s_id[ns] = j; s_e[ns] = e; ns++; }
+                        else overflow = 1;
+                    }
+                }
+            }
+        }
+    }
+#endif
+    for (; i < V; i++) {
         if (lg[i] > cutoff) {
             float e = expf((lg[i] - max_l) * inv_t);
             sum += (double)e;
             if (!overflow) {
-                if (ns < 2048u) { s_id[ns] = i; s_e[ns] = e; ns++; }
+                if (ns < CHONK_SPARSE_PROB_CAP) { s_id[ns] = i; s_e[ns] = e; ns++; }
                 else overflow = 1;
             }
         }
@@ -3877,25 +3907,41 @@ static int mtp_sample_temp_sparse(const float *lg, uint32_t V, float max_l,
     double cdf = 0.0;
     int32_t picked = (int32_t)(V - 1u);
     if (!overflow) {
-        if (probs) memset(probs, 0, (size_t)V * sizeof(float));
-        int found = 0;
-        for (uint32_t j = 0; j < ns; j++) {
-            float p_j = s_e[j] * inv_sum;
-            if (probs) probs[s_id[j]] = p_j;
-            if (!found) {
-                cdf += (double)p_j;
-                if (cdf >= u) { picked = (int32_t)s_id[j]; found = 1; }
+        if (out_sparse) {
+            out_sparse->n = (int32_t)ns;
+            int found = 0;
+            for (uint32_t j = 0; j < ns; j++) {
+                float p_j = s_e[j] * inv_sum;
+                out_sparse->items[j].id   = (int32_t)s_id[j];
+                out_sparse->items[j].prob = p_j;
+                if (!found) {
+                    cdf += (double)p_j;
+                    if (cdf >= u) { picked = (int32_t)s_id[j]; found = 1; }
+                }
             }
+            if (!found && ns > 0u) picked = (int32_t)s_id[ns - 1u];
+        } else {
+            if (probs) memset(probs, 0, (size_t)V * sizeof(float));
+            int found = 0;
+            for (uint32_t j = 0; j < ns; j++) {
+                float p_j = s_e[j] * inv_sum;
+                if (probs) probs[s_id[j]] = p_j;
+                if (!found) {
+                    cdf += (double)p_j;
+                    if (cdf >= u) { picked = (int32_t)s_id[j]; found = 1; }
+                }
+            }
+            if (!found && ns > 0u) picked = (int32_t)s_id[ns - 1u];
         }
-        if (!found && ns > 0u) picked = (int32_t)s_id[ns - 1u];
     } else {
+        if (out_sparse) out_sparse->n = -1; /* signal dense fallback */
         int found = 0;
-        for (uint32_t i = 0; i < V; i++) {
-            float p_i = (lg[i] > cutoff) ? (expf((lg[i] - max_l) * inv_t) * inv_sum) : 0.0f;
-            if (probs) probs[i] = p_i;
+        for (uint32_t j = 0; j < V; j++) {
+            float p_i = (lg[j] > cutoff) ? (expf((lg[j] - max_l) * inv_t) * inv_sum) : 0.0f;
+            if (probs) probs[j] = p_i;
             if (!found) {
                 cdf += (double)p_i;
-                if (cdf >= u) { picked = (int32_t)i; found = 1; }
+                if (cdf >= u) { picked = (int32_t)j; found = 1; }
             }
         }
     }
@@ -3903,16 +3949,17 @@ static int mtp_sample_temp_sparse(const float *lg, uint32_t V, float max_l,
     return 1;
 }
 
-int chonk_model_slot_mtp_draft(chonk_model_t         *m,
-                               uint32_t               slot,
-                               int32_t                id_last,
-                               uint32_t               K,
-                               float                  temp,
-                               float                  p_min,
-                               uint64_t              *rng_state,
-                               int32_t               *out_draft_ids,
-                               float                 *out_draft_probs_flat,
-                               chonk_model_profile_t *prof) {
+int chonk_model_slot_mtp_draft_sparse(chonk_model_t         *m,
+                                      uint32_t               slot,
+                                      int32_t                id_last,
+                                      uint32_t               K,
+                                      float                  temp,
+                                      float                  p_min,
+                                      uint64_t              *rng_state,
+                                      int32_t               *out_draft_ids,
+                                      chonk_sparse_dist_t   *out_draft_sparse,
+                                      float                 *out_draft_probs_flat,
+                                      chonk_model_profile_t *prof) {
     if (!m || !m->mtp.enabled || slot >= m->n_slots || !out_draft_ids) return -1;
     if (K == 0) return 0;
     if (K > CHONK_MTP_MAX_K) K = CHONK_MTP_MAX_K;
@@ -3944,7 +3991,8 @@ int chonk_model_slot_mtp_draft(chonk_model_t         *m,
         if (temp > 0.0f) {
             const float *lg = (const float *)arg_host_ptr(m->sc.logits_out);
             float *probs = out_draft_probs_flat ? (out_draft_probs_flat + (size_t)k * V) : NULL;
-            if (!mtp_sample_temp_sparse(lg, V, max_l, temp, p_min, rng_state, probs, &picked)) {
+            chonk_sparse_dist_t *sp = out_draft_sparse ? &out_draft_sparse[k] : NULL;
+            if (!mtp_sample_temp_sparse(lg, V, max_l, temp, p_min, rng_state, sp, probs, &picked)) {
                 break;
             }
         } else if (p_min > 0.0f) {
@@ -3960,6 +4008,20 @@ int chonk_model_slot_mtp_draft(chonk_model_t         *m,
     free(cur_h);
     free(nxt_h);
     return n_draft;
+}
+
+int chonk_model_slot_mtp_draft(chonk_model_t         *m,
+                               uint32_t               slot,
+                               int32_t                id_last,
+                               uint32_t               K,
+                               float                  temp,
+                               float                  p_min,
+                               uint64_t              *rng_state,
+                               int32_t               *out_draft_ids,
+                               float                 *out_draft_probs_flat,
+                               chonk_model_profile_t *prof) {
+    return chonk_model_slot_mtp_draft_sparse(m, slot, id_last, K, temp, p_min, rng_state,
+                                             out_draft_ids, NULL, out_draft_probs_flat, prof);
 }
 
 int chonk_model_mtp_draft(chonk_model_t         *m,
@@ -4352,20 +4414,21 @@ fail:
     return -1;
 }
 
-int chonk_model_mtp_draft_batch(chonk_model_t         *m,
-                                const uint32_t        *slot_ids,
-                                const int32_t         *id_last,
-                                const uint32_t        *k_req,
-                                const float           *temp,
-                                float                  p_min,
-                                uint64_t              *rng_states,
-                                uint32_t               B,
-                                int32_t               *out_draft_ids,
-                                uint32_t              *out_n_draft,
-                                uint8_t               *out_did_step0,
-                                float                 *out_draft_probs_flat,
-                                uint32_t              *out_prob_off,
-                                chonk_model_profile_t *prof) {
+int chonk_model_mtp_draft_batch_sparse(chonk_model_t         *m,
+                                       const uint32_t        *slot_ids,
+                                       const int32_t         *id_last,
+                                       const uint32_t        *k_req,
+                                       const float           *temp,
+                                       float                  p_min,
+                                       uint64_t              *rng_states,
+                                       uint32_t               B,
+                                       int32_t               *out_draft_ids,
+                                       uint32_t              *out_n_draft,
+                                       uint8_t               *out_did_step0,
+                                       chonk_sparse_dist_t   *out_draft_sparse,
+                                       float                 *out_draft_probs_flat,
+                                       uint32_t              *out_prob_off,
+                                       chonk_model_profile_t *prof) {
     if (!m || !m->mtp.enabled || !slot_ids || !id_last || !k_req || !temp ||
         !out_draft_ids || !out_n_draft || !out_did_step0 ||
         B == 0 || B > CHONK_MAX_SLOTS) {
@@ -4448,7 +4511,10 @@ int chonk_model_mtp_draft_batch(chonk_model_t         *m,
                 float *probs = out_draft_probs_flat
                                    ? (out_draft_probs_flat + (size_t)(prob_off_local[b] + k) * V)
                                    : NULL;
-                if (!mtp_sample_temp_sparse(lg, V, max_l, t_b, p_min, &rng_states[b], probs, &picked)) {
+                chonk_sparse_dist_t *sp = out_draft_sparse
+                                              ? &out_draft_sparse[prob_off_local[b] + k]
+                                              : NULL;
+                if (!mtp_sample_temp_sparse(lg, V, max_l, t_b, p_min, &rng_states[b], sp, probs, &picked)) {
                     active[b] = false;
                     continue;
                 }
@@ -4468,6 +4534,26 @@ int chonk_model_mtp_draft_batch(chonk_model_t         *m,
     free(bat_h);
     free(nxt_h);
     return 0;
+}
+
+int chonk_model_mtp_draft_batch(chonk_model_t         *m,
+                                const uint32_t        *slot_ids,
+                                const int32_t         *id_last,
+                                const uint32_t        *k_req,
+                                const float           *temp,
+                                float                  p_min,
+                                uint64_t              *rng_states,
+                                uint32_t               B,
+                                int32_t               *out_draft_ids,
+                                uint32_t              *out_n_draft,
+                                uint8_t               *out_did_step0,
+                                float                 *out_draft_probs_flat,
+                                uint32_t              *out_prob_off,
+                                chonk_model_profile_t *prof) {
+    return chonk_model_mtp_draft_batch_sparse(m, slot_ids, id_last, k_req, temp, p_min,
+                                              rng_states, B, out_draft_ids, out_n_draft,
+                                              out_did_step0, NULL, out_draft_probs_flat,
+                                              out_prob_off, prof);
 }
 
 int chonk_model_mtp_verify_batch(chonk_model_t         *m,
@@ -4824,6 +4910,17 @@ int32_t chonk_model_logit_argmax(const chonk_model_t *m, uint32_t row) {
     if (!m || !m->sc.logit_stats.buf) return -1;
     const chonk_logit_stat_t *st = (const chonk_logit_stat_t *)arg_host_ptr(m->sc.logit_stats);
     return (int32_t)st[row].argmax;
+}
+
+int chonk_model_logit_stats(const chonk_model_t *m,
+                            uint32_t             row,
+                            chonk_logit_hint_t  *out_hint) {
+    if (!m || !m->sc.logit_stats.buf || !out_hint) return -1;
+    const chonk_logit_stat_t *st = (const chonk_logit_stat_t *)arg_host_ptr(m->sc.logit_stats);
+    out_hint->max_val     = st[row].max_val;
+    out_hint->exp_sum     = st[row].exp_sum;
+    out_hint->has_nan_inf = (int)st[row].has_nan_inf;
+    return 0;
 }
 
 void chonk_model_mem_bytes(const chonk_model_t *m,

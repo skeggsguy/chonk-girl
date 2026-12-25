@@ -191,6 +191,64 @@ static void t_262k_latency(void) {
     CHECK(tok0 == 1000 || tok0 == 2000 || tok0 == 3000 || tok0 == 4000, "sparse top_p tok %d", tok0);
     printf("  262144-vocab sample (temp=0.6, top_k=0,  top_p=0.95):  %.3f ms\n", ms0);
     CHECK(ms0 < 2.0, "R6-6 top_k=0 top_p=0.95 latency %.3f ms >= 2.0 ms", ms0);
+
+    /* R6-7: GPU logit_stats-assisted NEON sparse sampling + TempOnly + zero-memset spec_verify_sparse. */
+    double z_gpu = 0.0;
+    for (int i = 0; i < V; i++) {
+        float diff = logits[i] - 18.0f;
+        if (diff > -32.0f) z_gpu += (double)expf(diff);
+    }
+    chonk_logit_hint_t hint = { 18.0f, (float)z_gpu, 0 };
+    chonk_rng_t rng_a = chonk_rng_init(0x12345ULL);
+    chonk_rng_t rng_b = chonk_rng_init(0x12345ULL);
+    int32_t t_nohint = chonk_sampler_sample(logits, V, &p0, NULL, 0, NULL, &rng_a);
+    int32_t t_hint   = chonk_sampler_sample_hint(logits, V, &p0, NULL, 0, NULL, &hint, &rng_b);
+    CHECK(t_nohint == t_hint, "R6-7 hint parity %d vs %d", t_nohint, t_hint);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int rep = 0; rep < 20; rep++) {
+        (void)chonk_sampler_sample_hint(logits, V, &p0, NULL, 0, NULL, &hint, &rng_b);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const double ms_hint = ((double)(t1.tv_sec - t0.tv_sec) * 1e3
+                          + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6) / 20.0;
+    printf("  262144-vocab sample (GPU-hinted top_p=0.95):          %.3f ms\n", ms_hint);
+    CHECK(ms_hint < 0.5, "R6-7 GPU-hinted top_p=0.95 latency %.3f ms >= 0.5 ms", ms_hint);
+
+    /* TempOnly (top_k=0, top_p=1.0, min_p=0.0): must NOT fall back to 262K expf()! */
+    chonk_sampler_params_t p_to = chonk_sampler_params_default();
+    p_to.temp = 0.6f; p_to.top_k = 0; p_to.top_p = 1.0f; p_to.min_p = 0.0f;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int rep = 0; rep < 20; rep++) {
+        (void)chonk_sampler_sample_hint(logits, V, &p_to, NULL, 0, NULL, &hint, &rng_b);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const double ms_to = ((double)(t1.tv_sec - t0.tv_sec) * 1e3
+                        + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6) / 20.0;
+    printf("  262144-vocab sample (GPU-hinted temp=0.6 only):       %.3f ms\n", ms_to);
+    CHECK(ms_to < 0.5, "R6-7 TempOnly latency %.3f ms >= 0.5 ms", ms_to);
+
+    /* Exact bit-for-bit parity between sparse spec_verify and dense spec_verify! */
+    static float d_tgt[V], d_dft[V];
+    memset(d_dft, 0, sizeof(d_dft));
+    chonk_sparse_dist_t sd;
+    sd.n = 4;
+    sd.items[0] = (chonk_sparse_prob_t){ 1000, 0.55f };
+    sd.items[1] = (chonk_sparse_prob_t){ 2000, 0.25f };
+    sd.items[2] = (chonk_sparse_prob_t){ 3000, 0.15f };
+    sd.items[3] = (chonk_sparse_prob_t){ 4000, 0.05f };
+    for (int i = 0; i < sd.n; i++) d_dft[sd.items[i].id] = sd.items[i].prob;
+    CHECK(chonk_sampler_probs(logits, V, &p0, NULL, 0, NULL, d_tgt) == 0, "dense probs");
+    chonk_rng_t r1 = chonk_rng_init(0xBEEFULL), r2 = chonk_rng_init(0xBEEFULL);
+    int sp_mismatch = 0;
+    for (int rep = 0; rep < 200; rep++) {
+        int32_t dtok = sd.items[rep % sd.n].id;
+        int32_t o1 = -1, o2 = -1;
+        int a1 = chonk_sampler_spec_verify(d_tgt, d_dft, V, dtok, &r1, &o1);
+        int a2 = chonk_sampler_spec_verify_sparse(logits, V, &p0, NULL, 0, NULL, &hint,
+                                                  &sd, NULL, dtok, &r2, &o2);
+        if (a1 != a2 || o1 != o2) sp_mismatch++;
+    }
+    CHECK(sp_mismatch == 0, "R6-7 sparse vs dense spec_verify mismatches: %d", sp_mismatch);
 }
 
 int main(void) {

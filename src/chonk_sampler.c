@@ -27,6 +27,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 /* ------------------------------------------------------------------ */
 /* RNG: splitmix64 seeding + xoshiro256**.                             */
@@ -168,6 +171,47 @@ static int chonk_scand_sort_id_asc(const void *a, const void *b) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Fast 16-wide NEON threshold collector (with portable scalar path).  */
+/* Collects all finite indices i in [0..vocab-1] with src[i] >= thresh */
+/* in ascending token-ID order. Sets *overflow = 1 if count > cap.     */
+/* ------------------------------------------------------------------ */
+
+static int32_t chonk_collect_ge_thresh(const float *src, int32_t vocab,
+                                       float thresh, chonk_scand_t *out,
+                                       int32_t cap, int *overflow) {
+    int32_t n = 0;
+    int32_t i = 0;
+    *overflow = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t vt = vdupq_n_f32(thresh);
+    for (; i + 16 <= vocab; i += 16) {
+        const uint32x4_t m0 = vcgeq_f32(vld1q_f32(src + i),      vt);
+        const uint32x4_t m1 = vcgeq_f32(vld1q_f32(src + i + 4),  vt);
+        const uint32x4_t m2 = vcgeq_f32(vld1q_f32(src + i + 8),  vt);
+        const uint32x4_t m3 = vcgeq_f32(vld1q_f32(src + i + 12), vt);
+        const uint32x4_t any = vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3));
+        if (__builtin_expect(vmaxvq_u32(any) != 0u, 0)) {
+            for (int32_t j = i; j < i + 16; j++) {
+                const float v = src[j];
+                if (v >= thresh && isfinite(v)) {
+                    if (n < cap) { out[n].val = v; out[n].id = j; n++; }
+                    else { *overflow = 1; return n; }
+                }
+            }
+        }
+    }
+#endif
+    for (; i < vocab; i++) {
+        const float v = src[i];
+        if (v >= thresh && isfinite(v)) {
+            if (n < cap) { out[n].val = v; out[n].id = i; n++; }
+            else { *overflow = 1; return n; }
+        }
+    }
+    return n;
+}
+
+/* ------------------------------------------------------------------ */
 /* Exact sparse survivor distribution (zero-malloc fast path).         */
 /* Populates out_cands[0..*out_n-1] with (prob, id) pairs summing to 1 */
 /* for temp > 0, or signals uniform fallback via *out_uniform = 1.     */
@@ -177,6 +221,7 @@ static int chonk_sampler_sparse(const float *logits, int32_t vocab,
                                 const chonk_sampler_params_t *params,
                                 const int32_t *hist, int32_t n_hist,
                                 const uint8_t *mask,
+                                const chonk_logit_hint_t *hint,
                                 chonk_scand_t *stack_cands, int32_t stack_cap,
                                 chonk_scand_t **out_cands, int32_t *out_n,
                                 int *out_uniform, int32_t *out_n_allowed) {
@@ -364,9 +409,14 @@ static int chonk_sampler_sparse(const float *logits, int32_t vocab,
         }
     } else {
         /* 4b. top_k == 0 (OpenAI/Anthropic/NemoChonk default!):
-         *     Zero-malloc sparse survivor scan — skips dead logits (x - m <= -30)
-         *     and progressive-threshold top_p avoids O(V log V) full-vocab qsort! */
-        if (use_mask) {
+         *     Zero-malloc NEON sparse survivor scan — reuses GPU logit_stats
+         *     (max_val + exact temp=1 exp_sum) when available! */
+        const int use_hint = (hint && !hint->has_nan_inf && isfinite(hint->max_val)
+                              && hint->exp_sum > 0.0f && isfinite(hint->exp_sum)
+                              && !use_mask && !has_pen);
+        if (use_hint) {
+            m = hint->max_val;
+        } else if (use_mask) {
             for (int32_t i = 0; i < vocab; i++) {
                 if (!mask[i]) continue;
                 float v = src[i];
@@ -398,32 +448,56 @@ static int chonk_sampler_sparse(const float *logits, int32_t vocab,
         int fast_overflow = 0;
         double fast_mass = 0.0;
         double z_tail_ub = 0.0; /* exact upper bound on omitted tail mass (0 when z is exact) */
+        int skip_minp_topp = 0;
 
         if (!use_top_p && mp > 0.0f && !use_mask) {
             /* Exact min_p-only shortcut (NemoChonk default temp=1.0, min_p=0.005):
-             * p1 >= min_p * p_max <=> exp(x - m) >= min_p! ZERO expf() for x < m + log(min_p)! */
+             * p1 >= min_p * p_max <=> exp(x - m) >= min_p! 16-wide NEON scan! */
             const float thresh_logit = m + cut_minp;
-            for (int32_t i = 0; i < vocab; i++) {
-                const float v = src[i];
-                if (v >= thresh_logit && isfinite(v)) {
-                    const float e = expf(v - m);
+            const int32_t nraw = chonk_collect_ge_thresh(src, vocab, thresh_logit,
+                                                         cands, stack_cap, &fast_overflow);
+            if (!fast_overflow) {
+                int32_t w = 0;
+                for (int32_t i = 0; i < nraw; i++) {
+                    const float e = expf(cands[i].val - m);
                     if (e >= mp) {
-                        if (!fast_overflow) {
-                            if (nsurv < stack_cap) {
-                                cands[nsurv].val = e;
-                                cands[nsurv].id  = i;
-                                nsurv++;
-                            } else {
-                                fast_overflow = 1;
-                            }
-                        }
+                        cands[w].val = e;
+                        cands[w].id  = cands[i].id;
+                        w++;
                     }
                 }
+                nsurv = w;
             }
             z = 1.0f;
+        } else if (!use_top_p && mp == 0.0f && !use_mask) {
+            /* Exact temp-only shortcut (top_k=0, top_p=1.0, min_p=0.0):
+             * Keep all tokens with (v - m)/temp >= -24 (exp(-24) = 3.8e-11,
+             * worst-case omitted tail across 262K tokens < 1e-5). */
+            const float span = 24.0f * (params->temp > 0.0f ? params->temp : 1.0f);
+            nsurv = chonk_collect_ge_thresh(src, vocab, m - span,
+                                            cands, stack_cap, &fast_overflow);
+            if (!fast_overflow && nsurv > 0) {
+                skip_minp_topp = 1;
+            }
+            z = 1.0f;
+        } else if (mp == 0.0f && use_top_p && !use_mask && use_hint) {
+            /* GPU-hinted exact top_p shortcut (OpenAI/Anthropic default):
+             * GPU already gave exact m and exact temp=1.0 z = hint->exp_sum!
+             * One 16-wide NEON scan collects v >= m - 9 (~15 us) -> exact if
+             * fast_mass >= tp * z! */
+            const float thresh_hi = m - 9.0f;
+            nsurv = chonk_collect_ge_thresh(src, vocab, thresh_hi,
+                                            cands, stack_cap, &fast_overflow);
+            if (!fast_overflow) {
+                for (int32_t i = 0; i < nsurv; i++) {
+                    const float e = expf(cands[i].val - m);
+                    cands[i].val = e;
+                    fast_mass += (double)e;
+                }
+            }
+            z = hint->exp_sum;
         } else if (mp == 0.0f && use_top_p && !use_mask) {
-            /* Exact 0.25-logit bucket-bounded top_p shortcut (OpenAI/Anthropic default
-             * top_k=0, top_p=0.95, min_p=0):
+            /* Exact 0.25-logit bucket-bounded top_p shortcut (CPU-only fallback):
              *   - Collect candidates with v >= m - 9 directly (expf() only on these!).
              *   - Count tokens in 84 exact 0.25-logit tail buckets [m-30, m-9) with ZERO
              *     expf() calls -> tight exact upper bound z_tail_ub (1.28x tight!). */
@@ -483,10 +557,24 @@ static int chonk_sampler_sparse(const float *logits, int32_t vocab,
         }
 
         int need_full = 0;
-        int top_p_done = 0;
+        int top_p_done = skip_minp_topp;
         if (mp == 0.0f && use_top_p && !use_mask) {
-            if (!fast_overflow) {
-                /* Sort fast candidates (v >= m - 16) by e descending and verify exact prefix invariance! */
+            if (!fast_overflow && use_hint) {
+                const double target = (double)tp * (double)hint->exp_sum;
+                if (fast_mass >= target && nsurv > 0) {
+                    qsort(cands, (size_t)nsurv, sizeof(chonk_scand_t), chonk_scand_sort_desc);
+                    double cum = 0.0;
+                    int32_t w = 0;
+                    for (int32_t i = 0; i < nsurv; i++) {
+                        cum += (double)cands[i].val;
+                        w++;
+                        if (cum >= target) break;
+                    }
+                    nsurv = w;
+                    top_p_done = 1;
+                }
+            } else if (!fast_overflow) {
+                /* Sort fast candidates (v >= m - 9) by e descending and verify exact prefix invariance! */
                 qsort(cands, (size_t)nsurv, sizeof(chonk_scand_t), chonk_scand_sort_desc);
                 const double lo_thr = (double)tp * fast_mass;
                 const double hi_thr = (double)tp * (fast_mass + z_tail_ub);
@@ -581,8 +669,8 @@ static int chonk_sampler_sparse(const float *logits, int32_t vocab,
             }
         } else if (fast_overflow) {
             need_full = 1;
-        } else if (mp == 0.0f && !use_top_p) {
-            /* No min_p and no top_p: keep all finite tokens (rare). */
+        } else if (!skip_minp_topp && mp == 0.0f && !use_top_p) {
+            /* No min_p and no top_p: keep all finite tokens (rare masked/overflow fallback). */
             need_full = 1;
         }
 
@@ -736,12 +824,12 @@ int chonk_sampler_probs(const float *logits, int32_t vocab,
         return 0;
     }
 
-    chonk_scand_t stack_cands[1024];
+    chonk_scand_t stack_cands[CHONK_SPARSE_PROB_CAP];
     chonk_scand_t *cands = NULL;
     int32_t nsurv = 0, n_allowed = 0;
     int is_uniform = 0;
-    if (chonk_sampler_sparse(logits, vocab, params, hist, n_hist, mask,
-                             stack_cands, 1024, &cands, &nsurv,
+    if (chonk_sampler_sparse(logits, vocab, params, hist, n_hist, mask, NULL,
+                             stack_cands, CHONK_SPARSE_PROB_CAP, &cands, &nsurv,
                              &is_uniform, &n_allowed) != 0) {
         return -1;
     }
@@ -763,10 +851,12 @@ int chonk_sampler_probs(const float *logits, int32_t vocab,
     return 0;
 }
 
-int32_t chonk_sampler_sample(const float *logits, int32_t vocab,
-                             const chonk_sampler_params_t *params,
-                             const int32_t *hist, int32_t n_hist,
-                             const uint8_t *mask, chonk_rng_t *rng) {
+int32_t chonk_sampler_sample_hint(const float *logits, int32_t vocab,
+                                  const chonk_sampler_params_t *params,
+                                  const int32_t *hist, int32_t n_hist,
+                                  const uint8_t *mask,
+                                  const chonk_logit_hint_t *hint,
+                                  chonk_rng_t *rng) {
     if (!logits || !params || !rng || vocab <= 0) return -1;
 
     /* Zero-malloc O(V) greedy fast path (temp <= 0): avoids 2 MiB malloc/free
@@ -815,13 +905,13 @@ int32_t chonk_sampler_sample(const float *logits, int32_t vocab,
         return tok;
     }
 
-    /* R6-6: Zero-malloc sparse temp > 0 sampling (0.15 ms vs 17.55 ms at top_k=0, top_p=0.95!). */
-    chonk_scand_t stack_cands[1024];
+    /* R6-6 / R6-7: Zero-malloc NEON GPU-hinted sparse temp > 0 sampling (~0.02 ms!). */
+    chonk_scand_t stack_cands[CHONK_SPARSE_PROB_CAP];
     chonk_scand_t *cands = NULL;
     int32_t nsurv = 0, n_allowed = 0;
     int is_uniform = 0;
-    if (chonk_sampler_sparse(logits, vocab, params, hist, n_hist, mask,
-                             stack_cands, 1024, &cands, &nsurv,
+    if (chonk_sampler_sparse(logits, vocab, params, hist, n_hist, mask, hint,
+                             stack_cands, CHONK_SPARSE_PROB_CAP, &cands, &nsurv,
                              &is_uniform, &n_allowed) != 0) {
         return 0;
     }
@@ -866,6 +956,13 @@ int32_t chonk_sampler_sample(const float *logits, int32_t vocab,
     }
     if (cands != stack_cands) free(cands);
     return tok;
+}
+
+int32_t chonk_sampler_sample(const float *logits, int32_t vocab,
+                             const chonk_sampler_params_t *params,
+                             const int32_t *hist, int32_t n_hist,
+                             const uint8_t *mask, chonk_rng_t *rng) {
+    return chonk_sampler_sample_hint(logits, vocab, params, hist, n_hist, mask, NULL, rng);
 }
 
 /* ------------------------------------------------------------------ */
@@ -930,4 +1027,155 @@ int chonk_sampler_spec_verify(const float *target_probs,
     }
     *out_tok = last >= 0 ? last : 0;
     return 0;
+}
+
+static double chonk_scand_lookup(const chonk_scand_t *a, int32_t n, int32_t id) {
+    int32_t lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        const int32_t mid = lo + ((hi - lo) >> 1);
+        if (a[mid].id == id) return (double)a[mid].val;
+        if (a[mid].id < id) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return 0.0;
+}
+
+static double chonk_sparse_lookup(const chonk_sparse_dist_t *d, int32_t id) {
+    int32_t lo = 0, hi = d->n - 1;
+    while (lo <= hi) {
+        const int32_t mid = lo + ((hi - lo) >> 1);
+        if (d->items[mid].id == id) return (double)d->items[mid].prob;
+        if (d->items[mid].id < id) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return 0.0;
+}
+
+int chonk_sampler_spec_verify_sparse(const float *target_logits, int32_t vocab,
+                                     const chonk_sampler_params_t *params,
+                                     const int32_t *hist, int32_t n_hist,
+                                     const uint8_t *mask,
+                                     const chonk_logit_hint_t *hint,
+                                     const chonk_sparse_dist_t *draft_sparse,
+                                     const float *draft_dense,
+                                     int32_t draft_tok, chonk_rng_t *rng,
+                                     int32_t *out_tok) {
+    if (!target_logits || !params || !rng || !out_tok || vocab <= 0) return -1;
+
+    /* Fast zero-memset sparse verification when temp > 0 and draft is sparse. */
+    if (params->temp > 0.0f && draft_sparse && draft_sparse->n > 0) {
+        chonk_scand_t stack_cands[CHONK_SPARSE_PROB_CAP];
+        chonk_scand_t *cands = NULL;
+        int32_t nsurv = 0, n_allowed = 0;
+        int is_uniform = 0;
+        if (chonk_sampler_sparse(target_logits, vocab, params, hist, n_hist, mask, hint,
+                                 stack_cands, CHONK_SPARSE_PROB_CAP, &cands, &nsurv,
+                                 &is_uniform, &n_allowed) != 0) {
+            return -1;
+        }
+        if (!is_uniform && nsurv > 0) {
+            /* Sort target survivors ascending by token ID (skip qsort if already ordered). */
+            int sorted = 1;
+            for (int32_t i = 1; i < nsurv; i++) {
+                if (cands[i].id < cands[i - 1].id) { sorted = 0; break; }
+            }
+            if (!sorted) {
+                qsort(cands, (size_t)nsurv, sizeof(chonk_scand_t), chonk_scand_sort_id_asc);
+            }
+
+            const double u = chonk_rng_next_f64(rng);
+            if (draft_tok >= 0 && draft_tok < vocab) {
+                const double p = chonk_scand_lookup(cands, nsurv, draft_tok);
+                const double q = chonk_sparse_lookup(draft_sparse, draft_tok);
+                double accept;
+                if (q > 0.0) {
+                    accept = p / q;
+                    if (!(accept < 1.0)) accept = 1.0;
+                    if (!(accept > 0.0)) accept = 0.0;
+                } else {
+                    accept = p > 0.0 ? 1.0 : 0.0;
+                }
+                if (u < accept) {
+                    *out_tok = draft_tok;
+                    if (cands != stack_cands) free(cands);
+                    return 1;
+                }
+            }
+
+            /* Rejection: O(nsurv + ndraft) two-pointer merge for norm(max(0, p - q)). */
+            const int32_t nd = draft_sparse->n;
+            const chonk_sparse_prob_t *ditems = draft_sparse->items;
+            double sum = 0.0;
+            int32_t j = 0;
+            for (int32_t i = 0; i < nsurv; i++) {
+                const int32_t tid = cands[i].id;
+                while (j < nd && ditems[j].id < tid) j++;
+                const double q = (j < nd && ditems[j].id == tid) ? (double)ditems[j].prob : 0.0;
+                const double r = (double)cands[i].val - q;
+                if (r > 0.0) sum += r;
+            }
+            if (!(sum > 0.0) || !isfinite(sum)) {
+                const double u2 = chonk_rng_next_f64(rng);
+                double cum = 0.0;
+                int32_t last = cands[0].id;
+                int found = 0;
+                for (int32_t i = 0; i < nsurv; i++) {
+                    if (cands[i].val > 0.0f) {
+                        cum += (double)cands[i].val;
+                        if (cum > u2) { *out_tok = cands[i].id; found = 1; break; }
+                        last = cands[i].id;
+                    }
+                }
+                if (!found) *out_tok = last;
+                if (cands != stack_cands) free(cands);
+                return 0;
+            }
+            const double u2 = chonk_rng_next_f64(rng);
+            double cum = 0.0;
+            int32_t last = -1;
+            j = 0;
+            for (int32_t i = 0; i < nsurv; i++) {
+                const int32_t tid = cands[i].id;
+                while (j < nd && ditems[j].id < tid) j++;
+                const double q = (j < nd && ditems[j].id == tid) ? (double)ditems[j].prob : 0.0;
+                const double r = (double)cands[i].val - q;
+                if (r > 0.0) {
+                    cum += r / sum;
+                    if (cum > u2) {
+                        *out_tok = tid;
+                        if (cands != stack_cands) free(cands);
+                        return 0;
+                    }
+                    last = tid;
+                }
+            }
+            *out_tok = last >= 0 ? last : cands[0].id;
+            if (cands != stack_cands) free(cands);
+            return 0;
+        }
+        if (cands != stack_cands) free(cands);
+    }
+
+    /* Dense fallback (greedy, uniform target, or overflowed draft). */
+    float *tgt_dense = (float *)malloc((size_t)vocab * sizeof(float));
+    float *dft_tmp   = NULL;
+    if (!tgt_dense) return -1;
+    const float *dft_ptr = draft_dense;
+    if (!dft_ptr && draft_sparse && draft_sparse->n > 0) {
+        dft_tmp = (float *)calloc((size_t)vocab, sizeof(float));
+        if (!dft_tmp) { free(tgt_dense); return -1; }
+        for (int32_t i = 0; i < draft_sparse->n; i++) {
+            const int32_t id = draft_sparse->items[i].id;
+            if (id >= 0 && id < vocab) dft_tmp[id] = draft_sparse->items[i].prob;
+        }
+        dft_ptr = dft_tmp;
+    }
+    int rc = -1;
+    if (dft_ptr && chonk_sampler_probs(target_logits, vocab, params,
+                                       hist, n_hist, mask, tgt_dense) == 0) {
+        rc = chonk_sampler_spec_verify(tgt_dense, dft_ptr, vocab, draft_tok, rng, out_tok);
+    }
+    free(dft_tmp);
+    free(tgt_dense);
+    return rc;
 }

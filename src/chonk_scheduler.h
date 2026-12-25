@@ -151,9 +151,21 @@ typedef struct chonk_sched_backend {
                          float *out_pending_h);
     int  (*attach_mtp_ckpt)(void *ctx, uint32_t slot, const uint32_t *ppages,
                             uint32_t n_pages, const float *pending_h);
-    /* Optional zero-copy unified-memory logits & GPU argmax accessors (R3-7). */
+    /* Optional zero-copy unified-memory logits & GPU argmax/stats accessors (R3-7 / R6-7). */
     const float *(*logits_ptr)(void *ctx);
     int32_t      (*logit_argmax)(void *ctx, uint32_t row);
+    int          (*logit_stats)(void *ctx, uint32_t row, chonk_logit_hint_t *out_hint);
+    int          (*mtp_draft_sparse)(void *ctx, uint32_t slot, int32_t id_last, uint32_t K,
+                                     float temp, float p_min, uint64_t *rng_state,
+                                     int32_t *out_draft_ids, chonk_sparse_dist_t *out_sparse,
+                                     float *out_draft_probs_flat);
+    int          (*mtp_draft_batch_sparse)(void *ctx, const uint32_t *slot_ids,
+                                           const int32_t *id_last, const uint32_t *k_req,
+                                           const float *temp, float p_min, uint64_t *rng_states,
+                                           uint32_t B, int32_t *out_draft_ids,
+                                           uint32_t *out_n_draft, uint8_t *out_did_step0,
+                                           chonk_sparse_dist_t *out_sparse,
+                                           float *out_draft_probs_flat, uint32_t *out_prob_off);
 } chonk_sched_backend_t;
 
 typedef struct chonk_sched_cfg {

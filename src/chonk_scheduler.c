@@ -104,7 +104,8 @@ struct chonk_sched {
 
     /* Scratch buffers for decoding/sampling (reused across steps). */
     float                 *logits_buf;      /* [max(n_slots, MTP_K+1) * vocab] */
-    float                 *draft_probs_buf; /* [MTP_MAX_K * vocab]             */
+    float                 *draft_probs_buf; /* [MTP_MAX_K * vocab] (overflow)  */
+    chonk_sparse_dist_t   *draft_sparse;    /* [MTP_MAX_K] zero-memset sparse  */
     float                 *tgt_probs_buf;   /* [vocab]                         */
     uint8_t               *mask_buf;        /* [vocab]                         */
     void                  *tmp_gdp;         /* [gdp_state_bytes]               */
@@ -269,6 +270,29 @@ static const float *mbe_logits_ptr(void *ctx) {
 }
 static int32_t mbe_logit_argmax(void *ctx, uint32_t row) {
     return chonk_model_logit_argmax((const chonk_model_t *)ctx, row);
+}
+static int mbe_logit_stats(void *ctx, uint32_t row, chonk_logit_hint_t *out_hint) {
+    return chonk_model_logit_stats((const chonk_model_t *)ctx, row, out_hint);
+}
+static int mbe_mtp_draft_sparse(void *ctx, uint32_t slot, int32_t id_last, uint32_t K,
+                                float temp, float p_min, uint64_t *rng_state,
+                                int32_t *out_draft_ids, chonk_sparse_dist_t *out_sparse,
+                                float *out_draft_probs_flat) {
+    return chonk_model_slot_mtp_draft_sparse((chonk_model_t *)ctx, slot, id_last, K, temp, p_min,
+                                             rng_state, out_draft_ids, out_sparse,
+                                             out_draft_probs_flat, NULL);
+}
+static int mbe_mtp_draft_batch_sparse(void *ctx, const uint32_t *slot_ids,
+                                      const int32_t *id_last, const uint32_t *k_req,
+                                      const float *temp, float p_min, uint64_t *rng_states,
+                                      uint32_t B, int32_t *out_draft_ids,
+                                      uint32_t *out_n_draft, uint8_t *out_did_step0,
+                                      chonk_sparse_dist_t *out_sparse,
+                                      float *out_draft_probs_flat, uint32_t *out_prob_off) {
+    return chonk_model_mtp_draft_batch_sparse((chonk_model_t *)ctx, slot_ids, id_last, k_req,
+                                              temp, p_min, rng_states, B, out_draft_ids,
+                                              out_n_draft, out_did_step0, out_sparse,
+                                              out_draft_probs_flat, out_prob_off, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -581,10 +605,11 @@ chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *back
     uint32_t max_rows = s->n_slots > CHONK_MTP_BATCH_MAX_T ? s->n_slots : CHONK_MTP_BATCH_MAX_T;
     s->logits_buf      = (float *)malloc((size_t)max_rows * s->be.vocab_size * sizeof(float));
     s->draft_probs_buf = (float *)malloc((size_t)CHONK_MTP_MAX_K * s->be.vocab_size * sizeof(float));
+    s->draft_sparse    = (chonk_sparse_dist_t *)calloc(CHONK_MTP_MAX_K, sizeof(chonk_sparse_dist_t));
     s->tgt_probs_buf   = (float *)malloc((size_t)s->be.vocab_size * sizeof(float));
     s->mask_buf        = (uint8_t *)malloc((size_t)s->be.vocab_size);
     s->tmp_gdp         = s->be.gdp_state_bytes ? malloc(s->be.gdp_state_bytes) : NULL;
-    if (!s->ckpts || !s->logits_buf || !s->draft_probs_buf ||
+    if (!s->ckpts || !s->logits_buf || !s->draft_probs_buf || !s->draft_sparse ||
         !s->tgt_probs_buf || !s->mask_buf) {
         chonk_sched_destroy(s);
         return NULL;
@@ -642,6 +667,9 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .attach_mtp_ckpt      = mbe_attach_mtp_ckpt,
         .logits_ptr           = mbe_logits_ptr,
         .logit_argmax         = mbe_logit_argmax,
+        .logit_stats          = mbe_logit_stats,
+        .mtp_draft_sparse     = mbe_mtp_draft_sparse,
+        .mtp_draft_batch_sparse = mbe_mtp_draft_batch_sparse,
     };
     return chonk_sched_create_with_backend(&be, cfg);
 }
@@ -664,6 +692,7 @@ void chonk_sched_destroy(chonk_sched_t *s) {
     if (s->ptree) chonk_prefix_tree_destroy(s->ptree);
     free(s->logits_buf);
     free(s->draft_probs_buf);
+    free(s->draft_sparse);
     free(s->tgt_probs_buf);
     free(s->mask_buf);
     free(s->tmp_gdp);
@@ -974,7 +1003,19 @@ static int32_t sample_for_req_row(chonk_sched_t *s, sched_req_item_t *r,
         int32_t gpu_tok = s->be.logit_argmax(s->be.ctx, row);
         if (gpu_tok >= 0) return gpu_tok;
     }
-    return sample_for_req(s, r, logits_base + (size_t)row * s->be.vocab_size);
+    chonk_logit_hint_t hint;
+    const chonk_logit_hint_t *hint_ptr = NULL;
+    if (has_gpu_argmax && s->be.logit_stats &&
+        s->be.logit_stats(s->be.ctx, row, &hint) == 0) {
+        hint_ptr = &hint;
+    }
+    const uint8_t *mask = NULL;
+    if (r->mask_fn && r->mask_fn(r->req_id, s->mask_buf, (int32_t)s->be.vocab_size, r->user)) {
+        mask = s->mask_buf;
+    }
+    return chonk_sampler_sample_hint(logits_base + (size_t)row * s->be.vocab_size,
+                                     (int32_t)s->be.vocab_size,
+                                     &r->sampler, r->hist, r->n_hist, mask, hint_ptr, &r->rng);
 }
 
 static bool emit_sampled_token(chonk_sched_t *s, sched_slot_t *sl, int32_t tok) {
@@ -1130,10 +1171,19 @@ int chonk_sched_step(chonk_sched_t *s) {
             if (k_req >= rem) k_req = (rem > 0) ? (rem - 1u) : 0u;
             int32_t draft[CHONK_MTP_MAX_K];
             int nd = 0;
+            const bool use_sparse_mtp = (s->be.mtp_draft_sparse != NULL);
             if (k_req > 0) {
-                nd = s->be.mtp_draft(s->be.ctx, sl0->slot_id, r->next_input_tok, k_req,
-                                     r->sampler.temp, s->cfg.mtp_p_min, &r->mtp_rng,
-                                     draft, r->sampler.temp > 0.0f ? s->draft_probs_buf : NULL);
+                if (use_sparse_mtp) {
+                    nd = s->be.mtp_draft_sparse(s->be.ctx, sl0->slot_id, r->next_input_tok, k_req,
+                                                r->sampler.temp, s->cfg.mtp_p_min, &r->mtp_rng,
+                                                draft,
+                                                r->sampler.temp > 0.0f ? s->draft_sparse : NULL,
+                                                r->sampler.temp > 0.0f ? s->draft_probs_buf : NULL);
+                } else {
+                    nd = s->be.mtp_draft(s->be.ctx, sl0->slot_id, r->next_input_tok, k_req,
+                                         r->sampler.temp, s->cfg.mtp_p_min, &r->mtp_rng,
+                                         draft, r->sampler.temp > 0.0f ? s->draft_probs_buf : NULL);
+                }
                 if (nd < 0) { finish_slot(s, sl0, CHONK_FINISH_ERROR); return 1; }
             }
             const bool zc_lg = (s->be.logits_ptr != NULL);
@@ -1153,12 +1203,25 @@ int chonk_sched_step(chonk_sched_t *s) {
                     else { bonus = tgt; break; }
                 } else {
                     const float *row_lg = lg_base + (size_t)j * V;
-                    chonk_sampler_probs(row_lg, (int32_t)V, &r->sampler,
-                                        r->hist, r->n_hist, NULL, s->tgt_probs_buf);
                     int32_t corr = 0;
-                    int acc = chonk_sampler_spec_verify(s->tgt_probs_buf,
+                    int acc = 0;
+                    if (use_sparse_mtp) {
+                        chonk_logit_hint_t hint;
+                        const chonk_logit_hint_t *hp =
+                            (zc_lg && s->be.logit_stats &&
+                             s->be.logit_stats(s->be.ctx, (uint32_t)j, &hint) == 0)
+                                ? &hint : NULL;
+                        acc = chonk_sampler_spec_verify_sparse(
+                            row_lg, (int32_t)V, &r->sampler, r->hist, r->n_hist, NULL, hp,
+                            &s->draft_sparse[j], s->draft_probs_buf + (size_t)j * V,
+                            draft[j], &r->rng, &corr);
+                    } else {
+                        chonk_sampler_probs(row_lg, (int32_t)V, &r->sampler,
+                                            r->hist, r->n_hist, NULL, s->tgt_probs_buf);
+                        acc = chonk_sampler_spec_verify(s->tgt_probs_buf,
                                                         s->draft_probs_buf + (size_t)j * V,
                                                         (int32_t)V, draft[j], &r->rng, &corr);
+                    }
                     if (acc == 1) { n_acc++; }
                     else { bonus = corr; break; }
                 }
@@ -1209,11 +1272,20 @@ int chonk_sched_step(chonk_sched_t *s) {
                 if (batch_k_req[b] > 0u && temps[b] > 0.0f) any_temp = true;
             }
 
-            if (s->be.mtp_draft_batch(s->be.ctx, dec_slots, id_last, batch_k_req,
-                                      temps, s->cfg.mtp_p_min, rngs, n_dec,
-                                      drafts_flat, n_draft, did_step0,
-                                      any_temp ? s->draft_probs_buf : NULL,
-                                      prob_off) != 0) {
+            const bool use_sparse_batch = (s->be.mtp_draft_batch_sparse != NULL);
+            int drc = use_sparse_batch
+                ? s->be.mtp_draft_batch_sparse(s->be.ctx, dec_slots, id_last, batch_k_req,
+                                               temps, s->cfg.mtp_p_min, rngs, n_dec,
+                                               drafts_flat, n_draft, did_step0,
+                                               any_temp ? s->draft_sparse : NULL,
+                                               any_temp ? s->draft_probs_buf : NULL,
+                                               prob_off)
+                : s->be.mtp_draft_batch(s->be.ctx, dec_slots, id_last, batch_k_req,
+                                        temps, s->cfg.mtp_p_min, rngs, n_dec,
+                                        drafts_flat, n_draft, did_step0,
+                                        any_temp ? s->draft_probs_buf : NULL,
+                                        prob_off);
+            if (drc != 0) {
                 for (uint32_t b = 0; b < n_dec; b++) {
                     finish_slot(s, &s->slots[dec_slots[b]], CHONK_FINISH_ERROR);
                 }
@@ -1258,14 +1330,29 @@ int chonk_sched_step(chonk_sched_t *s) {
                         if (tgt == dr[j]) { acc_b++; }
                         else { bon_b = tgt; break; }
                     } else {
-                        const float *row_lg = lg_base + (size_t)(row_off[b] + j) * V;
-                        chonk_sampler_probs(row_lg, (int32_t)V, &r->sampler,
-                                            r->hist, r->n_hist, NULL, s->tgt_probs_buf);
+                        const uint32_t row_idx = row_off[b] + j;
+                        const float *row_lg = lg_base + (size_t)row_idx * V;
                         int32_t corr = 0;
-                        int ok = chonk_sampler_spec_verify(
-                            s->tgt_probs_buf,
-                            s->draft_probs_buf + (size_t)(prob_off[b] + j) * V,
-                            (int32_t)V, dr[j], &r->rng, &corr);
+                        int ok = 0;
+                        if (use_sparse_batch) {
+                            chonk_logit_hint_t hint;
+                            const chonk_logit_hint_t *hp =
+                                (zc_lg && s->be.logit_stats &&
+                                 s->be.logit_stats(s->be.ctx, row_idx, &hint) == 0)
+                                    ? &hint : NULL;
+                            ok = chonk_sampler_spec_verify_sparse(
+                                row_lg, (int32_t)V, &r->sampler, r->hist, r->n_hist, NULL, hp,
+                                &s->draft_sparse[prob_off[b] + j],
+                                s->draft_probs_buf + (size_t)(prob_off[b] + j) * V,
+                                dr[j], &r->rng, &corr);
+                        } else {
+                            chonk_sampler_probs(row_lg, (int32_t)V, &r->sampler,
+                                                r->hist, r->n_hist, NULL, s->tgt_probs_buf);
+                            ok = chonk_sampler_spec_verify(
+                                s->tgt_probs_buf,
+                                s->draft_probs_buf + (size_t)(prob_off[b] + j) * V,
+                                (int32_t)V, dr[j], &r->rng, &corr);
+                        }
                         if (ok == 1) { acc_b++; }
                         else { bon_b = corr; break; }
                     }

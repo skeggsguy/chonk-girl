@@ -82,4 +82,48 @@ int chonk_sampler_spec_verify(const float *target_probs,
                               int32_t draft_tok, chonk_rng_t *rng,
                               int32_t *out_tok);
 
+/* Optional GPU-precomputed row stats (from chonk_ops_logits_stats) so CPU
+ * sampling can skip the full-vocab max scan and exact temp=1.0 z sum. */
+typedef struct chonk_logit_hint {
+    float max_val;     /* exact max finite logit across [0..vocab-1] */
+    float exp_sum;     /* exact sum_{v-m > -32} exp(v - m) at temp=1 */
+    int   has_nan_inf; /* non-zero => ignore hint and scan safely    */
+} chonk_logit_hint_t;
+
+/* Compact sorted sparse probability distribution for zero-memset
+ * speculative verification (n > 0 => sorted by id asc; n <= 0 => dense). */
+#define CHONK_SPARSE_PROB_CAP 2048
+
+typedef struct chonk_sparse_prob {
+    int32_t id;
+    float   prob;
+} chonk_sparse_prob_t;
+
+typedef struct chonk_sparse_dist {
+    int32_t             n;
+    chonk_sparse_prob_t items[CHONK_SPARSE_PROB_CAP];
+} chonk_sparse_dist_t;
+
+/* Draw one token with optional GPU logit hint (hint may be NULL). */
+int32_t chonk_sampler_sample_hint(const float *logits, int32_t vocab,
+                                  const chonk_sampler_params_t *params,
+                                  const int32_t *hist, int32_t n_hist,
+                                  const uint8_t *mask,
+                                  const chonk_logit_hint_t *hint,
+                                  chonk_rng_t *rng);
+
+/* Zero-memset exact lossless speculative verification directly against
+ * target logits + sparse draft distribution. Falls back transparently to
+ * dense verification (using draft_dense) if either side overflows
+ * CHONK_SPARSE_PROB_CAP or falls back to uniform. */
+int chonk_sampler_spec_verify_sparse(const float *target_logits, int32_t vocab,
+                                     const chonk_sampler_params_t *params,
+                                     const int32_t *hist, int32_t n_hist,
+                                     const uint8_t *mask,
+                                     const chonk_logit_hint_t *hint,
+                                     const chonk_sparse_dist_t *draft_sparse,
+                                     const float *draft_dense,
+                                     int32_t draft_tok, chonk_rng_t *rng,
+                                     int32_t *out_tok);
+
 #endif /* CHONK_SAMPLER_H */
