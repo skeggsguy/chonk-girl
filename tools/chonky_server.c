@@ -1764,10 +1764,10 @@ static size_t auto_desk_mib(void) {
         return 16384u;
     }
     /* Reserve 16 GiB free + ~14 GiB fixed (5.1G staff + 1.8G MTP + lazy KV + scratch + vision)
-     * -> desk gets remainder, clamped [4096, 28672] MiB (28 GiB on 64 GiB Mac = ~97% hit rate). */
+     * -> desk gets remainder, clamped [4096, 32768] MiB (32 GiB on 64 GiB Mac). */
     int64_t mib = (int64_t)(mem / (1024ULL * 1024ULL)) - 16384 - 14336;
     if (mib < 4096) mib = 4096;
-    if (mib > 28672) mib = 28672;
+    if (mib > 32768) mib = 32768;
     return (size_t)mib;
 }
 

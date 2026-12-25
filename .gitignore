@@ -20,3 +20,4 @@ goldens/*.gguf
 shelf/
 *.log
 opencode.json
+LOOP_STATE.md

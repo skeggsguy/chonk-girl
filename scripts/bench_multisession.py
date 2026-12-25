@@ -187,7 +187,7 @@ def main():
     ap.add_argument("--srv-bin", default="./build/bin/chonky-server")
     ap.add_argument("--model", required=True)
     ap.add_argument("--mtp", required=True)
-    ap.add_argument("--desk-mib", type=int, default=28672)
+    ap.add_argument("--desk-mib", type=int, default=32768)
     ap.add_argument("--only", default="all", help="comma-separated subset or 'all'")
     ap.add_argument("--out-json", default=None)
     args = ap.parse_args()
