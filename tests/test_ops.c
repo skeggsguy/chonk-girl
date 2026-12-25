@@ -1175,6 +1175,35 @@ int main(void) {
         assert(dmqa_pf < 1e-3f);
         chonk_buf_free(bq_p); chonk_buf_free(bo_pf); chonk_buf_free(bo_s1);
 
+        /* R5-5: Flash Tensor Core 16-head BKV=64 MQA prefill (T=37, H=16, D=256, N_KV=131) vs solo T=1 _paged */
+        {
+            const uint32_t HQ_16 = 16u;
+            chonk_metal_buffer *bq16  = chonk_buf_new(ctx, T * HQ_16 * 256u * sizeof(float));
+            chonk_metal_buffer *bo16  = chonk_buf_new(ctx, T * HQ_16 * 256u * sizeof(float));
+            chonk_metal_buffer *bo16r = chonk_buf_new(ctx, T * HQ_16 * 256u * sizeof(float));
+            for (uint32_t i = 0; i < T * HQ_16 * 256u; i++) ((float *)chonk_buf_ptr(bq16))[i] = frand() * 0.5f;
+            cmd = chonk_metal_cmd_begin(ctx, false);
+            assert(chonk_ops_mqa_attn_paged(ops, cmd, arg(bq16), arg(sptrs), arg(ptab), arg(btk), arg(bo16),
+                                            k_off, v_off, POS0, T, N_KV, HQ_16, 256u, TOPK, 1u));
+            assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+            chonk_metal_cmd_free(cmd);
+            for (uint32_t t = 0; t < T; t++) {
+                chonk_metal_buf_arg_t qt = { bq16,  (size_t)t * HQ_16 * 256u * sizeof(float) };
+                chonk_metal_buf_arg_t tt = { btk,   (size_t)t * TOPK * sizeof(int32_t) };
+                chonk_metal_buf_arg_t ot = { bo16r, (size_t)t * HQ_16 * 256u * sizeof(float) };
+                cmd = chonk_metal_cmd_begin(ctx, false);
+                assert(chonk_ops_mqa_attn_paged(ops, cmd, qt, arg(sptrs), arg(ptab), tt, ot,
+                                                k_off, v_off, POS0 + t, 1u, N_KV, HQ_16, 256u, TOPK, 1u));
+                assert(chonk_metal_cmd_commit_sync(cmd, NULL));
+                chonk_metal_cmd_free(cmd);
+            }
+            float dmqa_tc = max_diff((const float *)chonk_buf_ptr(bo16),
+                                     (const float *)chonk_buf_ptr(bo16r), T * HQ_16 * 256u);
+            printf("  r5-5  (Flash TC 16-head BKV=64 MQA prefill T=37 H=16 D=256): max_abs_diff=%.2e\n", dmqa_tc);
+            assert(dmqa_tc < 1e-3f);
+            chonk_buf_free(bq16); chonk_buf_free(bo16); chonk_buf_free(bo16r);
+        }
+
         /* R3-7: GPU logits_stats (R=4, V=65537 including ties + NaN row) vs CPU exact */
         {
             const uint32_t LR = 4u, LV = 65537u;

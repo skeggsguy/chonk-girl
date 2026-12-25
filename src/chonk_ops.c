@@ -59,6 +59,7 @@ enum {
     K_INDEXER_SCORE_PAGED_GEMM,
     K_MQA_ATTN_PAGED,
     K_MQA_ATTN_PAGED_PREFILL,
+    K_MQA_ATTN_PAGED_PREFILL_TC,
     K_GDP_CONV_SLOTS,
     K_GDP_STEP_SLOTS,
     K_GDP_CONV_RAGGED_SNAP,
@@ -118,6 +119,7 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_indexer_score_paged_gemm",
     "chonk_ops_mqa_attn_paged",
     "chonk_ops_mqa_attn_paged_prefill",
+    "chonk_ops_mqa_attn_paged_prefill_tc",
     "chonk_ops_gdp_conv1d_silu_slots",
     "chonk_ops_gdp_step_slots",
     "chonk_ops_gdp_conv1d_silu_ragged_snap",
@@ -864,6 +866,10 @@ bool chonk_ops_mqa_attn_paged(chonk_ops_ctx        *ops,
         1.0f / sqrtf((float)D_kv)
     };
     const chonk_metal_buf_arg_t bufs[5] = { q, slab_ptrs, page_table, topk_ids, out };
+    if (T >= 16u && D_kv == 256u && H_q == 16u) {
+        return dispatch(ops, K_MQA_ATTN_PAGED_PREFILL_TC, cmd, bufs, 5, &args, sizeof(args),
+                        1u, T);
+    }
     if (T >= 16u && D_kv == 256u && (H_q & 7u) == 0u) {
         return dispatch(ops, K_MQA_ATTN_PAGED_PREFILL, cmd, bufs, 5, &args, sizeof(args),
                         H_q / 8u, T);
