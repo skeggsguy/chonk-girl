@@ -50,8 +50,6 @@ Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `
 | **2** | 93.7K tok | **1,175.3 tok/s** | **57.97 tok/s** | **28.98 tok/s** | **67.2 ms** |
 | **4** | 187.5K tok | **1,182.2 tok/s** | **85.85 tok/s** | **21.46 tok/s** | **109.0 ms** |
 
-*(At short/4K context, 4 concurrent sessions reach **108.8 tok/s** greedy, **115.2 tok/s** at NemoChonk default `t=1.0, min_p=0.005`, **102.6 tok/s** at OpenAI `t=0.6, top_p=0.95`, and **1,194.0 tok/s** aggregate prefill (`73.6 ms` `p99 ITL`). A cold 6K prefill arriving mid-decode keeps the active session streaming at **20.54 tok/s** (`121.5 ms` `p99 ITL`) while prefilling at **603.2 tok/s**; `X-Lane: utility` runs alongside an active main session at **42.23 tok/s** main / **461 ms** utility TTFT.)*
-
 ---
 
 ## Quality & Parity Checks vs `llama.cpp`
