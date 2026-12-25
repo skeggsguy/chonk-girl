@@ -86,6 +86,7 @@ typedef struct chonk_sched_backend {
     uint32_t  mtp_h_dim;
     size_t    gdp_state_bytes;
     size_t    kv_page_bytes;
+    size_t    mtp_kv_page_bytes; /* optional: Layer-40 1-layer KV bytes/page */
     chonk_kv_pool_t *(*kv_pool)(void *ctx);
     chonk_kv_pool_t *(*mtp_kv_pool)(void *ctx);
     void (*slot_reset)(void *ctx, uint32_t slot);
@@ -166,6 +167,13 @@ typedef struct chonk_sched_backend {
                                            uint32_t *out_n_draft, uint8_t *out_did_step0,
                                            chonk_sparse_dist_t *out_sparse,
                                            float *out_draft_probs_flat, uint32_t *out_prob_off);
+    /* Optional zero-copy lazy KV & Layer-40 MTP shelf persistence hooks. */
+    int          (*export_kv_pages)(void *ctx, const uint32_t *ppages,
+                                    uint32_t n_pages, void *out_kv);
+    int          (*export_mtp_kv_pages)(void *ctx, const uint32_t *ppages,
+                                        uint32_t n_pages, void *out_kv);
+    int          (*import_mtp_ckpt)(void *ctx, uint32_t slot, uint32_t n_pages,
+                                    const void *kv_buf, const float *pending_h);
 } chonk_sched_backend_t;
 
 typedef struct chonk_sched_cfg {

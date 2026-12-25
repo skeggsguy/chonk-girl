@@ -89,6 +89,13 @@ int chonk_shelf_get(chonk_shelf *shelf, const int32_t *tokens, uint32_t n_tokens
                     void *out_mtp, uint64_t max_mtp,
                     uint32_t *out_n_matched);
 
+/* Zero-I/O metadata lookup: returns CHONK_SHELF_OK and fills the exact byte
+ * sizes of the best matching prefix entry without allocating or reading disk,
+ * or CHONK_SHELF_MISS if no prefix exists. */
+int chonk_shelf_peek(chonk_shelf *shelf, const int32_t *tokens, uint32_t n_tokens,
+                     uint32_t *out_n_matched, uint64_t *out_kv_bytes,
+                     uint64_t *out_mtp_bytes);
+
 /* Snapshot of shelf statistics. */
 int chonk_shelf_stats(chonk_shelf *shelf, chonk_shelf_stats_t *out);
 

@@ -163,6 +163,49 @@ static int mb_import_kv(void *ctx, uint32_t s, uint32_t np, const void *in) {
     return 0;
 }
 
+static uint32_t g_lazy_kv_exports = 0;
+static uint32_t g_mtp_shelf_exports = 0;
+static uint32_t g_mtp_shelf_imports = 0;
+static int mb_export_kv_pages(void *ctx, const uint32_t *ppages, uint32_t np, void *out) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    uint8_t *dst = (uint8_t *)out;
+    for (uint32_t p = 0; p < np; p++) {
+        memset(dst, 0, MOCK_KV_BYTES);
+        memcpy(dst, &m->kv_page_val[ppages[p]], sizeof(uint32_t));
+        dst += MOCK_KV_BYTES;
+    }
+    g_lazy_kv_exports++;
+    return 0;
+}
+static int mb_get_mtp_ckpt(void *ctx, uint32_t s, uint32_t *out_pp, uint32_t max_p,
+                           uint32_t *out_nf, float *out_ph) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    uint32_t nf = m->seq_pos[s] / CHONK_KV_PAGE_TOKENS;
+    if (nf > m->pages_alloc[s]) nf = m->pages_alloc[s];
+    *out_nf = nf;
+    if (out_pp && nf > 0) {
+        if (nf > max_p) return -1;
+        memcpy(out_pp, m->ptab[s], nf * sizeof(uint32_t));
+    }
+    if (out_ph) out_ph[0] = (float)(m->gdp_hash[s] & 0xFFFFu);
+    return 0;
+}
+static int mb_export_mtp_kv_pages(void *ctx, const uint32_t *ppages, uint32_t np, void *out) {
+    (void)ctx;
+    uint8_t *dst = (uint8_t *)out;
+    for (uint32_t p = 0; p < np; p++) {
+        memset(dst, (int)(ppages[p] & 0xFFu), 16u);
+        dst += 16u;
+    }
+    g_mtp_shelf_exports++;
+    return 0;
+}
+static int mb_import_mtp_ckpt(void *ctx, uint32_t s, uint32_t np, const void *kv_buf, const float *ph) {
+    (void)ctx; (void)s; (void)np; (void)kv_buf; (void)ph;
+    g_mtp_shelf_imports++;
+    return 0;
+}
+
 /* Mock MTP hooks: predicts exact deterministic next token on ANY slot! */
 static int mb_mtp_prefill(void *ctx, uint32_t slot, const int32_t *toks, uint32_t n, float *out_lg) {
     return mb_prefill(ctx, slot, toks, n, true, out_lg);
@@ -886,6 +929,119 @@ int main(void) {
         printf("  [PASS] S11: utility lane 1-pass prefill (no 64-tok split) + MAIN L1 ckpt preserved\n");
     }
 
-    printf("test_scheduler: ALL 11 SCENARIOS PASSED\n");
+    /* ---- S12: No mid-prefill checkpoint thrash + lazy KV export + L2 MTP persistence ---- */
+    {
+        char s12_dir[128];
+        snprintf(s12_dir, sizeof(s12_dir), "/tmp/chonk_test_s12_%d", (int)getpid());
+        char rmcmd[160];
+        snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", s12_dir);
+        (void)system(rmcmd);
+        chonk_shelf *sh = chonk_shelf_open(s12_dir, 64u * 1024u * 1024u, 0xCAFEBABEULL, CHONK_SHELF_KV_Q8_0);
+        assert(sh != NULL);
+
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 5u, true);
+        be.mtp_h_dim           = 1u;
+        be.mtp_kv_page_bytes   = 16u;
+        be.mtp_kv_pool         = mb_kv_pool;
+        be.get_mtp_ckpt        = mb_get_mtp_ckpt;
+        be.export_kv_pages     = mb_export_kv_pages;
+        be.export_mtp_kv_pages = mb_export_mtp_kv_pages;
+        be.import_mtp_ckpt     = mb_import_mtp_ckpt;
+
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .prefill_chunk_active = 128u, .prefill_chunk_idle = 128u,
+            .max_ram_ckpts = 2u, .enable_mtp = true, .mtp_k = 2u,
+            .shelf = sh,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        g_lazy_kv_exports = 0; g_mtp_shelf_exports = 0; g_mtp_shelf_imports = 0;
+
+        /* 1) Run peer session A (140 tok -> 1 L1 ckpt at 128). */
+        rec_t ra = {0}, rb = {0}, ra2 = {0};
+        chonk_sched_req_t rq_a = {
+            .prompt_tokens = prompt_a, .n_prompt = 140u, .max_tokens = 4u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &ra,
+        };
+        rq_a.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq_a, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(ra.done);
+
+        /* 2) Run 400-tok multi-chunk session B (4 chunks of 128): must save ONLY 1 ckpt
+         *    at 384 (NOT 3 mid-prefill ckpts!) -> 0 shelf spills and peer A stays in L1! */
+        int32_t long_b[420];
+        for (int i = 0; i < 420; i++) long_b[i] = 5000 + i;
+        chonk_sched_req_t rq_b = {
+            .prompt_tokens = long_b, .n_prompt = 400u, .max_tokens = 4u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &rb,
+        };
+        rq_b.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq_b, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(rb.done);
+        chonk_sched_stats_t st1;
+        chonk_sched_get_stats(sc, &st1);
+        assert(st1.shelf_spills == 0u);
+        assert(g_lazy_kv_exports == 0u); /* zero eager KV copies during L1 save! */
+
+        /* Peer A MUST still hit L1 RAM (not evicted by B's multi-chunk prefill!). */
+        chonk_sched_req_t rq_a2 = {
+            .prompt_tokens = prompt_a, .n_prompt = 150u, .max_tokens = 4u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &ra2,
+        };
+        rq_a2.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq_a2, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(ra2.done && ra2.cache_src == CHONK_CACHE_L1_RAM && ra2.cache_read == 128u);
+
+        /* 3) Clean SIGTERM shelf flush spills lazy KV + Layer-40 MTP blob to L2 shelf. */
+        uint32_t spilled = chonk_sched_flush_shelf(sc);
+        assert(spilled >= 2u && g_lazy_kv_exports >= 2u && g_mtp_shelf_exports >= 2u);
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+
+        /* 4) Reboot fresh scheduler -> follow-up on B hits L2 shelf AND keeps MTP active! */
+        mock_be_t mb2; chonk_sched_backend_t be2;
+        init_mock(&mb2, &be2, 5u, true);
+        be2.mtp_h_dim           = 1u;
+        be2.mtp_kv_page_bytes   = 16u;
+        be2.mtp_kv_pool         = mb_kv_pool;
+        be2.get_mtp_ckpt        = mb_get_mtp_ckpt;
+        be2.export_kv_pages     = mb_export_kv_pages;
+        be2.export_mtp_kv_pages = mb_export_mtp_kv_pages;
+        be2.import_mtp_ckpt     = mb_import_mtp_ckpt;
+        chonk_sched_t *sc2 = chonk_sched_create_with_backend(&be2, &cfg);
+        assert(sc2 != NULL);
+        rec_t rb2 = {0};
+        chonk_sched_req_t rq_b2 = {
+            .prompt_tokens = long_b, .n_prompt = 420u, .max_tokens = 8u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &rb2,
+        };
+        rq_b2.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc2, &rq_b2, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc2) > 0) {}
+        chonk_sched_stats_t st2;
+        chonk_sched_get_stats(sc2, &st2);
+        assert(rb2.done && rb2.cache_src == CHONK_CACHE_L2_SHELF && rb2.cache_read == 384u);
+        assert(g_mtp_shelf_imports == 1u);
+        assert(st2.mtp_rounds > 0u && st2.mtp_accepted > 0u);
+
+        chonk_sched_destroy(sc2);
+        chonk_kv_pool_destroy(mb2.kv_pool);
+        chonk_shelf_close(sh);
+        (void)system(rmcmd);
+        printf("  [PASS] S12: 0 mid-prefill ckpt thrash + lazy KV spill + L2 shelf MTP persistence (rounds=%llu acc=%llu)\n",
+               (unsigned long long)st2.mtp_rounds, (unsigned long long)st2.mtp_accepted);
+    }
+
+    printf("test_scheduler: ALL 12 SCENARIOS PASSED\n");
     return 0;
 }

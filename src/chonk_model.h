@@ -360,10 +360,20 @@ int chonk_model_slot_attach_pages(chonk_model_t *m, uint32_t slot,
 
 /* Pack / unpack `n_pages` of Q8_0 K+V+Indexer pages (n_pages * kv_page_bytes)
  * for L2 external-SSD cold shelf spill & restore. */
-int chonk_model_slot_export_kv(const chonk_model_t *m, uint32_t slot,
-                               uint32_t n_pages, void *out_kv);
-int chonk_model_slot_import_kv(chonk_model_t *m, uint32_t slot,
-                               uint32_t n_pages, const void *kv_buf);
+int    chonk_model_slot_export_kv(const chonk_model_t *m, uint32_t slot,
+                                  uint32_t n_pages, void *out_kv);
+int    chonk_model_export_kv_pages(const chonk_model_t *m,
+                                   const uint32_t *ppages, uint32_t n_pages,
+                                   void *out_kv);
+int    chonk_model_slot_import_kv(chonk_model_t *m, uint32_t slot,
+                                  uint32_t n_pages, const void *kv_buf);
+size_t chonk_model_mtp_kv_page_bytes(const chonk_model_t *m);
+int    chonk_model_export_mtp_kv_pages(const chonk_model_t *m,
+                                       const uint32_t *ppages, uint32_t n_pages,
+                                       void *out_kv);
+int    chonk_model_slot_import_mtp_ckpt(chonk_model_t *m, uint32_t slot,
+                                        uint32_t n_pages, const void *kv_buf,
+                                        const float *pending_h);
 
 /* Accessors. */
 const chonk_hparams_t *chonk_model_hparams(const chonk_model_t *m);

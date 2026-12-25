@@ -538,6 +538,30 @@ miss:
     return rc;
 }
 
+int chonk_shelf_peek(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
+                     uint32_t *out_n_matched, uint64_t *out_kv_bytes,
+                     uint64_t *out_mtp_bytes) {
+    if (!s || (n_tokens && !tokens)) return CHONK_SHELF_EINVAL;
+    pthread_mutex_lock(&s->lock);
+    shelf_entry *best = NULL;
+    uint32_t best_len = 0;
+    for (shelf_entry *e = s->mru; e; e = e->next) {
+        uint32_t m = prefix_len(e->tokens, e->n_tokens, tokens, n_tokens);
+        if (m != e->n_tokens) continue;
+        if (m == n_tokens) { best = e; break; }
+        if (m > best_len) { best = e; best_len = m; }
+    }
+    int rc = CHONK_SHELF_MISS;
+    if (best) {
+        if (out_n_matched) *out_n_matched = best->n_tokens;
+        if (out_kv_bytes)  *out_kv_bytes  = best->kv_bytes;
+        if (out_mtp_bytes) *out_mtp_bytes = best->mtp_bytes;
+        rc = CHONK_SHELF_OK;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return rc;
+}
+
 int chonk_shelf_stats(chonk_shelf *s, chonk_shelf_stats_t *out) {
     if (!s || !out)
         return CHONK_SHELF_EINVAL;

@@ -4814,19 +4814,17 @@ int chonk_model_slot_attach_pages(chonk_model_t *m, uint32_t slot,
     return chonk_model_slot_import_gdp(m, slot, gdp_ckpt);
 }
 
-int chonk_model_slot_export_kv(const chonk_model_t *m, uint32_t slot,
-                               uint32_t n_pages, void *out_kv) {
-    if (!m || slot >= m->n_slots || n_pages > m->slot_pages_alloc[slot] ||
-        (n_pages > 0 && !out_kv)) return -1;
-    const uint32_t *ptab = (const uint32_t *)chonk_buf_ptr(m->kv_page_table_buf) +
-                           (size_t)slot * m->kv_max_pages;
+int chonk_model_export_kv_pages(const chonk_model_t *m,
+                                const uint32_t *ppages, uint32_t n_pages,
+                                void *out_kv) {
+    if (!m || (n_pages > 0 && (!ppages || !out_kv))) return -1;
     const size_t k_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_k_row_bytes;
     const size_t v_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_v_row_bytes;
     const size_t idx_pg = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_idx_row_bytes;
     uint8_t *dst = (uint8_t *)out_kv;
 
     for (uint32_t p = 0; p < n_pages; p++) {
-        uint32_t ppage = ptab[p];
+        uint32_t ppage = ppages[p];
         uint32_t slab  = ppage >> 10;
         uint32_t local = ppage & 1023u;
         if (slab >= CHONK_KV_MAX_SLABS || !m->kv_slabs[slab]) return -1;
@@ -4842,6 +4840,102 @@ int chonk_model_slot_export_kv(const chonk_model_t *m, uint32_t slot,
             dst += idx_pg;
         }
     }
+    return 0;
+}
+
+int chonk_model_slot_export_kv(const chonk_model_t *m, uint32_t slot,
+                               uint32_t n_pages, void *out_kv) {
+    if (!m || slot >= m->n_slots || n_pages > m->slot_pages_alloc[slot] ||
+        (n_pages > 0 && !out_kv)) return -1;
+    const uint32_t *ptab = (const uint32_t *)chonk_buf_ptr(m->kv_page_table_buf) +
+                           (size_t)slot * m->kv_max_pages;
+    return chonk_model_export_kv_pages(m, ptab, n_pages, out_kv);
+}
+
+size_t chonk_model_mtp_kv_page_bytes(const chonk_model_t *m) {
+    if (!m || !m->mtp.enabled) return 0;
+    return (size_t)CHONK_KV_PAGE_TOKENS *
+           ((size_t)m->kv_k_row_bytes + (size_t)m->kv_v_row_bytes + (size_t)m->kv_idx_row_bytes);
+}
+
+int chonk_model_export_mtp_kv_pages(const chonk_model_t *m,
+                                    const uint32_t *ppages, uint32_t n_pages,
+                                    void *out_kv) {
+    if (!m || !m->mtp.enabled || (n_pages > 0 && (!ppages || !out_kv))) return -1;
+    const size_t k_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_k_row_bytes;
+    const size_t v_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_v_row_bytes;
+    const size_t idx_pg = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_idx_row_bytes;
+    uint8_t *dst = (uint8_t *)out_kv;
+
+    for (uint32_t p = 0; p < n_pages; p++) {
+        uint32_t ppage = ppages[p];
+        uint32_t slab  = ppage >> 10;
+        uint32_t local = ppage & 1023u;
+        if (slab >= CHONK_KV_MAX_SLABS || !m->mtp.kv_slabs[slab]) return -1;
+        const uint8_t *lbase = (const uint8_t *)chonk_buf_ptr(m->mtp.kv_slabs[slab]);
+        memcpy(dst, lbase + (size_t)local * k_pg, k_pg);
+        dst += k_pg;
+        memcpy(dst, lbase + (size_t)m->kv_k_bytes_per_layer + (size_t)local * v_pg, v_pg);
+        dst += v_pg;
+        memcpy(dst, lbase + (size_t)(m->kv_k_bytes_per_layer + m->kv_v_bytes_per_layer) +
+                    (size_t)local * idx_pg, idx_pg);
+        dst += idx_pg;
+    }
+    return 0;
+}
+
+int chonk_model_slot_import_mtp_ckpt(chonk_model_t *m, uint32_t slot,
+                                     uint32_t n_pages, const void *kv_buf,
+                                     const float *pending_h) {
+    if (!m || !m->mtp.enabled || slot >= m->n_slots || n_pages > m->kv_max_pages ||
+        !pending_h || (n_pages > 0 && !kv_buf)) {
+        return -1;
+    }
+    /* Release any prior Layer-40 MTP pages on this slot first. */
+    if (m->mtp.kv_pages_alloc[slot] > 0) {
+        const uint32_t *old = (const uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
+                              (size_t)slot * m->kv_max_pages;
+        for (uint32_t p = 0; p < m->mtp.kv_pages_alloc[slot]; p++) {
+            chonk_kv_pool_release(m->mtp.kv_pool, old[p]);
+        }
+        m->mtp.kv_pages_alloc[slot] = 0;
+    }
+    if (n_pages > 0) {
+        uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
+                         (size_t)slot * m->kv_max_pages;
+        if (chonk_kv_pool_alloc_pages(m->mtp.kv_pool, n_pages, ptab) != CHONK_KV_OK) {
+            return -1;
+        }
+        m->mtp.kv_pages_alloc[slot] = n_pages;
+
+        const size_t k_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_k_row_bytes;
+        const size_t v_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_v_row_bytes;
+        const size_t idx_pg = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_idx_row_bytes;
+        const uint8_t *src = (const uint8_t *)kv_buf;
+
+        for (uint32_t p = 0; p < n_pages; p++) {
+            uint32_t ppage = ptab[p];
+            uint32_t slab  = ppage >> 10;
+            uint32_t local = ppage & 1023u;
+            if (slab >= CHONK_KV_MAX_SLABS || !m->mtp.kv_slabs[slab]) {
+                for (uint32_t q = 0; q < n_pages; q++) {
+                    chonk_kv_pool_release(m->mtp.kv_pool, ptab[q]);
+                }
+                m->mtp.kv_pages_alloc[slot] = 0;
+                return -1;
+            }
+            uint8_t *lbase = (uint8_t *)chonk_buf_ptr(m->mtp.kv_slabs[slab]);
+            memcpy(lbase + (size_t)local * k_pg, src, k_pg);
+            src += k_pg;
+            memcpy(lbase + (size_t)m->kv_k_bytes_per_layer + (size_t)local * v_pg, src, v_pg);
+            src += v_pg;
+            memcpy(lbase + (size_t)(m->kv_k_bytes_per_layer + m->kv_v_bytes_per_layer) +
+                   (size_t)local * idx_pg, src, idx_pg);
+            src += idx_pg;
+        }
+    }
+    memcpy(m->mtp.pending_h + (size_t)slot * m->hp.n_embd, pending_h,
+           (size_t)m->hp.n_embd * sizeof(float));
     return 0;
 }
 
