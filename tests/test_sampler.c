@@ -174,6 +174,23 @@ static void t_262k_latency(void) {
     CHECK(tok >= 0 && tok < V, "262k token %d", tok);
     printf("  262144-vocab sample (temp=1.0, top_k=40, min_p=0.005): %.3f ms\n", ms);
     CHECK(ms < 15.0, "262k latency %.3f ms >= 15 ms", ms);
+
+    /* R6-6: Realistic OpenAI/Anthropic default (top_k=0, top_p=0.95, min_p=0.0)
+     * with tail logits up to m - 15 (tests 0.25-logit bucket-bounded fast path: < 2 ms vs 17.55 ms!). */
+    for (int i = 0; i < V; i++) logits[i] = -5.0f + (float)(i % 100) * 0.08f; /* up to +2.92 = m - 15.08 */
+    logits[1000] = 18.0f; logits[2000] = 17.5f; logits[3000] = 16.0f; logits[4000] = 14.0f;
+    logits[5000] = 8.0f; /* m - 10 (inside tail bucket) */
+    chonk_sampler_params_t p0 = chonk_sampler_params_default();
+    p0.temp = 0.6f; p0.top_k = 0; p0.top_p = 0.95f; p0.min_p = 0.0f;
+    (void)chonk_sampler_sample(logits, V, &p0, NULL, 0, NULL, &rng);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const int32_t tok0 = chonk_sampler_sample(logits, V, &p0, NULL, 0, NULL, &rng);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const double ms0 = (double)(t1.tv_sec - t0.tv_sec) * 1e3
+                     + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+    CHECK(tok0 == 1000 || tok0 == 2000 || tok0 == 3000 || tok0 == 4000, "sparse top_p tok %d", tok0);
+    printf("  262144-vocab sample (temp=0.6, top_k=0,  top_p=0.95):  %.3f ms\n", ms0);
+    CHECK(ms0 < 2.0, "R6-6 top_k=0 top_p=0.95 latency %.3f ms >= 2.0 ms", ms0);
 }
 
 int main(void) {

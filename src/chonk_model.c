@@ -3846,6 +3846,63 @@ static uint64_t mtp_rng_next(uint64_t *s) {
     return x * 0x2545F4914F6CDD1DULL;
 }
 
+/* R6-6: Sparse O(V) single-pass temp > 0 draft sampler: only touches the
+ * ~10-500 tokens with (lg[i] - max_l)/temp > -30 instead of 3x 262K dense passes!
+ * Returns 1 if token picked (stored in *out_tok), 0 if pruned by p_min. */
+static int mtp_sample_temp_sparse(const float *lg, uint32_t V, float max_l,
+                                  float temp, float p_min, uint64_t *rng_state,
+                                  float *probs, int32_t *out_tok) {
+    const float inv_t  = 1.0f / temp;
+    const float cutoff = max_l - 30.0f * temp;
+    uint32_t s_id[2048];
+    float    s_e[2048];
+    uint32_t ns = 0u;
+    int overflow = 0;
+    double sum = 0.0;
+
+    for (uint32_t i = 0; i < V; i++) {
+        if (lg[i] > cutoff) {
+            float e = expf((lg[i] - max_l) * inv_t);
+            sum += (double)e;
+            if (!overflow) {
+                if (ns < 2048u) { s_id[ns] = i; s_e[ns] = e; ns++; }
+                else overflow = 1;
+            }
+        }
+    }
+    const float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 0.0f;
+    if (p_min > 0.0f && inv_sum < p_min) return 0;
+
+    const double u = (double)(mtp_rng_next(rng_state) >> 11) * (1.0 / 9007199254740992.0);
+    double cdf = 0.0;
+    int32_t picked = (int32_t)(V - 1u);
+    if (!overflow) {
+        if (probs) memset(probs, 0, (size_t)V * sizeof(float));
+        int found = 0;
+        for (uint32_t j = 0; j < ns; j++) {
+            float p_j = s_e[j] * inv_sum;
+            if (probs) probs[s_id[j]] = p_j;
+            if (!found) {
+                cdf += (double)p_j;
+                if (cdf >= u) { picked = (int32_t)s_id[j]; found = 1; }
+            }
+        }
+        if (!found && ns > 0u) picked = (int32_t)s_id[ns - 1u];
+    } else {
+        int found = 0;
+        for (uint32_t i = 0; i < V; i++) {
+            float p_i = (lg[i] > cutoff) ? (expf((lg[i] - max_l) * inv_t) * inv_sum) : 0.0f;
+            if (probs) probs[i] = p_i;
+            if (!found) {
+                cdf += (double)p_i;
+                if (cdf >= u) { picked = (int32_t)i; found = 1; }
+            }
+        }
+    }
+    *out_tok = picked;
+    return 1;
+}
+
 int chonk_model_slot_mtp_draft(chonk_model_t         *m,
                                uint32_t               slot,
                                int32_t                id_last,
@@ -3886,28 +3943,9 @@ int chonk_model_slot_mtp_draft(chonk_model_t         *m,
         int32_t picked = (int32_t)best;
         if (temp > 0.0f) {
             const float *lg = (const float *)arg_host_ptr(m->sc.logits_out);
-            float inv_t = 1.0f / temp;
             float *probs = out_draft_probs_flat ? (out_draft_probs_flat + (size_t)k * V) : NULL;
-            double sum = 0.0;
-            for (uint32_t i = 0; i < V; i++) {
-                float z = (lg[i] - max_l) * inv_t;
-                float e = (z > -30.0f) ? expf(z) : 0.0f;
-                if (probs) probs[i] = e;
-                sum += (double)e;
-            }
-            float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 0.0f;
-            float top_p = inv_sum; /* exp(0) * inv_sum */
-            if (p_min > 0.0f && top_p < p_min) break;
-            if (probs) {
-                for (uint32_t i = 0; i < V; i++) probs[i] *= inv_sum;
-            }
-            double u = (double)(mtp_rng_next(rng_state) >> 11) * (1.0 / 9007199254740992.0);
-            double cdf = 0.0;
-            picked = (int32_t)(V - 1u);
-            for (uint32_t i = 0; i < V; i++) {
-                float p_i = probs ? probs[i] : (((lg[i] - max_l) * inv_t > -30.0f) ? expf((lg[i] - max_l) * inv_t) * inv_sum : 0.0f);
-                cdf += (double)p_i;
-                if (cdf >= u) { picked = (int32_t)i; break; }
+            if (!mtp_sample_temp_sparse(lg, V, max_l, temp, p_min, rng_state, probs, &picked)) {
+                break;
             }
         } else if (p_min > 0.0f) {
             float top_p = (st[0].exp_sum > 0.0f) ? (1.0f / st[0].exp_sum) : 0.0f;
@@ -4407,30 +4445,12 @@ int chonk_model_mtp_draft_batch(chonk_model_t         *m,
             int32_t picked = (int32_t)best;
             if (t_b > 0.0f) {
                 const float *lg = lg_all + (size_t)a * V;
-                float inv_t = 1.0f / t_b;
                 float *probs = out_draft_probs_flat
                                    ? (out_draft_probs_flat + (size_t)(prob_off_local[b] + k) * V)
                                    : NULL;
-                double sum = 0.0;
-                for (uint32_t i = 0; i < V; i++) {
-                    float z = (lg[i] - max_l) * inv_t;
-                    float e = (z > -30.0f) ? expf(z) : 0.0f;
-                    if (probs) probs[i] = e;
-                    sum += (double)e;
-                }
-                float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 0.0f;
-                float top_p = inv_sum;
-                if (p_min > 0.0f && top_p < p_min) { active[b] = false; continue; }
-                if (probs) {
-                    for (uint32_t i = 0; i < V; i++) probs[i] *= inv_sum;
-                }
-                double u = (double)(mtp_rng_next(&rng_states[b]) >> 11) * (1.0 / 9007199254740992.0);
-                double cdf = 0.0;
-                picked = (int32_t)(V - 1u);
-                for (uint32_t i = 0; i < V; i++) {
-                    float p_i = probs ? probs[i] : (((lg[i] - max_l) * inv_t > -30.0f) ? expf((lg[i] - max_l) * inv_t) * inv_sum : 0.0f);
-                    cdf += (double)p_i;
-                    if (cdf >= u) { picked = (int32_t)i; break; }
+                if (!mtp_sample_temp_sparse(lg, V, max_l, t_b, p_min, &rng_states[b], probs, &picked)) {
+                    active[b] = false;
+                    continue;
                 }
             } else if (p_min > 0.0f) {
                 float top_p = (st_all[a].exp_sum > 0.0f) ? (1.0f / st_all[a].exp_sum) : 0.0f;
