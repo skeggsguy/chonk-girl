@@ -2080,6 +2080,16 @@ static int forward_chunk_ex(chonk_model_t               *m,
                 has_prev_plan = false;
             }
 
+            /* R4-4: Zero-overshoot pre-layer yield! Committing prev all-hit/dense layer(s)
+             * above reveals their true GPU wall time; if budget_ms is already spent, yield
+             * cleanly at layer il BEFORE launching il's SSD fetches & GPU work! */
+            if (budget_ms > 0.0 && out_next_layer && il > cur_layer &&
+                (now_ms() - t_chunk0) >= budget_ms) {
+                if (prof) prof->total_ms += (now_ms() - t_chunk0);
+                *out_next_layer = il;
+                return 1;
+            }
+
             if (prepare_moe_desk_plan(m, il, T, probe, probe_user, prof,
                                       &pre_dplan, &step_miss_layers,
                                       &pre_tp, &pre_io0) != 0) {

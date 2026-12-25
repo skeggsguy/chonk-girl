@@ -1540,7 +1540,7 @@ int chonk_sched_step(chonk_sched_t *s) {
             }
 
             double t_pf0 = sched_now_ms();
-            double budget_ms = (n_dec > 0) ? 50.0 : 0.0;
+            double budget_ms = (n_dec > 0) ? 40.0 : 0.0;
             int prc = s->be.prefill_batch_slice(s->be.ctx, bat_slots, s->pf_tok_buf,
                                                 bat_chunks, bat_n, bat_last, bat_mtp,
                                                 budget_ms, s->logits_buf);
@@ -1651,7 +1651,7 @@ int chonk_sched_step(chonk_sched_t *s) {
         int prc = 0;
         double t_pf0 = sched_now_ms();
         if (can_preempt) {
-            double budget_ms = (n_dec > 0) ? 50.0 : 0.0;
+            double budget_ms = (n_dec > 0) ? 40.0 : 0.0;
             prc = s->be.slot_prefill_slice(s->be.ctx, sl->slot_id,
                                            r->tokens + r->prefill_done, chunk,
                                            is_last, use_mtp_pf, budget_ms,
