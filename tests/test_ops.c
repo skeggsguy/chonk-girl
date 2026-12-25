@@ -494,6 +494,7 @@ static void test_linear_gemv_and_gemm(chonk_metal_ctx *ctx, chonk_ops_ctx *ops) 
     chonk_metal_buffer *b_wf = chonk_buf_new(ctx, N * K * sizeof(float));
     chonk_metal_buffer *b_y1 = chonk_buf_new(ctx, 1 * N * sizeof(float));
     chonk_metal_buffer *b_y4 = chonk_buf_new(ctx, 4 * N * sizeof(float));
+    chonk_metal_buffer *b_y25 = chonk_buf_new(ctx, 25 * N * sizeof(float));
     chonk_metal_buffer *b_yb = chonk_buf_new(ctx, T_big * N * sizeof(float));
 
     float *xp = (float *)chonk_buf_ptr(b_x);
@@ -502,15 +503,18 @@ static void test_linear_gemv_and_gemm(chonk_metal_ctx *ctx, chonk_ops_ctx *ops) 
     for (uint32_t i = 0; i < N * K; i++) wf[i] = frand() * 0.25f;
     quant_q8(wf, (chonk_block_q8_0 *)chonk_buf_ptr(b_wq), N * K);
 
-    /* Q8_0 GEMV: M=1 vs M=4 row 0 Tier-A memcmp==0 */
+    /* Q8_0 GEMV: M=1 vs M=4 row 0 Tier-A memcmp==0; GEMM m32 (T=25) & m64 (T_big) */
     chonk_metal_cmd *cmd = chonk_metal_cmd_begin(ctx, false);
     assert(chonk_ops_linear_q8_0(ops, cmd, arg(b_x), arg(b_wq), arg(b_y1), 1, N, K));
     assert(chonk_ops_linear_q8_0(ops, cmd, arg(b_x), arg(b_wq), arg(b_y4), 4, N, K));
+    assert(chonk_ops_linear_q8_0(ops, cmd, arg(b_x), arg(b_wq), arg(b_y25), 25, N, K));
     assert(chonk_ops_linear_q8_0(ops, cmd, arg(b_x), arg(b_wq), arg(b_yb), T_big, N, K));
     assert(chonk_metal_cmd_commit_sync(cmd, NULL));
     chonk_metal_cmd_free(cmd);
 
     assert(memcmp(chonk_buf_ptr(b_y1), chonk_buf_ptr(b_y4), N * sizeof(float)) == 0);
+    assert(memcmp(chonk_buf_ptr(b_y25), chonk_buf_ptr(b_yb), 25 * N * sizeof(float)) == 0);
+    chonk_buf_free(b_y25);
 
     float *ref = (float *)malloc(T_big * N * sizeof(float));
     const chonk_block_q8_0 *wb = (const chonk_block_q8_0 *)chonk_buf_ptr(b_wq);

@@ -25,6 +25,7 @@ enum {
     K_LINEAR_Q8_0,
     K_LINEAR_Q8_0_BATCH,
     K_LINEAR_Q8_0_GEMM,
+    K_LINEAR_Q8_0_GEMM_M32,
     K_LINEAR_F32,
     K_LINEAR_F32_BATCH,
     K_LINEAR_F32_GEMM,
@@ -83,6 +84,7 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_linear_q8_0",
     "chonk_ops_linear_q8_0_batch",
     "chonk_ops_linear_q8_0_gemm",
+    "chonk_ops_linear_q8_0_gemm_m32",
     "chonk_ops_linear_f32",
     "chonk_ops_linear_f32_batch",
     "chonk_ops_linear_f32_gemm",
@@ -285,8 +287,12 @@ bool chonk_ops_linear_q8_0_act(chonk_ops_ctx       *ops,
         return dispatch(ops, K_LINEAR_Q8_0_BATCH, cmd, bufs, 3, &args,
                         sizeof(args), (N + 7u) / 8u, 1u);
     }
+    if (T <= 32u) {
+        return dispatch(ops, K_LINEAR_Q8_0_GEMM_M32, cmd, bufs, 3, &args,
+                        sizeof(args), (N + 127u) / 128u, 1u);
+    }
     return dispatch(ops, K_LINEAR_Q8_0_GEMM, cmd, bufs, 3, &args,
-                    sizeof(args), (N + 63u) / 64u, (T + 63u) / 64u);
+                    sizeof(args), (N + 127u) / 128u, (T + 63u) / 64u);
 }
 
 bool chonk_ops_linear_q8_0(chonk_ops_ctx       *ops,
@@ -718,7 +724,7 @@ bool chonk_ops_moe_mxfp4_down_gemm(chonk_ops_ctx        *ops,
         grp_start, grp_count, grp_pairs, out_pair_lat
     };
     return dispatch(ops, K_MOE_MXFP4_DOWN_GEMM, cmd, bufs, 8, &args, sizeof(args),
-                    (D_lat + 63u) / 64u, n_active);
+                    (D_lat + 127u) / 128u, n_active);
 }
 
 bool chonk_ops_moe_mxfp4_down_gemm_m32(chonk_ops_ctx        *ops,
@@ -743,7 +749,7 @@ bool chonk_ops_moe_mxfp4_down_gemm_m32(chonk_ops_ctx        *ops,
         grp_start, grp_count, grp_pairs, out_pair_lat
     };
     return dispatch(ops, K_MOE_MXFP4_DOWN_GEMM_M32, cmd, bufs, 8, &args, sizeof(args),
-                    (D_lat + 63u) / 64u, n_active);
+                    (D_lat + 127u) / 128u, n_active);
 }
 
 bool chonk_ops_moe_mxfp4_down_gemm_m16(chonk_ops_ctx        *ops,
@@ -768,7 +774,7 @@ bool chonk_ops_moe_mxfp4_down_gemm_m16(chonk_ops_ctx        *ops,
         grp_start, grp_count, grp_pairs, out_pair_lat
     };
     return dispatch(ops, K_MOE_MXFP4_DOWN_GEMM_M16, cmd, bufs, 8, &args, sizeof(args),
-                    (D_lat + 63u) / 64u, n_active);
+                    (D_lat + 127u) / 128u, n_active);
 }
 
 bool chonk_ops_moe_weighted_reduce(chonk_ops_ctx        *ops,
