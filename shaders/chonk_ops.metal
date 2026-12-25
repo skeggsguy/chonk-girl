@@ -350,6 +350,13 @@ kernel void chonk_ops_hc_init(
 //    array + broadcast scalar for the single reduction.
 // ---------------------------------------------------------------------------
 
+static inline float4 chonk_hc_sum4(float4 s0, float4 s1, float4 s2,
+                                   float w0, float w1, float w2) {
+    float4 acc = float4(w0) * s0;
+    acc = fma(float4(w1), s1, acc);
+    return fma(float4(w2), s2, acc);
+}
+
 kernel void chonk_ops_hc_read_rmsnorm(
         device const float       *streams [[buffer(0)]], // [T, 3, D] fp32
         device const float       *w_read  [[buffer(1)]], // [3] fp32
@@ -363,6 +370,43 @@ kernel void chonk_ops_hc_read_rmsnorm(
     device const float *st   = streams + uint64_t(tgid) * 3u * args.D;
     device float       *orow = out + uint64_t(tgid) * args.D;
     const float w0 = w_read[0], w1 = w_read[1], w2 = w_read[2];
+
+    if (args.D == 3072u) {
+        // R6-4: Single-pass register-resident float4 (6 float4s/thread = 3072):
+        // reads streams ONCE instead of twice (3.30x faster!).
+        float4 vs[6];
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 6u; i++) {
+            const uint d = (i * 128u + tid) * 4u;
+            const float4 s0 = *(device const float4 *)(st + d);
+            const float4 s1 = *(device const float4 *)(st + 3072u + d);
+            const float4 s2 = *(device const float4 *)(st + 6144u + d);
+            const float4 v = chonk_hc_sum4(s0, s1, s2, w0, w1, w2);
+            vs[i] = v;
+            acc = fma(v.x, v.x, acc);
+            acc = fma(v.y, v.y, acc);
+            acc = fma(v.z, v.z, acc);
+            acc = fma(v.w, v.w, acc);
+        }
+        acc = simd_sum(acc);
+        threadgroup float partial[4];
+        if ((tid & 31u) == 0u) partial[sg] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float bcast_inv;
+        if (tid == 0u) {
+            const float tot = partial[0] + partial[1] + partial[2] + partial[3];
+            bcast_inv = 1.0f / sqrt(tot / 3072.0f + args.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv = bcast_inv;
+        #pragma unroll
+        for (uint i = 0u; i < 6u; i++) {
+            const uint d = (i * 128u + tid) * 4u;
+            *(device float4 *)(orow + d) = (vs[i] * inv) * (*(device const float4 *)(norm_w + d));
+        }
+        return;
+    }
 
     float acc = 0.0f;
     for (uint d = tid; d < args.D; d += 128u) {
@@ -391,11 +435,98 @@ kernel void chonk_ops_hc_read_rmsnorm(
     }
 }
 
+// 5b) chonk_ops_hc_read_rmsnorm_dual — R6-4 Single-read dual-output HC read +
+//     RMSNorm: reads streams [T, 3, D] ONCE and emits both out0 (attn_norm)
+//     and out1 (ffn_pre_exp_norm) (5.29x faster on D=3072, memcmp==0 vs single!).
+kernel void chonk_ops_hc_read_rmsnorm_dual(
+        device const float       *streams [[buffer(0)]], // [T, 3, D] fp32
+        device const float       *w_read0 [[buffer(1)]], // [3] fp32
+        device const float       *norm_w0 [[buffer(2)]], // [D] fp32
+        device float             *out0    [[buffer(3)]], // [T, D] fp32
+        device const float       *w_read1 [[buffer(4)]], // [3] fp32
+        device const float       *norm_w1 [[buffer(5)]], // [D] fp32
+        device float             *out1    [[buffer(6)]], // [T, D] fp32
+        constant chonk_args_norm &args    [[buffer(7)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]) {
+    if (tgid >= args.T) return;
+    device const float *st = streams + uint64_t(tgid) * 3u * args.D;
+    device float *o0 = out0 + uint64_t(tgid) * args.D;
+    device float *o1 = out1 + uint64_t(tgid) * args.D;
+    const float a0 = w_read0[0], a1 = w_read0[1], a2 = w_read0[2];
+    const float b0 = w_read1[0], b1 = w_read1[1], b2 = w_read1[2];
+
+    if (args.D == 3072u) {
+        float4 va[6], vb[6];
+        float acc0 = 0.0f, acc1 = 0.0f;
+        #pragma unroll
+        for (uint i = 0u; i < 6u; i++) {
+            const uint d = (i * 128u + tid) * 4u;
+            const float4 s0 = *(device const float4 *)(st + d);
+            const float4 s1 = *(device const float4 *)(st + 3072u + d);
+            const float4 s2 = *(device const float4 *)(st + 6144u + d);
+            const float4 u0 = chonk_hc_sum4(s0, s1, s2, a0, a1, a2);
+            const float4 u1 = chonk_hc_sum4(s0, s1, s2, b0, b1, b2);
+            va[i] = u0;
+            vb[i] = u1;
+            acc0 = fma(u0.x, u0.x, acc0); acc0 = fma(u0.y, u0.y, acc0);
+            acc0 = fma(u0.z, u0.z, acc0); acc0 = fma(u0.w, u0.w, acc0);
+            acc1 = fma(u1.x, u1.x, acc1); acc1 = fma(u1.y, u1.y, acc1);
+            acc1 = fma(u1.z, u1.z, acc1); acc1 = fma(u1.w, u1.w, acc1);
+        }
+        acc0 = simd_sum(acc0);
+        acc1 = simd_sum(acc1);
+        threadgroup float p0[4], p1[4];
+        if ((tid & 31u) == 0u) { p0[sg] = acc0; p1[sg] = acc1; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float inv0, inv1;
+        if (tid == 0u) {
+            inv0 = 1.0f / sqrt((p0[0] + p0[1] + p0[2] + p0[3]) / 3072.0f + args.eps);
+            inv1 = 1.0f / sqrt((p1[0] + p1[1] + p1[2] + p1[3]) / 3072.0f + args.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float i0 = inv0, i1 = inv1;
+        #pragma unroll
+        for (uint i = 0u; i < 6u; i++) {
+            const uint d = (i * 128u + tid) * 4u;
+            *(device float4 *)(o0 + d) = (va[i] * i0) * (*(device const float4 *)(norm_w0 + d));
+            *(device float4 *)(o1 + d) = (vb[i] * i1) * (*(device const float4 *)(norm_w1 + d));
+        }
+        return;
+    }
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint d = tid; d < args.D; d += 128u) {
+        const float s0 = st[d], s1 = st[args.D + d], s2 = st[2u * args.D + d];
+        const float u0 = chonk_hc_sum(s0, s1, s2, a0, a1, a2);
+        const float u1 = chonk_hc_sum(s0, s1, s2, b0, b1, b2);
+        acc0 = fma(u0, u0, acc0);
+        acc1 = fma(u1, u1, acc1);
+    }
+    acc0 = simd_sum(acc0);
+    acc1 = simd_sum(acc1);
+    threadgroup float p0[4], p1[4];
+    if ((tid & 31u) == 0u) { p0[sg] = acc0; p1[sg] = acc1; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float inv0, inv1;
+    if (tid == 0u) {
+        inv0 = 1.0f / sqrt((p0[0] + p0[1] + p0[2] + p0[3]) / float(args.D) + args.eps);
+        inv1 = 1.0f / sqrt((p1[0] + p1[1] + p1[2] + p1[3]) / float(args.D) + args.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float i0 = inv0, i1 = inv1;
+    for (uint d = tid; d < args.D; d += 128u) {
+        const float s0 = st[d], s1 = st[args.D + d], s2 = st[2u * args.D + d];
+        o0[d] = chonk_hc_sum(s0, s1, s2, a0, a1, a2) * i0 * norm_w0[d];
+        o1[d] = chonk_hc_sum(s0, s1, s2, b0, b1, b2) * i1 * norm_w1[d];
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6) chonk_ops_hc_write_mix — in-place per (t, d):
 //    new[i] = sum_j mix[i*3+j]*s[j] + w_write[i]*upd[t, d].
-//    All three old stream values are read into registers before any is
-//    written, so the in-place update is race-free. Grid (ceil(T*D/128), 1, 1).
+//    R6-4: 2D float4 coalesced path when args._pad0 != 0 (D % 4 == 0, 1.72x).
 // ---------------------------------------------------------------------------
 
 kernel void chonk_ops_hc_write_mix(
@@ -404,7 +535,34 @@ kernel void chonk_ops_hc_write_mix(
         device const float   *w_write [[buffer(2)]], // [3]
         device const float   *upd     [[buffer(3)]], // [T, D]
         constant chonk_args_td &args  [[buffer(4)]],
-        uint gid [[thread_position_in_grid]]) {
+        uint2 gid2 [[thread_position_in_grid]]) {
+    if (args._pad0 != 0u) {
+        const uint d = gid2.x * 4u, t = gid2.y;
+        if (d >= args.D || t >= args.T) return;
+        const uint64_t base = uint64_t(t) * 3u * args.D + d;
+        const uint64_t uoff = uint64_t(t) * args.D + d;
+        const float4 s0 = *(device const float4 *)(streams + base);
+        const float4 s1 = *(device const float4 *)(streams + base + args.D);
+        const float4 s2 = *(device const float4 *)(streams + base + 2u * args.D);
+        const float4 u  = *(device const float4 *)(upd + uoff);
+        float4 n0 = float4(mix[0]) * s0;
+        n0 = fma(float4(mix[1]), s1, n0);
+        n0 = fma(float4(mix[2]), s2, n0);
+        n0 = fma(float4(w_write[0]), u, n0);
+        float4 n1 = float4(mix[3]) * s0;
+        n1 = fma(float4(mix[4]), s1, n1);
+        n1 = fma(float4(mix[5]), s2, n1);
+        n1 = fma(float4(w_write[1]), u, n1);
+        float4 n2 = float4(mix[6]) * s0;
+        n2 = fma(float4(mix[7]), s1, n2);
+        n2 = fma(float4(mix[8]), s2, n2);
+        n2 = fma(float4(w_write[2]), u, n2);
+        *(device float4 *)(streams + base)                 = n0;
+        *(device float4 *)(streams + base + args.D)        = n1;
+        *(device float4 *)(streams + base + 2u * args.D)   = n2;
+        return;
+    }
+    const uint gid = gid2.x;
     if (gid >= args.T * args.D) return;
     const uint t    = gid / args.D;
     const uint d    = gid % args.D;
@@ -437,7 +595,7 @@ kernel void chonk_ops_hc_write_mix(
 
 // ---------------------------------------------------------------------------
 // 6b) chonk_ops_add_hc_write_mix — fused upd = a + b + hc_write_mix.
-//     Eliminates separate add kernel & DRAM round-trip on all 28 MoE layers.
+//     R6-4: 2D float4 coalesced path when args._pad0 != 0 (D % 4 == 0, 1.72x).
 // ---------------------------------------------------------------------------
 
 kernel void chonk_ops_add_hc_write_mix(
@@ -447,7 +605,34 @@ kernel void chonk_ops_add_hc_write_mix(
         device const float  *a       [[buffer(3)]], // [T, D]
         device const float  *b       [[buffer(4)]], // [T, D]
         constant chonk_args_td &args [[buffer(5)]],
-        uint gid [[thread_position_in_grid]]) {
+        uint2 gid2 [[thread_position_in_grid]]) {
+    if (args._pad0 != 0u) {
+        const uint d = gid2.x * 4u, t = gid2.y;
+        if (d >= args.D || t >= args.T) return;
+        const uint64_t base = uint64_t(t) * 3u * args.D + d;
+        const uint64_t uoff = uint64_t(t) * args.D + d;
+        const float4 s0 = *(device const float4 *)(streams + base);
+        const float4 s1 = *(device const float4 *)(streams + base + args.D);
+        const float4 s2 = *(device const float4 *)(streams + base + 2u * args.D);
+        const float4 u  = *(device const float4 *)(a + uoff) + *(device const float4 *)(b + uoff);
+        float4 n0 = float4(mix[0]) * s0;
+        n0 = fma(float4(mix[1]), s1, n0);
+        n0 = fma(float4(mix[2]), s2, n0);
+        n0 = fma(float4(w_write[0]), u, n0);
+        float4 n1 = float4(mix[3]) * s0;
+        n1 = fma(float4(mix[4]), s1, n1);
+        n1 = fma(float4(mix[5]), s2, n1);
+        n1 = fma(float4(w_write[1]), u, n1);
+        float4 n2 = float4(mix[6]) * s0;
+        n2 = fma(float4(mix[7]), s1, n2);
+        n2 = fma(float4(mix[8]), s2, n2);
+        n2 = fma(float4(w_write[2]), u, n2);
+        *(device float4 *)(streams + base)                 = n0;
+        *(device float4 *)(streams + base + args.D)        = n1;
+        *(device float4 *)(streams + base + 2u * args.D)   = n2;
+        return;
+    }
+    const uint gid = gid2.x;
     const uint total = args.T * args.D;
     if (gid >= total) return;
     const uint t = gid / args.D;
@@ -596,7 +781,7 @@ kernel void chonk_ops_linear_q8_0_batch(
 //     BM=64 for T>32, BM=32 for 9<=T<=32. Grid (ceil(N/128), ceil(T/BM), 1).
 // ---------------------------------------------------------------------------
 
-#define DEF_CHONK_LINEAR_Q8_0_GEMM(NAME, BM_VAL) \
+#define DEF_CHONK_LINEAR_Q8_0_GEMM(NAME, BM_VAL, WITH_RELU) \
 kernel void NAME( \
         device const float         *x    [[buffer(0)]], \
         device const uint8_t       *W    [[buffer(1)]], \
@@ -665,7 +850,7 @@ kernel void NAME( \
         else         mm.run(tA, tB, cT); \
         if (b + 1u < nblk) threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
-    if (args.relu_clamp > 0.0f) { \
+    if (WITH_RELU) { \
         const float lim = args.relu_clamp; \
         for (uint16_t i = 0; i < cT.get_capacity(); i++) { \
             if (cT.is_valid_element(i)) { \
@@ -681,8 +866,10 @@ kernel void NAME( \
     cT.store(tY); \
 }
 
-DEF_CHONK_LINEAR_Q8_0_GEMM(chonk_ops_linear_q8_0_gemm,     64u)
-DEF_CHONK_LINEAR_Q8_0_GEMM(chonk_ops_linear_q8_0_gemm_m32, 32u)
+DEF_CHONK_LINEAR_Q8_0_GEMM(chonk_ops_linear_q8_0_gemm,          64u, false)
+DEF_CHONK_LINEAR_Q8_0_GEMM(chonk_ops_linear_q8_0_gemm_m32,      32u, false)
+DEF_CHONK_LINEAR_Q8_0_GEMM(chonk_ops_linear_q8_0_gemm_relu,     64u, true)
+DEF_CHONK_LINEAR_Q8_0_GEMM(chonk_ops_linear_q8_0_gemm_m32_relu, 32u, true)
 
 // ---------------------------------------------------------------------------
 // 8) chonk_ops_linear_f32 — SIMD-cooperative FP32 GEMV (T==1 or T>8).
@@ -2101,6 +2288,29 @@ kernel void chonk_ops_gdp_post_norm(
     }
 }
 
+// 16d) chonk_ops_gdp_post_norm_v64 — R6-4 Zero-barrier 4-heads-per-TG RMSNorm
+//      for V == 64 (1 simdgroup/head, float2/lane, 0 SRAM, 0 barriers, ~3.5x!).
+//      Grid (ceil(H/4), T, 1), TG (128, 1, 1).
+kernel void chonk_ops_gdp_post_norm_v64(
+        device float            *out      [[buffer(0)]],
+        device const float      *ssm_norm [[buffer(1)]],
+        constant chonk_args_gdp &args     [[buffer(2)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint h = tgid.x * 4u + sg;
+    const uint t = tgid.y;
+    const uint H = args.H;
+    if (h >= H || t >= args.T) return;
+    const uint lane = tid & 31u;
+    const uint64_t oidx = uint64_t(t) * (H * 64u) + h * 64u + lane * 2u;
+    const float2 yv = *(device const float2 *)(out + oidx);
+    const float ss = simd_sum(fma(yv.y, yv.y, yv.x * yv.x));
+    const float inv = rsqrt(ss / 64.0f + args.rms_eps);
+    const float2 nw = *(device const float2 *)(ssm_norm + h * 64u + lane * 2u);
+    *(device float2 *)(out + oidx) = (yv * inv) * nw;
+}
+
 // ---------------------------------------------------------------------------
 // 17) chonk_ops_kv_store_q8 — quantize k[T, D_kv], v[T, D_kv], k_idx[T, D_idx]
 //     into Q8_0 blocks at cache rows pos0..pos0+T-1.
@@ -3180,6 +3390,69 @@ kernel void chonk_ops_moe_weighted_reduce(
                   pair_lat[(uint64_t(t) * args.k + j) * args.D_lat + d], acc);
     }
     out_lat[uint64_t(t) * args.D_lat + d] = acc;
+}
+
+struct chonk_args_moe_red_norm {
+    uint32_t T, k, D_lat;
+    float    eps;
+};
+static_assert(sizeof(chonk_args_moe_red_norm) == 16,
+              "chonk_args_moe_red_norm must be 16 bytes (host/MSL layout lock)");
+
+// 22b) chonk_ops_moe_weighted_reduce_rmsnorm — R6-4 Fused float4 deterministic
+//      j=0..k-1 weighted reduce + RMSNorm for D_lat == 1024 (2 float4s/thread,
+//      zero intermediate DRAM round-trip, 1 barrier instead of 2).
+//      Grid (T, 1, 1), TG (128, 1, 1).
+kernel void chonk_ops_moe_weighted_reduce_rmsnorm(
+        device const float                *pair_lat [[buffer(0)]], // [T, k, 1024]
+        device const float                *wk       [[buffer(1)]], // [T, k]
+        device const float                *norm_w   [[buffer(2)]], // [1024]
+        device float                      *out_lat  [[buffer(3)]], // [T, 1024]
+        constant chonk_args_moe_red_norm  &args     [[buffer(4)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]],
+        uint sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint t = tgid;
+    if (t >= args.T) return;
+    const uint k = args.k;
+    threadgroup float sw[16];
+    if (tid < k) sw[tid] = wk[uint64_t(t) * k + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint d0 = tid * 4u;
+    const uint d1 = (128u + tid) * 4u;
+    float4 a0 = float4(0.0f);
+    float4 a1 = float4(0.0f);
+    device const float *pbase = pair_lat + uint64_t(t) * k * 1024u;
+    for (uint j = 0u; j < k; j++) {
+        const float4 wj = float4(sw[j]);
+        device const float *pj = pbase + uint64_t(j) * 1024u;
+        a0 = fma(wj, *(device const float4 *)(pj + d0), a0);
+        a1 = fma(wj, *(device const float4 *)(pj + d1), a1);
+    }
+    float ss = fma(a0.x, a0.x, 0.0f);
+    ss = fma(a0.y, a0.y, ss);
+    ss = fma(a0.z, a0.z, ss);
+    ss = fma(a0.w, a0.w, ss);
+    ss = fma(a1.x, a1.x, ss);
+    ss = fma(a1.y, a1.y, ss);
+    ss = fma(a1.z, a1.z, ss);
+    ss = fma(a1.w, a1.w, ss);
+    ss = simd_sum(ss);
+
+    threadgroup float partial[4];
+    if ((tid & 31u) == 0u) partial[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float bcast_inv;
+    if (tid == 0u) {
+        const float tot = partial[0] + partial[1] + partial[2] + partial[3];
+        bcast_inv = 1.0f / sqrt(tot / 1024.0f + args.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = bcast_inv;
+    device float *orow = out_lat + uint64_t(t) * 1024u;
+    *(device float4 *)(orow + d0) = (a0 * inv) * (*(device const float4 *)(norm_w + d0));
+    *(device float4 *)(orow + d1) = (a1 * inv) * (*(device const float4 *)(norm_w + d1));
 }
 
 // Helper: resolve logical token position -> Q8_0 row pointer inside lazy slab.

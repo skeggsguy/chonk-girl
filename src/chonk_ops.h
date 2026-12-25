@@ -158,6 +158,21 @@ bool chonk_ops_hc_read_rmsnorm(chonk_ops_ctx        *ops,
                                uint32_t               D,
                                float                  eps);
 
+/* Dual-output single-read HC read + RMSNorm: reads streams [T, 3, D] ONCE
+ * and emits both out0 (attn_norm) and out1 (ffn_pre_exp_norm) on MoE layers. */
+bool chonk_ops_hc_read_rmsnorm_dual(chonk_ops_ctx        *ops,
+                                    chonk_metal_cmd       *cmd,
+                                    chonk_metal_buf_arg_t  streams,
+                                    chonk_metal_buf_arg_t  w_read0,
+                                    chonk_metal_buf_arg_t  norm_w0,
+                                    chonk_metal_buf_arg_t  out0,
+                                    chonk_metal_buf_arg_t  w_read1,
+                                    chonk_metal_buf_arg_t  norm_w1,
+                                    chonk_metal_buf_arg_t  out1,
+                                    uint32_t               T,
+                                    uint32_t               D,
+                                    float                  eps);
+
 /* In-place per (t, d) over streams [T, 3, D]:
  *   new[i] = sum_j mix[i*3+j] * s[j] + w_write[i] * upd[t, d]
  * (mix is [3, 3] row-major, w_write is [3], upd is [T, D]). All three old
@@ -649,6 +664,16 @@ typedef struct chonk_args_moe_red {
 _Static_assert(sizeof(chonk_args_moe_red_t) == 16,
                "chonk_args_moe_red_t must be 16 bytes (host/MSL layout lock)");
 
+typedef struct chonk_args_moe_red_norm {
+    uint32_t T;
+    uint32_t k;
+    uint32_t D_lat;
+    float    eps;
+} chonk_args_moe_red_norm_t;
+
+_Static_assert(sizeof(chonk_args_moe_red_norm_t) == 16,
+               "chonk_args_moe_red_norm_t must be 16 bytes (host/MSL layout lock)");
+
 /* Paged lazy-slab KV geometry (CHONK_KV_PAGE_TOKENS=64, SLAB_PAGES=1024). */
 typedef struct chonk_args_kv_paged {
     uint64_t k_layer_off;
@@ -830,6 +855,20 @@ bool chonk_ops_moe_weighted_reduce(chonk_ops_ctx        *ops,
                                    uint32_t               T,
                                    uint32_t               k,
                                    uint32_t               D_lat);
+
+/* Fused deterministic weighted reduce + RMSNorm(norm_w, eps) over pair_lat
+ * [T, k, D_lat] -> out_lat [T, D_lat] (eliminates intermediate DRAM round-trip
+ * and barrier on all 37 MoE layers). */
+bool chonk_ops_moe_weighted_reduce_rmsnorm(chonk_ops_ctx        *ops,
+                                           chonk_metal_cmd       *cmd,
+                                           chonk_metal_buf_arg_t  pair_lat,
+                                           chonk_metal_buf_arg_t  topk_w,
+                                           chonk_metal_buf_arg_t  norm_w,
+                                           chonk_metal_buf_arg_t  out_lat,
+                                           uint32_t               T,
+                                           uint32_t               k,
+                                           uint32_t               D_lat,
+                                           float                  eps);
 
 bool chonk_ops_kv_store_q8_paged(chonk_ops_ctx        *ops,
                                  chonk_metal_cmd       *cmd,

@@ -20,12 +20,15 @@ enum {
     K_LAYERNORM,
     K_HC_INIT,
     K_HC_READ_RMSNORM,
+    K_HC_READ_RMSNORM_DUAL,
     K_HC_WRITE_MIX,
     K_ADD_HC_WRITE_MIX,
     K_LINEAR_Q8_0,
     K_LINEAR_Q8_0_BATCH,
     K_LINEAR_Q8_0_GEMM,
     K_LINEAR_Q8_0_GEMM_M32,
+    K_LINEAR_Q8_0_GEMM_RELU,
+    K_LINEAR_Q8_0_GEMM_M32_RELU,
     K_LINEAR_F32,
     K_LINEAR_F32_BATCH,
     K_LINEAR_F32_GEMM,
@@ -56,6 +59,7 @@ enum {
     K_MOE_MXFP4_DOWN_GEMM_M32,
     K_MOE_MXFP4_DOWN_GEMM_M16,
     K_MOE_WEIGHTED_RED,
+    K_MOE_WEIGHTED_RED_NORM,
     K_KV_STORE_Q8_PAGED,
     K_INDEXER_SCORE_PAGED,
     K_INDEXER_SCORE_PAGED_GEMM,
@@ -67,6 +71,7 @@ enum {
     K_GDP_CONV_RAGGED_SNAP,
     K_GDP_STEP_RAGGED_SNAP,
     K_GDP_POST_NORM,
+    K_GDP_POST_NORM_V64,
     K_KV_STORE_Q8_SLOTS,
     K_INDEXER_SCORE_SLOTS,
     K_MQA_ATTN_SLOTS,
@@ -82,12 +87,15 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_layernorm",
     "chonk_ops_hc_init",
     "chonk_ops_hc_read_rmsnorm",
+    "chonk_ops_hc_read_rmsnorm_dual",
     "chonk_ops_hc_write_mix",
     "chonk_ops_add_hc_write_mix",
     "chonk_ops_linear_q8_0",
     "chonk_ops_linear_q8_0_batch",
     "chonk_ops_linear_q8_0_gemm",
     "chonk_ops_linear_q8_0_gemm_m32",
+    "chonk_ops_linear_q8_0_gemm_relu",
+    "chonk_ops_linear_q8_0_gemm_m32_relu",
     "chonk_ops_linear_f32",
     "chonk_ops_linear_f32_batch",
     "chonk_ops_linear_f32_gemm",
@@ -118,6 +126,7 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_moe_mxfp4_down_gemm_m32",
     "chonk_ops_moe_mxfp4_down_gemm_m16",
     "chonk_ops_moe_weighted_reduce",
+    "chonk_ops_moe_weighted_reduce_rmsnorm",
     "chonk_ops_kv_store_q8_paged",
     "chonk_ops_indexer_score_paged",
     "chonk_ops_indexer_score_paged_gemm",
@@ -129,6 +138,7 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_gdp_conv1d_silu_ragged_snap",
     "chonk_ops_gdp_step_ragged_snap",
     "chonk_ops_gdp_post_norm",
+    "chonk_ops_gdp_post_norm_v64",
     "chonk_ops_kv_store_q8_slots",
     "chonk_ops_indexer_score_slots",
     "chonk_ops_mqa_attn_slots",
@@ -249,6 +259,24 @@ bool chonk_ops_hc_read_rmsnorm(chonk_ops_ctx       *ops,
                     sizeof(args), T, 1);
 }
 
+bool chonk_ops_hc_read_rmsnorm_dual(chonk_ops_ctx       *ops,
+                                    chonk_metal_cmd      *cmd,
+                                    chonk_metal_buf_arg_t streams,
+                                    chonk_metal_buf_arg_t w_read0,
+                                    chonk_metal_buf_arg_t norm_w0,
+                                    chonk_metal_buf_arg_t out0,
+                                    chonk_metal_buf_arg_t w_read1,
+                                    chonk_metal_buf_arg_t norm_w1,
+                                    chonk_metal_buf_arg_t out1,
+                                    uint32_t T, uint32_t D, float eps) {
+    chonk_args_norm_t args = { T, D, eps, 0 };
+    const chonk_metal_buf_arg_t bufs[7] = {
+        streams, w_read0, norm_w0, out0, w_read1, norm_w1, out1
+    };
+    return dispatch(ops, K_HC_READ_RMSNORM_DUAL, cmd, bufs, 7, &args,
+                    sizeof(args), T, 1);
+}
+
 bool chonk_ops_hc_write_mix(chonk_ops_ctx       *ops,
                             chonk_metal_cmd      *cmd,
                             chonk_metal_buf_arg_t streams,
@@ -256,10 +284,12 @@ bool chonk_ops_hc_write_mix(chonk_ops_ctx       *ops,
                             chonk_metal_buf_arg_t w_write,
                             chonk_metal_buf_arg_t upd,
                             uint32_t T, uint32_t D) {
-    chonk_args_td_t args = { T, D, 0, 0 };
+    const bool vec4 = ((D & 3u) == 0u);
+    chonk_args_td_t args = { T, D, vec4 ? 1u : 0u, 0u };
     const chonk_metal_buf_arg_t bufs[4] = { streams, mix, w_write, upd };
     return dispatch(ops, K_HC_WRITE_MIX, cmd, bufs, 4, &args, sizeof(args),
-                    GRID_DIV((uint32_t)T * D), 1);
+                    vec4 ? GRID_DIV(D / 4u) : GRID_DIV((uint32_t)T * D),
+                    vec4 ? T : 1u);
 }
 
 bool chonk_ops_add_hc_write_mix(chonk_ops_ctx       *ops,
@@ -270,10 +300,12 @@ bool chonk_ops_add_hc_write_mix(chonk_ops_ctx       *ops,
                                 chonk_metal_buf_arg_t a,
                                 chonk_metal_buf_arg_t b,
                                 uint32_t T, uint32_t D) {
-    chonk_args_td_t args = { T, D, 0, 0 };
+    const bool vec4 = ((D & 3u) == 0u);
+    chonk_args_td_t args = { T, D, vec4 ? 1u : 0u, 0u };
     const chonk_metal_buf_arg_t bufs[5] = { streams, mix, w_write, a, b };
     return dispatch(ops, K_ADD_HC_WRITE_MIX, cmd, bufs, 5, &args, sizeof(args),
-                    GRID_DIV((uint32_t)T * D), 1);
+                    vec4 ? GRID_DIV(D / 4u) : GRID_DIV((uint32_t)T * D),
+                    vec4 ? T : 1u);
 }
 
 bool chonk_ops_linear_q8_0_act(chonk_ops_ctx       *ops,
@@ -293,12 +325,14 @@ bool chonk_ops_linear_q8_0_act(chonk_ops_ctx       *ops,
         return dispatch(ops, K_LINEAR_Q8_0_BATCH, cmd, bufs, 3, &args,
                         sizeof(args), (N + 7u) / 8u, 1u);
     }
+    const bool has_relu = (relu_clamp > 0.0f);
     if (T <= 32u) {
-        return dispatch(ops, K_LINEAR_Q8_0_GEMM_M32, cmd, bufs, 3, &args,
-                        sizeof(args), (N + 127u) / 128u, 1u);
+        return dispatch(ops, has_relu ? K_LINEAR_Q8_0_GEMM_M32_RELU : K_LINEAR_Q8_0_GEMM_M32,
+                        cmd, bufs, 3, &args, sizeof(args), (N + 127u) / 128u, 1u);
     }
-    return dispatch(ops, K_LINEAR_Q8_0_GEMM, cmd, bufs, 3, &args,
-                    sizeof(args), (N + 127u) / 128u, (T + 63u) / 64u);
+    return dispatch(ops, has_relu ? K_LINEAR_Q8_0_GEMM_RELU : K_LINEAR_Q8_0_GEMM,
+                    cmd, bufs, 3, &args, sizeof(args),
+                    (N + 127u) / 128u, (T + 63u) / 64u);
 }
 
 bool chonk_ops_linear_q8_0(chonk_ops_ctx       *ops,
@@ -490,8 +524,7 @@ bool chonk_ops_gdp_step(chonk_ops_ctx       *ops,
             return false;
     }
     chonk_metal_cmd_barrier(cmd);
-    const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
-    return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &args, sizeof(args), H, T);
+    return chonk_ops_gdp_post_norm(ops, cmd, out, ssm_norm, T, H, D, V, R, rms_eps);
 }
 
 bool chonk_ops_gdp_step_snap(chonk_ops_ctx       *ops,
@@ -516,8 +549,7 @@ bool chonk_ops_gdp_step_snap(chonk_ops_ctx       *ops,
                   (V + 3u) / 4u, H))
         return false;
     chonk_metal_cmd_barrier(cmd);
-    const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
-    return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &args, sizeof(args), H, T);
+    return chonk_ops_gdp_post_norm(ops, cmd, out, ssm_norm, T, H, D, V, R, rms_eps);
 }
 
 static void gdp_chunk_ws_slices(chonk_metal_buf_arg_t ws,
@@ -598,6 +630,10 @@ bool chonk_ops_gdp_post_norm(chonk_ops_ctx       *ops,
                              uint32_t V, uint32_t R, float rms_eps) {
     chonk_args_gdp_t args = { T, H, D, V, R, rms_eps };
     const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
+    if (V == 64u) {
+        return dispatch(ops, K_GDP_POST_NORM_V64, cmd, nbufs, 2, &args, sizeof(args),
+                        (H + 3u) / 4u, T);
+    }
     return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &args, sizeof(args), H, T);
 }
 
@@ -918,6 +954,26 @@ bool chonk_ops_moe_weighted_reduce(chonk_ops_ctx        *ops,
                     GRID_DIV(D_lat), T);
 }
 
+bool chonk_ops_moe_weighted_reduce_rmsnorm(chonk_ops_ctx        *ops,
+                                           chonk_metal_cmd       *cmd,
+                                           chonk_metal_buf_arg_t  pair_lat,
+                                           chonk_metal_buf_arg_t  topk_w,
+                                           chonk_metal_buf_arg_t  norm_w,
+                                           chonk_metal_buf_arg_t  out_lat,
+                                           uint32_t T, uint32_t k, uint32_t D_lat,
+                                           float eps) {
+    if (D_lat == 1024u && k <= 16u) {
+        chonk_args_moe_red_norm_t args = { T, k, D_lat, eps };
+        const chonk_metal_buf_arg_t bufs[4] = { pair_lat, topk_w, norm_w, out_lat };
+        return dispatch(ops, K_MOE_WEIGHTED_RED_NORM, cmd, bufs, 4, &args,
+                        sizeof(args), T, 1u);
+    }
+    if (!chonk_ops_moe_weighted_reduce(ops, cmd, pair_lat, topk_w, out_lat, T, k, D_lat))
+        return false;
+    chonk_metal_cmd_barrier(cmd);
+    return chonk_ops_rmsnorm(ops, cmd, out_lat, norm_w, out_lat, T, D_lat, eps);
+}
+
 bool chonk_ops_kv_store_q8_paged(chonk_ops_ctx        *ops,
                                  chonk_metal_cmd       *cmd,
                                  chonk_metal_buf_arg_t  k,
@@ -1054,9 +1110,7 @@ bool chonk_ops_gdp_step_slots(chonk_ops_ctx        *ops,
                   (V + 3u) / 4u, H * B))
         return false;
     chonk_metal_cmd_barrier(cmd);
-    chonk_args_gdp_t nargs = { B, H, D, V, R, rms_eps };
-    const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
-    return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &nargs, sizeof(nargs), H, B);
+    return chonk_ops_gdp_post_norm(ops, cmd, out, ssm_norm, B, H, D, V, R, rms_eps);
 }
 
 bool chonk_ops_gdp_conv1d_silu_ragged_snap(chonk_ops_ctx        *ops,
@@ -1114,9 +1168,7 @@ bool chonk_ops_gdp_step_ragged_snap(chonk_ops_ctx        *ops,
                   (V + 3u) / 4u, H * B))
         return false;
     chonk_metal_cmd_barrier(cmd);
-    chonk_args_gdp_t nargs = { T_total, H, D, V, R, rms_eps };
-    const chonk_metal_buf_arg_t nbufs[2] = { out, ssm_norm };
-    return dispatch(ops, K_GDP_POST_NORM, cmd, nbufs, 2, &nargs, sizeof(nargs), H, T_total);
+    return chonk_ops_gdp_post_norm(ops, cmd, out, ssm_norm, T_total, H, D, V, R, rms_eps);
 }
 
 bool chonk_ops_kv_store_q8_slots(chonk_ops_ctx        *ops,
