@@ -1274,14 +1274,26 @@ int main(void) {
                (unsigned long long)st_end.shelf_spills);
     }
 
-    /* ---- S14: Multimodal MTP prefill_embd + content-hashed prefix cache past image ---- */
+    /* ---- S14: Multimodal MTP prefill_embd + content-hashed L1/L2 prefix cache past image ---- */
     {
+        char s14_dir[128];
+        snprintf(s14_dir, sizeof(s14_dir), "/tmp/chonk_test_s14_%d", (int)getpid());
+        char rmcmd[160];
+        snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", s14_dir);
+        (void)system(rmcmd);
+        chonk_shelf *sh = chonk_shelf_open(s14_dir, 64u * 1024u * 1024u, 0x51400001ULL, CHONK_SHELF_KV_Q8_0);
+        assert(sh != NULL);
+
         mock_be_t mb; chonk_sched_backend_t be;
         init_mock(&mb, &be, 5u, true);
         be.mtp_h_dim             = 1u;
+        be.mtp_kv_page_bytes     = 16u;
         be.mtp_kv_pool           = mb_kv_pool;
         be.get_mtp_ckpt          = mb_get_mtp_ckpt;
         be.attach_mtp_ckpt       = mb_attach_mtp_ckpt;
+        be.export_kv_pages       = mb_export_kv_pages;
+        be.export_mtp_kv_pages   = mb_export_mtp_kv_pages;
+        be.import_mtp_ckpt       = mb_import_mtp_ckpt;
         be.slot_prefill_embd     = mb_prefill_embd;
         be.slot_mtp_prefill_embd = mb_mtp_prefill_embd;
         g_mm_mtp_embd_calls      = 0u;
@@ -1289,12 +1301,15 @@ int main(void) {
             .n_main_slots = 4u, .enable_utility_lane = true,
             .prefill_chunk_active = 256u, .prefill_chunk_idle = 256u,
             .max_ram_ckpts = 4u, .enable_mtp = true, .mtp_k = 2u,
+            .shelf = sh,
         };
-        /* Test content-hashed negative synthetic image token IDs:
+        /* Test content-hashed negative synthetic image token IDs (has_image_mask == NULL):
          * Image A at [40..79] (40 tokens) with unique negative IDs -1000..-1039;
          * Image B at [40..79] with different negative IDs -2000..-2039.
          * Turn 1 (Image A, 160 tok): saves L1 ckpt at 128 -> Turn 2 (same Image A, 180 tok)
-         * hits 128 in L1 (past image!) with MTP active; Turn 3 (Image B, 180 tok) MUST NOT collide! */
+         * hits 128 in L1 (past image!) with MTP active; Turn 3 (Image B, 180 tok) MUST NOT collide!
+         * Then flush to L2 SSD shelf, reboot into a fresh scheduler, and verify Turn 4
+         * (Image A) restores from L2 past the image with MTP while Turn 5 (Image B) misses. */
         int32_t mm_a[180], mm_b[180];
         for (int i = 0; i < 180; i++) { mm_a[i] = 3000 + i; mm_b[i] = 3000 + i; }
         for (int t = 0; t < 40; t++) { mm_a[40 + t] = -1000 - t; mm_b[40 + t] = -2000 - t; }
@@ -1332,6 +1347,11 @@ int main(void) {
         assert(g_mm_mtp_embd_calls == 1u); /* Turn 1 ran MTP embd; Turn 2 skipped image completely! */
         assert(st1.mtp_rounds > st0.mtp_rounds && st1.mtp_accepted > st0.mtp_accepted);
 
+        /* Flush Image A's checkpoint to L2 shelf before Turn 3 (Image B) runs so
+         * L2 only holds Image A when we verify cross-image zero-collision on reboot. */
+        uint32_t flushed = chonk_sched_flush_shelf(sc);
+        assert(flushed >= 1u);
+
         /* Turn 3 (different Image B): MUST NOT collide with Image A's cached pages! */
         chonk_sched_req_t q3 = {
             .prompt_tokens = mm_b, .n_prompt = 180u, .max_tokens = 4u,
@@ -1346,7 +1366,59 @@ int main(void) {
 
         chonk_sched_destroy(sc);
         chonk_kv_pool_destroy(mb.kv_pool);
-        printf("  [PASS] S14: content-hashed image prefix cache past image A (128/180 L1) + zero collision on image B (0/180)\n");
+
+        /* Reboot into a fresh scheduler (empty L1 RAM) on the same L2 shelf. */
+        mock_be_t mb2; chonk_sched_backend_t be2;
+        init_mock(&mb2, &be2, 5u, true);
+        be2.mtp_h_dim             = 1u;
+        be2.mtp_kv_page_bytes     = 16u;
+        be2.mtp_kv_pool           = mb_kv_pool;
+        be2.get_mtp_ckpt          = mb_get_mtp_ckpt;
+        be2.attach_mtp_ckpt       = mb_attach_mtp_ckpt;
+        be2.export_kv_pages       = mb_export_kv_pages;
+        be2.export_mtp_kv_pages   = mb_export_mtp_kv_pages;
+        be2.import_mtp_ckpt       = mb_import_mtp_ckpt;
+        be2.slot_prefill_embd     = mb_prefill_embd;
+        be2.slot_mtp_prefill_embd = mb_mtp_prefill_embd;
+        g_mm_mtp_embd_calls       = 0u;
+        chonk_sched_t *sc2 = chonk_sched_create_with_backend(&be2, &cfg);
+        assert(sc2 != NULL);
+
+        /* Turn 4 (Image A after reboot): MUST restore from L2 shelf past image with MTP! */
+        rec_t r4 = {0}, r5 = {0};
+        chonk_sched_req_t q4 = {
+            .prompt_tokens = mm_a, .n_prompt = 180u, .max_tokens = 8u,
+            .image_spans = &sp_a, .n_image_spans = 1u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r4,
+        };
+        q4.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc2, &q4, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc2) > 0) {}
+        chonk_sched_stats_t st2;
+        chonk_sched_get_stats(sc2, &st2);
+        assert(r4.done && r4.cache_src == CHONK_CACHE_L2_SHELF && r4.cache_read >= 128u);
+        assert(g_mm_mtp_embd_calls == 0u); /* L2 restore skipped image prefill completely! */
+        assert(st2.mtp_rounds > 0u && st2.mtp_accepted > 0u);
+
+        /* Turn 5 (Image B after reboot): MUST miss L2 shelf (zero cross-image collision). */
+        chonk_sched_req_t q5 = {
+            .prompt_tokens = mm_b, .n_prompt = 180u, .max_tokens = 4u,
+            .image_spans = &sp_a, .n_image_spans = 1u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r5,
+        };
+        q5.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc2, &q5, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc2) > 0) {}
+        assert(r5.done && r5.cache_src == CHONK_CACHE_MISS && r5.cache_read == 0u);
+
+        chonk_sched_destroy(sc2);
+        chonk_kv_pool_destroy(mb2.kv_pool);
+        chonk_shelf_close(sh);
+        (void)system(rmcmd);
+        printf("  [PASS] S14: content-hashed image prefix cache past image A (128/180 L1 + %u/180 L2+MTP) + zero collision on image B\n",
+               r4.cache_read);
     }
 
     /* ---- S15: 5-conversation L1 RAM cache (0 SSD spills across turns) + 6th spills LRU ---- */
