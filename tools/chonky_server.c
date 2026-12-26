@@ -2035,7 +2035,7 @@ int main(int argc, char **argv) {
         .max_queue_utility   = srv.mock_engine ? 2u : 8u,
         .prefill_chunk_active = 256u,
         .prefill_chunk_idle  = 2048u,
-        .max_ram_ckpts       = 8u,
+        .max_ram_ckpts       = 4u,
         .enable_mtp          = enable_mtp,
         .mtp_k               = 2u,
         .mtp_p_min           = 0.4f,

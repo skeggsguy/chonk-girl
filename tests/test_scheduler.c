@@ -1166,9 +1166,13 @@ int main(void) {
         while (chonk_sched_step(sc) > 0) {}
         assert(re1.done && re2.done);
 
-        /* Follow-up on turn2_p must hit L2 shelf (256+ tok, drained cleanly if spill in-flight!). */
+        /* Follow-up Turn 3 (continuation past Turn 2's 320-tok boundary) must hit L2 shelf! */
+        int32_t turn3_p[330];
+        memcpy(turn3_p, turn2_p, sizeof(turn2_p));
+        memcpy(turn3_p + 310, r2.toks, 12u * sizeof(int32_t));
+        for (int i = 0; i < 8; i++) turn3_p[322 + i] = 8500 + i;
         chonk_sched_req_t rq3 = {
-            .prompt_tokens = turn2_p, .n_prompt = 310u, .max_tokens = 8u,
+            .prompt_tokens = turn3_p, .n_prompt = 330u, .max_tokens = 8u,
             .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
             .on_token = on_tok, .user = &r3,
         };
@@ -1263,6 +1267,124 @@ int main(void) {
         printf("  [PASS] S14: content-hashed image prefix cache past image A (128/180 L1) + zero collision on image B (0/180)\n");
     }
 
-    printf("test_scheduler: ALL 14 SCENARIOS PASSED\n");
+    /* ---- S15: 4-conversation L1 RAM cache (0 SSD spills across turns) + 5th spills LRU ---- */
+    {
+        char s15_dir[128];
+        snprintf(s15_dir, sizeof(s15_dir), "/tmp/chonk_test_s15_%d", (int)getpid());
+        char rmcmd[160];
+        snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", s15_dir);
+        (void)system(rmcmd);
+        chonk_shelf *sh = chonk_shelf_open(s15_dir, 64u * 1024u * 1024u, 0x51500001ULL, CHONK_SHELF_KV_Q8_0);
+        assert(sh != NULL);
+
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 5u, true);
+        be.mtp_h_dim           = 1u;
+        be.mtp_kv_page_bytes   = 16u;
+        be.mtp_kv_pool         = mb_kv_pool;
+        be.get_mtp_ckpt        = mb_get_mtp_ckpt;
+        be.attach_mtp_ckpt     = mb_attach_mtp_ckpt;
+        be.export_kv_pages     = mb_export_kv_pages;
+        be.export_mtp_kv_pages = mb_export_mtp_kv_pages;
+        be.import_mtp_ckpt     = mb_import_mtp_ckpt;
+
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .prefill_chunk_active = 256u, .prefill_chunk_idle = 256u,
+            .max_ram_ckpts = 0u, /* exercise default = 4 conversations! */
+            .enable_mtp = true, .mtp_k = 2u,
+            .shelf = sh,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        /* 4 distinct conversations A, B, C, D — each grows across 3 multi-turn rounds (12 reqs). */
+        int32_t conv_toks[4][512];
+        uint32_t conv_len[4] = {0};
+        for (int c = 0; c < 4; c++) {
+            for (int i = 0; i < 140; i++) conv_toks[c][i] = 20000 + c * 5000 + i;
+            conv_len[c] = 140u;
+        }
+        for (int turn = 0; turn < 3; turn++) {
+            for (int c = 0; c < 4; c++) {
+                rec_t rc = {0};
+                chonk_sched_req_t rq = {
+                    .prompt_tokens = conv_toks[c], .n_prompt = conv_len[c], .max_tokens = 80u,
+                    .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                    .on_token = on_tok, .user = &rc,
+                };
+                rq.sampler.temp = 0.0f;
+                assert(chonk_sched_submit(sc, &rq, NULL) == CHONK_SCHED_OK);
+                while (chonk_sched_step(sc) > 0) {}
+                assert(rc.done && rc.n_toks == 80u);
+                if (turn > 0) {
+                    assert(rc.cache_src == CHONK_CACHE_L1_RAM && rc.cache_read >= 192u);
+                }
+                /* Append assistant reply + 10-token user follow-up for next turn. */
+                memcpy(conv_toks[c] + conv_len[c], rc.toks, rc.n_toks * sizeof(int32_t));
+                conv_len[c] += rc.n_toks;
+                for (int k = 0; k < 10; k++) conv_toks[c][conv_len[c]++] = 40000 + c * 100 + turn * 20 + k;
+            }
+        }
+        /* ZERO SSD spills across all 12 multi-turn requests in 4 conversations! */
+        chonk_sched_stats_t st4;
+        chonk_sched_get_stats(sc, &st4);
+        assert(st4.shelf_spills == 0u);
+        assert(st4.l1_ram_hits == 8u && st4.l2_shelf_hits == 0u);
+
+        /* 5th distinct conversation E arrives -> spills ONLY LRU conversation A (index 0) to SSD! */
+        int32_t conv_e[160];
+        for (int i = 0; i < 160; i++) conv_e[i] = 60000 + i;
+        rec_t re = {0};
+        chonk_sched_req_t rqe = {
+            .prompt_tokens = conv_e, .n_prompt = 160u, .max_tokens = 8u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &re,
+        };
+        rqe.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rqe, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(re.done);
+
+        /* Conversations B, C, D must STILL be L1 RAM hits (0 L2 hits)! */
+        for (int c = 1; c < 4; c++) {
+            rec_t rhit = {0};
+            chonk_sched_req_t rqh = {
+                .prompt_tokens = conv_toks[c], .n_prompt = conv_len[c], .max_tokens = 4u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &rhit,
+            };
+            rqh.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &rqh, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(sc) > 0) {}
+            assert(rhit.done && rhit.cache_src == CHONK_CACHE_L1_RAM);
+        }
+
+        /* Conversation A returns -> MUST hit L2 SSD shelf AND keep MTP active! */
+        chonk_sched_stats_t st_pre_a, st_post_a;
+        chonk_sched_get_stats(sc, &st_pre_a);
+        rec_t ra_back = {0};
+        chonk_sched_req_t rqa_back = {
+            .prompt_tokens = conv_toks[0], .n_prompt = conv_len[0], .max_tokens = 12u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &ra_back,
+        };
+        rqa_back.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rqa_back, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        chonk_sched_get_stats(sc, &st_post_a);
+        assert(ra_back.done && ra_back.cache_src == CHONK_CACHE_L2_SHELF && ra_back.cache_read >= 320u);
+        assert(st_post_a.shelf_spills >= 1u);
+        assert(st_post_a.mtp_rounds > st_pre_a.mtp_rounds && st_post_a.mtp_accepted > st_pre_a.mtp_accepted);
+
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+        chonk_shelf_close(sh);
+        (void)system(rmcmd);
+        printf("  [PASS] S15: 4-conv RAM cache (12 turns = 0 SSD spills, 100%% L1) + 5th spills LRU A -> L2+MTP hit (%u tok)\n",
+               ra_back.cache_read);
+    }
+
+    printf("test_scheduler: ALL 15 SCENARIOS PASSED\n");
     return 0;
 }

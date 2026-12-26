@@ -78,6 +78,8 @@ typedef struct sched_req_item {
     bool                   dec_ckpt_mtp_valid;
     uint64_t               last_ckpt_id;       /* latest L1 ckpt saved by THIS req */
     uint32_t               last_ckpt_pages;    /* page count of last_ckpt_id       */
+    uint64_t               parent_ckpt_id;     /* L1 ckpt restored on admission    */
+    uint32_t               parent_ckpt_pages;  /* page count of parent_ckpt_id     */
     bool                   cancelled;
     chonk_sched_mask_fn    mask_fn;
     chonk_sched_token_cb   on_token;
@@ -662,6 +664,18 @@ static void maybe_snapshot_decode_boundary(chonk_sched_t *s, sched_slot_t *sl) {
     r->dec_ckpt_n_full = n_full;
 }
 
+static bool ckpt_shared_by_other_slot(const chonk_sched_t *s, uint32_t my_slot, uint64_t ckpt_id) {
+    if (!s || ckpt_id == 0) return false;
+    for (uint32_t i = 0; i < s->n_slots; i++) {
+        if (i == my_slot) continue;
+        const sched_req_item_t *ri = s->slots[i].req;
+        if (ri && (ri->parent_ckpt_id == ckpt_id || ri->last_ckpt_id == ckpt_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Save a slot's full 64-token pages + FP32 GDP checkpoint into L1 prefix tree.
  * HYBRID INVARIANT: GDP recurrent state is only valid at an EXACT multiple of
  * CHONK_KV_PAGE_TOKENS (64); if cur_pos is mid-page (end-of-decode), promote
@@ -687,10 +701,14 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     }
     if (n_full == 0 || n_tok > r->n_tokens) return;
 
-    /* Skip redundant save at the same page count when this request's latest
-     * checkpoint is already live in L1 (avoids double L1/SIGTERM saves). */
+    /* Skip redundant save at the same page count when this request's own or
+     * parent checkpoint is already live in L1 (avoids double L1/SIGTERM saves). */
     if (r->last_ckpt_id != 0 && n_full <= r->last_ckpt_pages &&
         ckpt_find(s, r->last_ckpt_id) != NULL) {
+        return;
+    }
+    if (r->last_ckpt_id == 0 && r->parent_ckpt_id != 0 && n_full <= r->parent_ckpt_pages &&
+        ckpt_find(s, r->parent_ckpt_id) != NULL) {
         return;
     }
 
@@ -718,30 +736,6 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     uint32_t got = 0;
     if (s->be.get_pages(s->be.ctx, sl->slot_id, ppages, n_full, &got) != 0 || got < n_full) {
         free(ppages); free(img_pages); return;
-    }
-
-    /* Replace this request's own earlier prefill-only L1 entry in-place (without
-     * spilling it to SSD!) when saving a strictly longer post-reply boundary:
-     * doubles effective L1 session capacity (8 vs 4) and cuts SSD spills ~2x! */
-    if (r->last_ckpt_id != 0 && n_full > r->last_ckpt_pages) {
-        chonk_prefix_clear_ckpt(s->ptree, r->tokens, r->last_ckpt_pages, r->last_ckpt_id);
-        ckpt_evict_by_id(s, r->last_ckpt_id, false /* drop superseded entry, no spill */);
-        r->last_ckpt_id    = 0;
-        r->last_ckpt_pages = 0;
-    }
-
-    /* Enforce L1 RAM checkpoint cap by spilling oldest entry to L2 shelf (async!). */
-    if (s->ckpt_count >= s->ckpt_cap && s->ckpt_count > 0) {
-        uint32_t oldest = 0;
-        for (uint32_t i = 1; i < s->ckpt_count; i++) {
-            if (s->ckpts[i].lru_stamp < s->ckpts[oldest].lru_stamp) oldest = i;
-        }
-        ram_ckpt_t evicted = s->ckpts[oldest];
-        if (oldest + 1u < s->ckpt_count) {
-            s->ckpts[oldest] = s->ckpts[s->ckpt_count - 1u];
-        }
-        s->ckpt_count--;
-        enqueue_async_spill_take(s, &evicted);
     }
 
     ram_ckpt_t entry = {0};
@@ -816,6 +810,39 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
         } else {
             free(mpp); free(mph);
         }
+    }
+
+    /* Conversation-head L1 replacement (cancel/OOM-safe: only after new entry is ready!).
+     * 1) Replace this request's own earlier prefill-only L1 entry in-place (no SSD spill).
+     * 2) Replace this conversation's prior turn L1 entry (parent_ckpt_id) in-place when
+     *    no other active slot shares it, so 4 conversations stay in RAM with 0 SSD spills
+     *    across unlimited turns and only a 5th distinct conversation spills LRU to SSD! */
+    if (r->last_ckpt_id != 0 && n_full > r->last_ckpt_pages) {
+        chonk_prefix_clear_ckpt(s->ptree, r->tokens, r->last_ckpt_pages, r->last_ckpt_id);
+        ckpt_evict_by_id(s, r->last_ckpt_id, false /* drop superseded entry, no spill */);
+        r->last_ckpt_id    = 0;
+        r->last_ckpt_pages = 0;
+    }
+    if (r->parent_ckpt_id != 0 && n_full > r->parent_ckpt_pages &&
+        !ckpt_shared_by_other_slot(s, sl->slot_id, r->parent_ckpt_id)) {
+        chonk_prefix_clear_ckpt(s->ptree, r->tokens, r->parent_ckpt_pages, r->parent_ckpt_id);
+        ckpt_evict_by_id(s, r->parent_ckpt_id, false /* supersede prior turn, no spill */);
+        r->parent_ckpt_id    = 0;
+        r->parent_ckpt_pages = 0;
+    }
+
+    /* Enforce L1 RAM cap (default 4 conversations): spill LRU conversation to SSD (async!). */
+    if (s->ckpt_count >= s->ckpt_cap && s->ckpt_count > 0) {
+        uint32_t oldest = 0;
+        for (uint32_t i = 1; i < s->ckpt_count; i++) {
+            if (s->ckpts[i].lru_stamp < s->ckpts[oldest].lru_stamp) oldest = i;
+        }
+        ram_ckpt_t evicted = s->ckpts[oldest];
+        if (oldest + 1u < s->ckpt_count) {
+            s->ckpts[oldest] = s->ckpts[s->ckpt_count - 1u];
+        }
+        s->ckpt_count--;
+        enqueue_async_spill_take(s, &evicted);
     }
 
     if (also_spill_now && s->cfg.shelf) {
@@ -901,7 +928,7 @@ chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *back
     if (s->cfg.max_queue_utility > CHONK_SCHED_MAX_QUEUE) s->cfg.max_queue_utility = CHONK_SCHED_MAX_QUEUE;
     if (s->cfg.prefill_chunk_active == 0) s->cfg.prefill_chunk_active = 256u;
     if (s->cfg.prefill_chunk_idle == 0) s->cfg.prefill_chunk_idle = 512u;
-    if (s->cfg.max_ram_ckpts == 0) s->cfg.max_ram_ckpts = 8u;
+    if (s->cfg.max_ram_ckpts == 0) s->cfg.max_ram_ckpts = 4u;
     if (s->cfg.mtp_k == 0) s->cfg.mtp_k = 2u;
     if (s->cfg.mtp_k > CHONK_MTP_MAX_K) s->cfg.mtp_k = CHONK_MTP_MAX_K;
     if (!cfg) {
@@ -1219,6 +1246,8 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
     chonk_cache_source_t cache_source = CHONK_CACHE_MISS;
     bool                 mtp_synced   = false;
     bool                 restored     = false;
+    uint64_t             parent_id    = 0;
+    uint32_t             parent_pages = 0;
 
     /* 1) Try L1 RAM CoW prefix tree first (zero-copy!). */
     if (s->ptree && r->n_prompt > CHONK_KV_PAGE_TOKENS) {
@@ -1235,6 +1264,10 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
                     align_target = pm.align_chunk_tokens;
                     cache_source = CHONK_CACHE_L1_RAM;
                     restored     = true;
+                    if (sl->lane == CHONK_LANE_MAIN) {
+                        parent_id    = pm.best_ckpt_id;
+                        parent_pages = pm.best_ckpt_pages;
+                    }
                     if (sl->lane == CHONK_LANE_MAIN &&
                         ck->mtp_ppages && ck->mtp_pending_h &&
                         ck->n_pages >= pm.best_ckpt_pages &&
@@ -1313,6 +1346,8 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
     r->cache_read_tokens = prefill_done;
     r->cache_source      = cache_source;
     r->mtp_synced        = mtp_synced;
+    r->parent_ckpt_id    = parent_id;
+    r->parent_ckpt_pages = parent_pages;
     if (cache_source == CHONK_CACHE_L1_RAM)        s->stats.l1_ram_hits++;
     else if (cache_source == CHONK_CACHE_L2_SHELF) s->stats.l2_shelf_hits++;
     else                                           s->stats.cache_misses++;

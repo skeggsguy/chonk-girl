@@ -187,7 +187,7 @@ typedef struct chonk_sched_cfg {
     uint32_t max_queue_utility;    /* default: 8                              */
     uint32_t prefill_chunk_active; /* default: 256 (while decoders active)    */
     uint32_t prefill_chunk_idle;   /* default: 512 (no decoders active)       */
-    uint32_t max_ram_ckpts;        /* default: 8 (~241 MiB FP32 GDP L1 cache) */
+    uint32_t max_ram_ckpts;        /* default: 4 (~126 MiB FP32 GDP L1 cache, 1 per main session) */
     bool     enable_mtp;           /* default: true if backend has_mtp        */
     uint32_t mtp_k;                /* default: 2 (1..4)                       */
     float    mtp_p_min;            /* default: 0.4f                           */
