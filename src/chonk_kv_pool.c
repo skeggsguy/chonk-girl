@@ -558,6 +558,27 @@ int chonk_prefix_insert(chonk_prefix_tree_t *tree, const int32_t *tokens,
     return CHONK_KV_OK;
 }
 
+void chonk_prefix_clear_ckpt(chonk_prefix_tree_t *tree, const int32_t *tokens,
+                             uint32_t n_pages, uint64_t ckpt_id) {
+    if (!tree || !tokens || n_pages == 0 || ckpt_id == 0) {
+        return;
+    }
+    kv_prefix_node_t *cur = tree->root;
+    for (uint32_t i = 0; i < n_pages; i++) {
+        const int32_t *page_tokens = tokens + (size_t)i * CHONK_KV_PAGE_TOKENS;
+        const uint64_t h = kv_prefix_page_hash(page_tokens);
+        kv_prefix_node_t *child = kv_prefix_find_child(cur, page_tokens, h);
+        if (!child) {
+            return;
+        }
+        cur = child;
+    }
+    if (cur != tree->root && cur->has_ckpt && cur->ckpt_id == ckpt_id) {
+        cur->has_ckpt = false;
+        cur->ckpt_id = 0;
+    }
+}
+
 /* Unlink a leaf node from its parent's child list. */
 static void kv_prefix_unlink(kv_prefix_node_t *node) {
     kv_prefix_node_t *parent = node->parent;

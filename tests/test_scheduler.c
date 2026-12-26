@@ -1091,7 +1091,9 @@ int main(void) {
         assert(chonk_shelf_peek(sh, leg_toks, 128u, NULL, NULL, NULL) == CHONK_SHELF_MISS);
         assert(chonk_shelf_peek(sh, good_toks, 128u, NULL, NULL, NULL) == CHONK_SHELF_OK);
 
-        /* Verify Fix #1: Turn 1 prompt=140 + gen=150 -> ends mid-page at 290 (290%64==34!=0).
+        /* Verify Fix #1 + in-place L1 dedup: Turn 1 prompt=140 + gen=150 -> ends
+         * mid-page at 290 (290%64==34!=0). Prefill saves 128, then finish_slot()
+         * replaces 128 in-place with 256 (0 spills, occupies only 1 L1 slot!).
          * Turn 2 follow-up MUST hit 256 tokens in L1 RAM (NOT 128!) AND keep MTP active! */
         int32_t turn1_p[140];
         for (int i = 0; i < 140; i++) turn1_p[i] = 7000 + i;
@@ -1105,6 +1107,9 @@ int main(void) {
         assert(chonk_sched_submit(sc, &rq1, NULL) == CHONK_SCHED_OK);
         while (chonk_sched_step(sc) > 0) {}
         assert(r1.done && r1.n_toks == 150u);
+        chonk_sched_stats_t st_t1;
+        chonk_sched_get_stats(sc, &st_t1);
+        assert(st_t1.shelf_spills == 0u);
 
         int32_t turn2_p[310];
         memcpy(turn2_p, turn1_p, sizeof(turn1_p));
@@ -1124,6 +1129,7 @@ int main(void) {
         while (chonk_sched_step(sc) > 0) {}
         chonk_sched_get_stats(sc, &st_post);
         assert(r2.done && r2.cache_src == CHONK_CACHE_L1_RAM && r2.cache_read == 256u);
+        assert(st_post.shelf_spills == 0u); /* Turn 1 (1 slot) + Turn 2 (1 slot) fit in max_ram_ckpts=2 with 0 spills! */
         assert(st_post.mtp_rounds > st_pre.mtp_rounds && st_post.mtp_accepted > st_pre.mtp_accepted);
 
         /* Verify Fix #2: Evict turn1/turn2 L1 entries via async L2 spill, then resume turn1 from L2! */

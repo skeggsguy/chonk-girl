@@ -224,6 +224,12 @@ int chonk_prefix_insert(chonk_prefix_tree_t *tree, const int32_t *tokens,
                         const uint8_t *has_image_page,
                         bool attach_ckpt, uint64_t ckpt_id);
 
+/* Clear a checkpoint tag on the exact `n_pages` terminal node if it still
+ * matches `ckpt_id` (used when replacing a request's prefill-only L1 entry
+ * in-place with its longer end-of-decode checkpoint). */
+void chonk_prefix_clear_ckpt(chonk_prefix_tree_t *tree, const int32_t *tokens,
+                             uint32_t n_pages, uint64_t ckpt_id);
+
 /*
  * Evict toward `target_free` freed pages: refcount-1 LRU leaves FIRST (a leaf
  * whose ppage refcount == 1, i.e. only the tree holds it). Shared nodes

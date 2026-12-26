@@ -371,33 +371,28 @@ int chonk_shelf_put(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
     const uint64_t hash = fnv1a64(tokens, (size_t)n_tokens * 4);
     int rc = CHONK_SHELF_OK;
 
+    /* Phase 1: Tiny critical section to check quota and reserve unique tmp seq. */
     pthread_mutex_lock(&s->lock);
     if (entry_bytes > s->max_bytes) {
-        rc = CHONK_SHELF_EBIG;              /* refuse cleanly, evict nothing */
-        goto out;
+        pthread_mutex_unlock(&s->lock);
+        return CHONK_SHELF_EBIG;            /* refuse cleanly, evict nothing */
     }
-    for (shelf_entry *e = s->mru; e;) {     /* replace same-identity entry */
-        shelf_entry *next = e->next;
-        if (e->hash == hash && e->n_tokens == n_tokens)
-            drop_entry(s, e);
-        e = next;
-    }
-    while (s->lru && s->stats.used_bytes + entry_bytes > s->max_bytes) {
-        drop_entry(s, s->lru);
-        s->stats.evictions++;
-    }
+    uint64_t seq = s->seq++;
+    pthread_mutex_unlock(&s->lock);
 
+    /* Phase 2: 100% OFF-LOCK CRC, tmp file write_all() + fsync(), and entry alloc
+     * so /health (chonk_shelf_stats), chonk_shelf_peek(), and chonk_shelf_get()
+     * never block behind a 500-1200 MB SSD spill! */
     char tmp_path[PATH_MAX], final_path[PATH_MAX];
     snprintf(tmp_path, sizeof tmp_path, "%s/.tmp.%016llx.%ld.%llu", s->dir,
              (unsigned long long)hash, (long)getpid(),
-             (unsigned long long)s->seq++);
+             (unsigned long long)seq);
     snprintf(final_path, sizeof final_path, "%s/%016llx_%u.chks", s->dir,
              (unsigned long long)hash, n_tokens);
     int fd = open_nocache(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) {
-        rc = CHONK_SHELF_EIO;
-        goto out;
-    }
+    if (fd < 0)
+        return CHONK_SHELF_EIO;
+
     uint32_t crc = crc32_buf(0, tokens, (size_t)n_tokens * 4);
     crc = crc32_buf(crc, recr, recr_bytes);
     crc = crc32_buf(crc, kv, kv_bytes);
@@ -411,26 +406,23 @@ int chonk_shelf_put(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
         write_all(fd, mtp, mtp_bytes) || fsync(fd)) {
         close(fd);
         unlink(tmp_path);
-        rc = CHONK_SHELF_EIO;
-        goto out;
+        return CHONK_SHELF_EIO;
     }
     close(fd);
-    if (rename(tmp_path, final_path) != 0) {
-        unlink(tmp_path);
-        rc = CHONK_SHELF_EIO;
-        goto out;
-    }
 
     shelf_entry *e = calloc(1, sizeof *e);
-    e->path = malloc(strlen(final_path) + 1);
-    e->tokens = n_tokens ? malloc((size_t)n_tokens * 4) : NULL;
-    if (!e->path || (n_tokens && !e->tokens)) {
-        free(e->path);
-        free(e->tokens);
-        free(e);
-        unlink(final_path);
-        rc = CHONK_SHELF_ENOMEM;
-        goto out;
+    if (e) {
+        e->path = malloc(strlen(final_path) + 1);
+        e->tokens = n_tokens ? malloc((size_t)n_tokens * 4) : NULL;
+    }
+    if (!e || !e->path || (n_tokens && !e->tokens)) {
+        if (e) {
+            free(e->path);
+            free(e->tokens);
+            free(e);
+        }
+        unlink(tmp_path);
+        return CHONK_SHELF_ENOMEM;
     }
     memcpy(e->path, final_path, strlen(final_path) + 1);
     if (n_tokens)
@@ -442,6 +434,25 @@ int chonk_shelf_put(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
     e->mtp_bytes = mtp_bytes;
     e->total_bytes = entry_bytes;
     e->mtime = time(NULL);
+
+    /* Phase 3: Tiny critical section for LRU trim, atomic rename, and index insert. */
+    pthread_mutex_lock(&s->lock);
+    for (shelf_entry *cur = s->mru; cur;) { /* replace same-identity entry */
+        shelf_entry *next = cur->next;
+        if (cur->hash == hash && cur->n_tokens == n_tokens)
+            drop_entry(s, cur);
+        cur = next;
+    }
+    while (s->lru && s->stats.used_bytes + entry_bytes > s->max_bytes) {
+        drop_entry(s, s->lru);
+        s->stats.evictions++;
+    }
+    if (rename(tmp_path, final_path) != 0) {
+        unlink(tmp_path);
+        entry_free(e);
+        rc = CHONK_SHELF_EIO;
+        goto out;
+    }
     list_push_front(s, e);
     s->stats.entry_count++;
     s->stats.used_bytes += entry_bytes;

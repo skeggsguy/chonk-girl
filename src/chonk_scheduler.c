@@ -76,6 +76,8 @@ typedef struct sched_req_item {
     void                  *dec_ckpt_gdp;       /* [gdp_state_bytes], lazy */
     float                 *dec_ckpt_mtp_h;     /* [mtp_h_dim], lazy       */
     bool                   dec_ckpt_mtp_valid;
+    uint64_t               last_ckpt_id;       /* latest L1 ckpt saved by THIS req */
+    uint32_t               last_ckpt_pages;    /* page count of last_ckpt_id       */
     bool                   cancelled;
     chonk_sched_mask_fn    mask_fn;
     chonk_sched_token_cb   on_token;
@@ -680,6 +682,13 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     }
     if (n_full == 0 || n_tok > r->n_tokens) return;
 
+    /* Skip redundant save at the same page count when this request's latest
+     * checkpoint is already live in L1 (avoids double L1/SIGTERM saves). */
+    if (r->last_ckpt_id != 0 && n_full <= r->last_ckpt_pages &&
+        ckpt_find(s, r->last_ckpt_id) != NULL) {
+        return;
+    }
+
     /* Never cache pages spanning image-pad tokens (multimodal CoW rule). */
     uint8_t *img_pages = NULL;
     if (r->has_image_mask) {
@@ -704,6 +713,16 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     uint32_t got = 0;
     if (s->be.get_pages(s->be.ctx, sl->slot_id, ppages, n_full, &got) != 0 || got < n_full) {
         free(ppages); free(img_pages); return;
+    }
+
+    /* Replace this request's own earlier prefill-only L1 entry in-place (without
+     * spilling it to SSD!) when saving a strictly longer post-reply boundary:
+     * doubles effective L1 session capacity (8 vs 4) and cuts SSD spills ~2x! */
+    if (r->last_ckpt_id != 0 && n_full > r->last_ckpt_pages) {
+        chonk_prefix_clear_ckpt(s->ptree, r->tokens, r->last_ckpt_pages, r->last_ckpt_id);
+        ckpt_evict_by_id(s, r->last_ckpt_id, false /* drop superseded entry, no spill */);
+        r->last_ckpt_id    = 0;
+        r->last_ckpt_pages = 0;
     }
 
     /* Enforce L1 RAM checkpoint cap by spilling oldest entry to L2 shelf (async!). */
@@ -802,6 +821,8 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
                             true, entry.id) == CHONK_KV_OK &&
         s->ckpt_count < s->ckpt_cap) {
         s->ckpts[s->ckpt_count++] = entry;
+        r->last_ckpt_id    = entry.id;
+        r->last_ckpt_pages = n_full;
     } else {
         ckpt_free_entry(s, &entry);
     }
