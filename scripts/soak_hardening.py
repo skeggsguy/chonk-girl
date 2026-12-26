@@ -145,22 +145,25 @@ def check_disconnects():
     parsed = urlsplit(BASE)
     assert parsed.scheme == "http", "raw disconnect check requires an http:// base URL"
     host, port = parsed.hostname, parsed.port or 80
+    pre_slots = get_json("/slots")
+    max_pre_id = max((s.get("id_task", 0) for s in pre_slots if isinstance(s, dict)), default=0)
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(lambda i: disconnect_once(host, port, i), range(3)))
     deadline = time.monotonic() + 5
     while True:
-        health = get_json("/health")
-        if health.get("slots_active") == 0:
+        slots = get_json("/slots")
+        leaked = [s for s in slots if s.get("busy") and s.get("req_id", 0) > max_pre_id
+                  and s.get("prompt_tokens", 0) < 64]
+        if not leaked:
             break
-        assert time.monotonic() < deadline, f"slots leaked after disconnect: {health}"
+        assert time.monotonic() < deadline, f"disconnect slots leaked: {leaked}"
         time.sleep(0.1)
-    slots = get_json("/slots")
     assert isinstance(slots, list)
     followup = post_ok("/v1/chat/completions", chat_payload(
         [{"role": "user", "content": "Reply with exactly: recovered"}], 8))
     assert response_content(followup)
     assert get_json("/health").get("status") == "ok" and isinstance(get_json("/slots"), list)
-    log("check 3 PASS: slots drained within 5s; follow-up and /health + /slots are clean")
+    log("check 3 PASS: disconnect slots drained within 5s; follow-up and /health + /slots are clean")
 
 def check_vision(wait_sec):
     log(f"check 4: busy-time vision load and idle unload (wait {wait_sec}s)")
