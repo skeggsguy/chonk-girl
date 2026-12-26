@@ -399,6 +399,7 @@ typedef struct srv_req_ctx {
     uint32_t             prompt_tokens;
     uint32_t             completion_tokens;
     uint32_t             cache_read_tokens;
+    chonk_cache_source_t cache_source;
     bool                 finished;
 } srv_req_ctx_t;
 
@@ -1300,13 +1301,16 @@ static void srv_log_request(srv_req_ctx_t *rc, chonk_finish_reason_t reason) {
     localtime_r(&now_sec, &tm_now);
     uint32_t new_tokens = rc->prompt_tokens > rc->cache_read_tokens
                               ? rc->prompt_tokens - rc->cache_read_tokens : 0u;
+    const char *cache_src = "miss";
+    if (rc->cache_source == CHONK_CACHE_L1_RAM) cache_src = "l1";
+    else if (rc->cache_source == CHONK_CACHE_L2_SHELF) cache_src = "l2";
     fprintf(stderr,
-            "[req %02d:%02d:%02d] #%llu api=%s lane=%s prompt=%u (cached=%u new=%u) gen=%u ttft=%.1fms tps=%.1f end=%s\n",
+            "[req %02d:%02d:%02d] #%llu api=%s lane=%s prompt=%u (cached=%u src=%s new=%u) gen=%u ttft=%.1fms tps=%.1f end=%s\n",
             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
             (unsigned long long)rc->req_id,
             rc->api == API_OPENAI ? "openai" : "anthropic",
             rc->lane == CHONK_LANE_UTILITY ? "utility" : "main",
-            rc->prompt_tokens, rc->cache_read_tokens, new_tokens,
+            rc->prompt_tokens, rc->cache_read_tokens, cache_src, new_tokens,
             rc->completion_tokens, ttft, tps, end);
     fflush(stderr);
 }
@@ -1315,10 +1319,10 @@ static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
                            chonk_finish_reason_t reason, uint32_t prompt_tokens,
                            uint32_t cache_read_tokens, chonk_cache_source_t cache_source,
                            void *user) {
-    (void)cache_source;
     srv_req_ctx_t *rc = (srv_req_ctx_t *)user;
     rc->prompt_tokens = prompt_tokens;
     rc->cache_read_tokens = cache_read_tokens;
+    rc->cache_source = cache_source;
     if (tok_id >= 0) srv_note_slot(rc);
 
     if (tok_id >= 0 && tok_id != rc->srv->eos_id) {
@@ -2266,18 +2270,25 @@ static int srv_tokenize_image_prompt(chonk_server_t *srv,
     if (srv_tokenize_text_segment(srv, cursor, strlen(cursor), first_segment, &vec) != 0 ||
         vec.n == 0 || vec.n > UINT32_MAX) goto fail;
 
-    uint8_t *mask = (uint8_t *)calloc(vec.n, 1);
-    if (!mask) goto fail;
-    for (uint32_t i = 0; i < emitted; i++) {
-        for (uint32_t t = 0; t < spans[i].n_tokens; t++) {
-            size_t at = (size_t)spans[i].pos + t;
-            if (at < vec.n) mask[at] = 1u;
-        }
-    }
+    /*
+     * IMPORTANT — keep *out_mask = NULL here (do NOT populate has_image_mask):
+     * Every image token above is already encoded as a deterministic 128-bit
+     * content-hashed negative synthetic token ID (real vocab IDs are >= 0),
+     * so two different images can never collide in the L1 CoW prefix tree or
+     * L2 SSD shelf, while identical screenshots across turns match cleanly.
+     *
+     * Passing a non-NULL has_image_mask tells chonk_scheduler to treat image
+     * positions as opaque/colliding placeholders:
+     *   - L1 chonk_prefix_match() stops strictly before the first image page,
+     *   - L2 chonk_shelf_peek()/get_stream() is skipped entirely (!r->has_image_mask),
+     *   - save_slot_checkpoint() refuses to save any checkpoint past the image.
+     * Regression note (Wave 2a / 3b1f022): populating *out_mask broke L1/L2
+     * caching for every multi-turn session that had ever contained an image.
+     */
     free(used);
     *out_ids = vec.ids;
     *out_n = (uint32_t)vec.n;
-    *out_mask = mask;
+    *out_mask = NULL;
     *out_spans = spans;
     *out_n_spans = emitted;
     return 0;

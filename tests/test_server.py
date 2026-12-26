@@ -16,6 +16,10 @@ BIN = SERVER_BIN
 TINY_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 )
+# Distinct 1x1 blue PNG for cross-image prefix collision checks.
+TINY_PNG_B64_ALT = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
+)
 
 
 def free_port():
@@ -649,7 +653,108 @@ def main():
             f"expected vision cache miss when switching low -> max, got {vef_max['usage']}"
         )
 
-        print("test_server.py: ALL 25 CONTRACT SCENARIOS PASSED")
+        # 26. Multimodal L1 RAM & L2 SSD shelf prefix caching past an image,
+        # collision safety across distinct images, and [req ...] src=l1|l2|miss logs.
+        vision_shelf_dir = tempfile.mkdtemp(prefix="chonk_srv_vision_shelf_")
+        vsrv = None
+        try:
+            vport1 = free_port()
+            vsrv = start_server(vport1, vision_shelf_dir)
+            pre_img = "System and history prefix before screenshot. " * 2
+            post_img = "Post-screenshot conversation turns extending past multiple KV pages. " * 14
+            v_turn1_msgs = [
+                {"role": "user", "content": [
+                    {"type": "text", "text": pre_img},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{TINY_PNG_B64}"}},
+                ]},
+                {"role": "assistant", "content": post_img},
+                {"role": "user", "content": "Follow-up one after screenshot."},
+            ]
+            st, vr1 = req_json(vport1, "POST", "/v1/chat/completions", {
+                "messages": v_turn1_msgs,
+                "max_tokens": 8,
+            })
+            assert st == 200
+            assert vr1["usage"]["prompt_tokens"] >= 192, vr1["usage"]
+            assert vr1["usage"]["prompt_tokens_details"]["cached_tokens"] == 0, vr1["usage"]
+
+            # Turn 2 with the SAME screenshot must hit L1 RAM strictly PAST the image.
+            st, vh_before = req_json(vport1, "GET", "/health")
+            assert st == 200
+            v_turn2_msgs = v_turn1_msgs + [
+                {"role": "assistant", "content": "Hello world!"},
+                {"role": "user", "content": "Follow-up two continuing the same vision session."},
+            ]
+            st, vr2 = req_json(vport1, "POST", "/v1/chat/completions", {
+                "messages": v_turn2_msgs,
+                "max_tokens": 8,
+            })
+            assert st == 200
+            l1_cached = vr2["usage"]["prompt_tokens_details"]["cached_tokens"]
+            assert l1_cached >= 192, f"expected L1 cache hit past image (>=192), got {vr2['usage']}"
+            st, vh_after = req_json(vport1, "GET", "/health")
+            assert st == 200 and vh_after["l1_ram_hits"] == vh_before["l1_ram_hits"] + 1, vh_after
+
+            # A DIFFERENT image at the same position must NOT falsely match past the image.
+            v_diff_msgs = [
+                {"role": "user", "content": [
+                    {"type": "text", "text": pre_img},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{TINY_PNG_B64_ALT}"}},
+                ]},
+                {"role": "assistant", "content": post_img},
+                {"role": "user", "content": "Follow-up one after screenshot."},
+            ]
+            st, vdiff = req_json(vport1, "POST", "/v1/chat/completions", {
+                "messages": v_diff_msgs,
+                "max_tokens": 8,
+            })
+            assert st == 200
+            diff_cached = vdiff["usage"]["prompt_tokens_details"]["cached_tokens"]
+            assert diff_cached < 64, (
+                f"different image must not collide past image page, got cached={diff_cached}"
+            )
+
+            # Flush L1 -> L2 SSD shelf via clean SIGTERM and verify miss/l1 log lines.
+            vsrv.send_signal(signal.SIGTERM)
+            assert vsrv.wait(timeout=5) == 0
+            err1 = vsrv.stderr.read().decode("utf-8", "replace")
+            vsrv = None
+            assert "src=miss " in err1, f"expected src=miss in server log:\n{err1}"
+            assert "src=l1 " in err1, f"expected src=l1 in server log:\n{err1}"
+
+            # Restart fresh server on the same shelf_dir (empty L1 RAM) and resume
+            # the image-bearing session: must hit L2 SSD shelf past the image!
+            vport2 = free_port()
+            vsrv = start_server(vport2, vision_shelf_dir)
+            v_turn3_msgs = v_turn2_msgs + [
+                {"role": "assistant", "content": "Hello world!"},
+                {"role": "user", "content": "Resumed after restart — must restore from L2 SSD shelf."},
+            ]
+            st, vr3 = req_json(vport2, "POST", "/v1/chat/completions", {
+                "messages": v_turn3_msgs,
+                "max_tokens": 8,
+            })
+            assert st == 200
+            l2_cached = vr3["usage"]["prompt_tokens_details"]["cached_tokens"]
+            assert l2_cached >= 192, f"expected L2 SSD shelf hit past image (>=192), got {vr3['usage']}"
+            st, vh_l2 = req_json(vport2, "GET", "/health")
+            assert st == 200 and vh_l2["l2_shelf_hits"] >= 1, vh_l2
+
+            vsrv.send_signal(signal.SIGTERM)
+            assert vsrv.wait(timeout=5) == 0
+            err2 = vsrv.stderr.read().decode("utf-8", "replace")
+            vsrv = None
+            assert "src=l2 " in err2, f"expected src=l2 in restarted server log:\n{err2}"
+        finally:
+            if vsrv is not None and vsrv.poll() is None:
+                vsrv.send_signal(signal.SIGTERM)
+                try:
+                    vsrv.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    vsrv.kill()
+            shutil.rmtree(vision_shelf_dir, ignore_errors=True)
+
+        print("test_server.py: ALL 26 CONTRACT SCENARIOS PASSED")
     finally:
         if srv is not None and srv.poll() is None:
             srv.send_signal(signal.SIGTERM)
