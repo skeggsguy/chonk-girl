@@ -38,6 +38,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <math.h>
+#include <ctype.h>
+#include <limits.h>
+
 #include <json-c/json.h>
 
 #include "chonk_chat.h"
@@ -58,6 +62,8 @@
 #define SRV_KEEPALIVE_SEC     15
 #define SRV_WAKE_IDENT        1u
 #define SRV_TIMER_IDENT       2u
+#define SRV_MAX_STOP_SEQS     16u
+#define SRV_MAX_STOP_LEN      128u
 
 static uint64_t monotonic_sec(void) {
     struct timespec ts;
@@ -160,7 +166,7 @@ typedef struct mock_engine {
     uint32_t         n_slots;
     uint32_t         slot_pos[CHONK_MAX_SLOTS];
     uint32_t         slot_step[CHONK_MAX_SLOTS];
-    int32_t          slot_mode[CHONK_MAX_SLOTS]; /* 0=think+text, 1=tool, 2=json, 3=fail decode */
+    int32_t          slot_mode[CHONK_MAX_SLOTS]; /* 0=text, 1=tool, 2=json, 3=error, 4=truncated tool */
     uint32_t         slot_pages[CHONK_MAX_SLOTS][64];
     uint32_t         slot_n_pages[CHONK_MAX_SLOTS];
     uint32_t         delay_ms;
@@ -184,14 +190,17 @@ static void mock_fill_logits(mock_engine_t *m, uint32_t sl, float *out) {
     /* Scripted deterministic token sequences:
      *   mode 0 (default): [THINK] "Let " "me " "think" "." [/THINK] "Hello" " world" "!" </s>
      *   mode 1 (tool):    [THINK] "Let " "think" [/THINK] [TOOL_CALLS] "read_file" [ARGS] "{\"path\":" "\"main.c\"" "}" </s>
-     *   mode 2 (json):    "{" "\"a\":1" "}" </s> */
+     *   mode 2 (json):    "{" "\"a\":1" "}"
+     *   mode 4 (truncated tool): tool name + partial JSON arguments, then length </s> */
     static const int32_t seq0[] = { 3, 8, 9, 10, 11, 4, 12, 13, 14, MOCK_EOS };
     static const int32_t seq1[] = { 3, 8, 10, 4, 5, 16, 6, 17, 18, 19, MOCK_EOS };
     static const int32_t seq2[] = { 28, 29, 30, MOCK_EOS };
+    static const int32_t seq4[] = { 5, 16, 6, 17, 17, 17, 17, 17, 17, 17 };
     const int32_t *seq = seq0;
     uint32_t slen = (uint32_t)(sizeof(seq0) / sizeof(seq0[0]));
     if (m->slot_mode[sl] == 1) { seq = seq1; slen = (uint32_t)(sizeof(seq1) / sizeof(seq1[0])); }
     else if (m->slot_mode[sl] == 2) { seq = seq2; slen = (uint32_t)(sizeof(seq2) / sizeof(seq2[0])); }
+    else if (m->slot_mode[sl] == 4) { seq = seq4; slen = (uint32_t)(sizeof(seq4) / sizeof(seq4[0])); }
 
     uint32_t st = m->slot_step[sl]++;
     int32_t want = (st < slen) ? seq[st] : MOCK_EOS;
@@ -231,6 +240,8 @@ static int mock_slot_prefill(void *ctx, uint32_t sl, const int32_t *tokens,
     if (mock_toks_contain_ascii(tokens, n_tokens, "trigger_error")) return -1;
     if (mock_toks_contain_ascii(tokens, n_tokens, "trigger_mid_error")) {
         m->slot_mode[sl] = 3;
+    } else if (mock_toks_contain_ascii(tokens, n_tokens, "trigger_trunc_tool")) {
+        m->slot_mode[sl] = 4;
     } else if (mock_toks_contain_ascii(tokens, n_tokens, "read_file")) m->slot_mode[sl] = 1;
     else if (mock_toks_contain_ascii(tokens, n_tokens, "json_mode")) m->slot_mode[sl] = 2;
     m->slot_pos[sl] += n_tokens;
@@ -343,6 +354,21 @@ typedef struct srv_req_ctx {
     bool                 include_usage;
     char                 resp_id[64];
     int64_t              created_ts;
+    chonk_lane_t         lane;
+    int                  slot_id;
+    uint64_t             submit_ns;
+    uint64_t             first_tok_ns;
+
+    /* String stop sequences and the streaming holdback tail. */
+    char                 stop_seqs[SRV_MAX_STOP_SEQS][SRV_MAX_STOP_LEN + 1u];
+    size_t               stop_lens[SRV_MAX_STOP_SEQS];
+    uint32_t             n_stop_seqs;
+    size_t               max_stop_len;
+    sbuf_t               stop_holdback;
+    bool                 stop_seq_matched;
+    char                 matched_stop_seq[SRV_MAX_STOP_LEN + 1u];
+    size_t               matched_stop_len;
+    uint32_t             valid_tools;
 
     /* Token decode + chat stream parser */
     chonk_utf8_carry_t   utf8;
@@ -394,6 +420,11 @@ typedef struct srv_conn {
     size_t          header_end;
     size_t          content_len;
     bool            headers_parsed;
+    bool            chunked;
+    size_t          chunk_pos;
+    size_t          chunk_remaining;
+    int             chunk_state; /* 0=size, 1=data, 2=data-CR, 3=data-LF, 4=trailers */
+    sbuf_t          decoded_body;
 
     /* Outgoing write queue (guarded by srv->io_mu when engine pushes) */
     sbuf_t          outbuf;
@@ -499,6 +530,7 @@ typedef struct chonk_server {
     int32_t            in_flight_reads;
     uint64_t           next_gen;
     uint64_t           next_resp_seq;
+    int64_t            last_id_task[CHONK_MAX_SLOTS];
 } chonk_server_t;
 
 /* ------------------------------------------------------------------ */
@@ -534,6 +566,7 @@ static const char kSseHeaders[] =
     "Cache-Control: no-cache\r\n"
     "Connection: close\r\n"
     "X-Accel-Buffering: no\r\n"
+    "Access-Control-Allow-Origin: *\r\n"
     "\r\n";
 
 /* io_mu must already be held. Returns a request ID to cancel after unlocking. */
@@ -598,6 +631,7 @@ static void send_http_json_gen(chonk_server_t *srv, int idx, uint64_t gen,
                         "Content-Type: application/json\r\n"
                         "Content-Length: %zu\r\n"
                         "Connection: close\r\n"
+                        "Access-Control-Allow-Origin: *\r\n"
                         "\r\n",
                         status, reason, blen);
     uint64_t cancel_id = 0u;
@@ -616,6 +650,24 @@ static void send_http_json(chonk_server_t *srv, int idx, int status,
     uint64_t gen = srv->conns[idx].gen;
     pthread_mutex_unlock(&srv->io_mu);
     send_http_json_gen(srv, idx, gen, status, reason, json_body);
+}
+
+static void send_http_options(chonk_server_t *srv, int idx) {
+    static const char hdr[] =
+        "HTTP/1.1 204 No Content\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Lane, x-api-key, anthropic-version, anthropic-beta, x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout\r\n"
+        "Access-Control-Max-Age: 86400\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    pthread_mutex_lock(&srv->io_mu);
+    uint64_t gen = srv->conns[idx].gen;
+    uint64_t cancel_id = conn_enqueue_locked(srv, idx, gen, hdr, sizeof(hdr) - 1u, true);
+    pthread_mutex_unlock(&srv->io_mu);
+    if (cancel_id != 0u) chonk_sched_cancel(srv->sched, cancel_id);
+    srv_wake_io(srv);
 }
 
 static void send_api_error_gen(chonk_server_t *srv, int idx, uint64_t gen,
@@ -715,7 +767,7 @@ static void anth_open_block(srv_req_ctx_t *rc, anth_blk_kind_t kind,
         json_object_object_add(cb, "type", json_object_new_string("tool_use"));
         json_object_object_add(cb, "id", json_object_new_string(tool_id ? tool_id : "toolu_0"));
         json_object_object_add(cb, "name", json_object_new_string(tool_name ? tool_name : ""));
-        json_object_object_add(cb, "input", json_object_new_object());
+        /* Arguments arrive as input_json_delta; never invent an input object. */
     }
     json_object_object_add(root, "content_block", cb);
     anth_emit_event(rc, "content_block_start", root);
@@ -748,30 +800,120 @@ static void openai_emit_delta(srv_req_ctx_t *rc, json_object *delta, const char 
     json_object_put(root);
 }
 
+static void srv_emit_text(srv_req_ctx_t *rc, const char *data, size_t len) {
+    if (len == 0 || rc->stop_seq_matched) return;
+    if (!rc->stream) {
+        (void)sbuf_append(&rc->acc_text, data, len);
+        return;
+    }
+    if (rc->api == API_OPENAI) {
+        json_object *delta = json_object_new_object();
+        json_object_object_add(delta, "content", json_object_new_string_len(data, (int)len));
+        openai_emit_delta(rc, delta, NULL);
+    } else {
+        anth_open_block(rc, ANTH_BLK_TEXT, NULL, NULL);
+        json_object *root = json_object_new_object();
+        json_object_object_add(root, "type", json_object_new_string("content_block_delta"));
+        json_object_object_add(root, "index", json_object_new_int((int)rc->anth_blk_idx));
+        json_object *d = json_object_new_object();
+        json_object_object_add(d, "type", json_object_new_string("text_delta"));
+        json_object_object_add(d, "text", json_object_new_string_len(data, (int)len));
+        json_object_object_add(root, "delta", d);
+        anth_emit_event(rc, "content_block_delta", root);
+        json_object_put(root);
+    }
+}
+
+static size_t srv_find_stop(const char *haystack, size_t haystack_len,
+                            const char *needle, size_t needle_len) {
+    if (needle_len == 0 || haystack_len < needle_len) return SIZE_MAX;
+    for (size_t i = 0; i + needle_len <= haystack_len; i++) {
+        if (memcmp(haystack + i, needle, needle_len) == 0) return i;
+    }
+    return SIZE_MAX;
+}
+
+static void srv_stop_text(srv_req_ctx_t *rc, const char *data, size_t len) {
+    if (len == 0 || rc->stop_seq_matched) return;
+    if (rc->n_stop_seqs == 0) {
+        srv_emit_text(rc, data, len);
+        return;
+    }
+    if (!sbuf_append(&rc->stop_holdback, data, len)) return;
+
+    size_t best = SIZE_MAX;
+    uint32_t best_idx = 0;
+    for (uint32_t i = 0; i < rc->n_stop_seqs; i++) {
+        size_t at = srv_find_stop(rc->stop_holdback.data, rc->stop_holdback.len,
+                                  rc->stop_seqs[i], rc->stop_lens[i]);
+        if (at != SIZE_MAX && (best == SIZE_MAX || at < best)) {
+            best = at;
+            best_idx = i;
+        }
+    }
+    if (best != SIZE_MAX) {
+        if (best > 0) srv_emit_text(rc, rc->stop_holdback.data, best);
+        rc->stop_seq_matched = true;
+        rc->matched_stop_len = rc->stop_lens[best_idx];
+        memcpy(rc->matched_stop_seq, rc->stop_seqs[best_idx], rc->matched_stop_len);
+        rc->matched_stop_seq[rc->matched_stop_len] = '\0';
+        rc->stop_holdback.len = 0;
+        if (rc->stop_holdback.data) rc->stop_holdback.data[0] = '\0';
+        (void)chonk_sched_cancel(rc->srv->sched, rc->req_id);
+        return;
+    }
+
+    /* Keep max_stop_len-1 bytes so a match spanning any token boundary is seen. */
+    size_t keep = rc->max_stop_len > 0 ? rc->max_stop_len - 1u : 0u;
+    size_t emit_len = rc->stop_holdback.len > keep ? rc->stop_holdback.len - keep : 0u;
+    if (emit_len > 0) {
+        srv_emit_text(rc, rc->stop_holdback.data, emit_len);
+        size_t remaining = rc->stop_holdback.len - emit_len;
+        memmove(rc->stop_holdback.data, rc->stop_holdback.data + emit_len, remaining);
+        rc->stop_holdback.len = remaining;
+        rc->stop_holdback.data[remaining] = '\0';
+    }
+}
+
+static void srv_flush_stop_holdback(srv_req_ctx_t *rc) {
+    if (rc->stop_seq_matched) {
+        rc->stop_holdback.len = 0;
+        return;
+    }
+    if (rc->n_stop_seqs > 0 && rc->stop_holdback.len > 0) {
+        srv_emit_text(rc, rc->stop_holdback.data, rc->stop_holdback.len);
+        rc->stop_holdback.len = 0;
+        if (rc->stop_holdback.data) rc->stop_holdback.data[0] = '\0';
+    }
+}
+
 /* Callback fired by chonk_chat_stream_push() on engine thread. */
 static void on_chat_event(chonk_chat_evt_type_t type, uint32_t tool_idx,
                           const char *tool_id, const char *tool_name,
                           const char *data, size_t len, void *user) {
     srv_req_ctx_t *rc = (srv_req_ctx_t *)user;
+    if (rc->stop_seq_matched) return;
+    if (type == CHONK_EVT_TEXT) {
+        srv_stop_text(rc, data, len);
+        return;
+    }
 
-    if (!rc->stream) {
-        if (type == CHONK_EVT_THINKING) {
-            (void)sbuf_append(&rc->acc_thinking, data, len);
-        } else if (type == CHONK_EVT_TEXT) {
-            (void)sbuf_append(&rc->acc_text, data, len);
-        } else if (type == CHONK_EVT_TOOL_START) {
-            srv_tool_accum_t *nt = (srv_tool_accum_t *)realloc(
-                rc->acc_tools, (size_t)(rc->acc_n_tools + 1u) * sizeof(*nt));
-            if (nt) {
-                rc->acc_tools = nt;
-                srv_tool_accum_t *t = &rc->acc_tools[rc->acc_n_tools++];
-                memset(t, 0, sizeof(*t));
-                snprintf(t->id, sizeof(t->id), "%s", tool_id ? tool_id : "call_0");
-                snprintf(t->name, sizeof(t->name), "%s", tool_name ? tool_name : "");
-            }
-        } else if (type == CHONK_EVT_TOOL_ARGS_DELTA && rc->acc_n_tools > 0) {
-            (void)sbuf_append(&rc->acc_tools[rc->acc_n_tools - 1u].args, data, len);
+    /* Keep a parallel accumulator for terminal validation in both modes. */
+    if (type == CHONK_EVT_TOOL_START) {
+        srv_tool_accum_t *nt = (srv_tool_accum_t *)realloc(
+            rc->acc_tools, (size_t)(rc->acc_n_tools + 1u) * sizeof(*nt));
+        if (nt) {
+            rc->acc_tools = nt;
+            srv_tool_accum_t *t = &rc->acc_tools[rc->acc_n_tools++];
+            memset(t, 0, sizeof(*t));
+            snprintf(t->id, sizeof(t->id), "%s", tool_id ? tool_id : "call_0");
+            snprintf(t->name, sizeof(t->name), "%s", tool_name ? tool_name : "");
         }
+    } else if (type == CHONK_EVT_TOOL_ARGS_DELTA && rc->acc_n_tools > 0) {
+        (void)sbuf_append(&rc->acc_tools[rc->acc_n_tools - 1u].args, data, len);
+    }
+    if (!rc->stream) {
+        if (type == CHONK_EVT_THINKING) (void)sbuf_append(&rc->acc_thinking, data, len);
         return;
     }
 
@@ -874,11 +1016,103 @@ static bool on_sched_mask(uint64_t req_id, uint8_t *mask, int32_t vocab, void *u
 /* Scheduler Token Callback (runs on engine thread)                    */
 /* ------------------------------------------------------------------ */
 
+static json_object *srv_parse_tool_args(const srv_tool_accum_t *tool) {
+    if (!tool->args.data || tool->args.len == 0 || tool->args.len > INT_MAX) return NULL;
+    json_tokener *tok = json_tokener_new();
+    if (!tok) return NULL;
+    json_object *obj = json_tokener_parse_ex(tok, tool->args.data, (int)tool->args.len);
+    enum json_tokener_error err = json_tokener_get_error(tok);
+    size_t end = json_tokener_get_parse_end(tok);
+    while (end < tool->args.len && isspace((unsigned char)tool->args.data[end])) end++;
+    bool valid = (err == json_tokener_success && obj != NULL && end == tool->args.len);
+    json_tokener_free(tok);
+    if (!valid) {
+        if (obj) json_object_put(obj);
+        return NULL;
+    }
+    return obj;
+}
+
+static const char *srv_finish_log_name(chonk_finish_reason_t reason) {
+    switch (reason) {
+        case CHONK_FINISH_LENGTH: return "length";
+        case CHONK_FINISH_STOP: return "stop";
+        case CHONK_FINISH_CANCELLED: return "cancelled";
+        case CHONK_FINISH_ERROR: return "error";
+        default: return "stop";
+    }
+}
+
+static void srv_log_dropped_tool(srv_req_ctx_t *rc, chonk_finish_reason_t reason) {
+    fprintf(stderr,
+            "[server] request %llu slot %d: dropped truncated tool call (finish=%s gen=%u)\n",
+            (unsigned long long)rc->req_id, rc->slot_id, srv_finish_log_name(reason),
+            (unsigned int)rc->completion_tokens);
+    fflush(stderr);
+}
+
+/* Validate at the terminal callback. Non-streaming callers compact the array;
+ * streaming callers only need the valid count for the terminal finish reason. */
+static uint32_t srv_prepare_tools(srv_req_ctx_t *rc, chonk_finish_reason_t reason,
+                                  bool compact) {
+    uint32_t n = rc->acc_n_tools;
+    if (n == 0) {
+        if (rc->chat.has_tool_calls &&
+            (rc->chat.state == CHONK_PSTATE_TOOL_NAME || rc->chat.state == CHONK_PSTATE_TOOL_ARGS)) {
+            srv_log_dropped_tool(rc, reason);
+        }
+        rc->valid_tools = 0;
+        return 0;
+    }
+    bool *keep = (bool *)calloc(n, sizeof(*keep));
+    if (!keep) {
+        if (compact) {
+            for (uint32_t i = 0; i < n; i++) sbuf_free(&rc->acc_tools[i].args);
+            rc->acc_n_tools = 0;
+        }
+        rc->valid_tools = 0;
+        return 0;
+    }
+    if (rc->chat.state == CHONK_PSTATE_TOOL_NAME && rc->chat.has_tool_calls) {
+        srv_log_dropped_tool(rc, reason);
+    }
+    uint32_t valid = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        json_object *args = srv_parse_tool_args(&rc->acc_tools[i]);
+        bool cut_off = (rc->chat.state == CHONK_PSTATE_TOOL_ARGS && i + 1u == n &&
+                        (reason == CHONK_FINISH_LENGTH || !args));
+        if (args && !cut_off) {
+            keep[i] = true;
+            valid++;
+            json_object_put(args);
+        } else {
+            if (args) json_object_put(args);
+            srv_log_dropped_tool(rc, reason);
+        }
+    }
+    if (compact) {
+        uint32_t dst = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (keep[i]) {
+                if (dst != i) rc->acc_tools[dst] = rc->acc_tools[i];
+                dst++;
+            } else {
+                sbuf_free(&rc->acc_tools[i].args);
+            }
+        }
+        rc->acc_n_tools = dst;
+    }
+    free(keep);
+    rc->valid_tools = valid;
+    return valid;
+}
+
 static void req_ctx_free(srv_req_ctx_t *rc) {
     if (!rc) return;
     if (rc->grammar) chonk_grammar_free(rc->grammar);
     sbuf_free(&rc->acc_thinking);
     sbuf_free(&rc->acc_text);
+    sbuf_free(&rc->stop_holdback);
     for (uint32_t i = 0; i < rc->acc_n_tools; i++) sbuf_free(&rc->acc_tools[i].args);
     free(rc->acc_tools);
     free(rc);
@@ -887,7 +1121,7 @@ static void req_ctx_free(srv_req_ctx_t *rc) {
 static void finish_non_streaming(srv_req_ctx_t *rc, chonk_finish_reason_t reason) {
     json_object *root = json_object_new_object();
     if (rc->api == API_OPENAI) {
-        const char *fr = chonk_contract_openai_finish_reason(reason, rc->acc_n_tools > 0);
+        const char *fr = chonk_contract_openai_finish_reason(reason, rc->valid_tools > 0);
 
         json_object_object_add(root, "id", json_object_new_string(rc->resp_id));
         json_object_object_add(root, "object", json_object_new_string("chat.completion"));
@@ -919,7 +1153,8 @@ static void finish_non_streaming(srv_req_ctx_t *rc, chonk_finish_reason_t reason
                 json_object *fn = json_object_new_object();
                 json_object_object_add(fn, "name", json_object_new_string(rc->acc_tools[i].name));
                 json_object_object_add(fn, "arguments",
-                                       json_object_new_string(rc->acc_tools[i].args.data ? rc->acc_tools[i].args.data : "{}"));
+                                       json_object_new_string_len(rc->acc_tools[i].args.data,
+                                                                  (int)rc->acc_tools[i].args.len));
                 json_object_object_add(tc, "function", fn);
                 json_object_array_add(tarr, tc);
             }
@@ -940,7 +1175,8 @@ static void finish_non_streaming(srv_req_ctx_t *rc, chonk_finish_reason_t reason
         json_object_object_add(usage, "prompt_tokens_details", pd);
         json_object_object_add(root, "usage", usage);
     } else {
-        const char *sr = chonk_contract_anthropic_stop_reason(reason, rc->acc_n_tools > 0, false);
+        const char *sr = chonk_contract_anthropic_stop_reason(reason, rc->valid_tools > 0,
+                                                               rc->stop_seq_matched);
 
         json_object_object_add(root, "id", json_object_new_string(rc->resp_id));
         json_object_object_add(root, "type", json_object_new_string("message"));
@@ -967,17 +1203,21 @@ static void finish_non_streaming(srv_req_ctx_t *rc, chonk_finish_reason_t reason
             json_object_object_add(b, "type", json_object_new_string("tool_use"));
             json_object_object_add(b, "id", json_object_new_string(rc->acc_tools[i].id));
             json_object_object_add(b, "name", json_object_new_string(rc->acc_tools[i].name));
-            json_object *inp = NULL;
-            if (rc->acc_tools[i].args.data && rc->acc_tools[i].args.len > 0) {
-                inp = json_tokener_parse(rc->acc_tools[i].args.data);
+            json_object *inp = srv_parse_tool_args(&rc->acc_tools[i]);
+            if (!inp) {
+                json_object_put(b);
+                continue;
             }
-            if (!inp) inp = json_object_new_object();
             json_object_object_add(b, "input", inp);
             json_object_array_add(content, b);
         }
         json_object_object_add(root, "content", content);
         json_object_object_add(root, "stop_reason", json_object_new_string(sr));
-        json_object_object_add(root, "stop_sequence", NULL);
+        json_object_object_add(root, "stop_sequence",
+                               rc->stop_seq_matched
+                                   ? json_object_new_string_len(rc->matched_stop_seq,
+                                                                (int)rc->matched_stop_len)
+                                   : NULL);
 
         json_object *usage = json_object_new_object();
         json_object_object_add(usage, "input_tokens", json_object_new_int64((int64_t)rc->prompt_tokens));
@@ -987,22 +1227,7 @@ static void finish_non_streaming(srv_req_ctx_t *rc, chonk_finish_reason_t reason
     }
 
     const char *body = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
-    size_t blen = strlen(body);
-    char hdr[512];
-    int hlen = snprintf(hdr, sizeof(hdr),
-                        "HTTP/1.1 200 OK\r\n"
-                        "Content-Type: application/json\r\n"
-                        "Content-Length: %zu\r\n"
-                        "Connection: close\r\n"
-                        "\r\n", blen);
-    uint64_t cancel_id = 0u;
-    pthread_mutex_lock(&rc->srv->io_mu);
-    uint64_t first_cancel = conn_enqueue_locked(rc->srv, rc->conn_idx, rc->conn_gen, hdr, (size_t)hlen, false);
-    uint64_t second_cancel = conn_enqueue_locked(rc->srv, rc->conn_idx, rc->conn_gen, body, blen, true);
-    cancel_id = first_cancel != 0u ? first_cancel : second_cancel;
-    pthread_mutex_unlock(&rc->srv->io_mu);
-    if (cancel_id != 0u) chonk_sched_cancel(rc->srv->sched, cancel_id);
-    srv_wake_io(rc->srv);
+    send_http_json_gen(rc->srv, rc->conn_idx, rc->conn_gen, 200, "OK", body);
     json_object_put(root);
 }
 
@@ -1038,6 +1263,54 @@ static void finish_with_error(srv_req_ctx_t *rc) {
     }
 }
 
+static void srv_note_slot(srv_req_ctx_t *rc) {
+    chonk_sched_slot_info_t info[CHONK_MAX_SLOTS];
+    uint32_t n = chonk_sched_get_slots(rc->srv->sched, info, CHONK_MAX_SLOTS);
+    pthread_mutex_lock(&rc->srv->io_mu);
+    for (uint32_t i = 0; i < n; i++) {
+        if (info[i].busy && info[i].req_id == rc->req_id && info[i].req_id > 0) {
+            rc->slot_id = (int)info[i].slot_id;
+            rc->lane = info[i].lane;
+            rc->srv->last_id_task[info[i].slot_id] = (int64_t)info[i].req_id;
+        }
+    }
+    pthread_mutex_unlock(&rc->srv->io_mu);
+}
+
+static void srv_log_request(srv_req_ctx_t *rc, chonk_finish_reason_t reason) {
+    uint64_t now = monotonic_ns();
+    double ttft = 0.0;
+    double tps = 0.0;
+    if (rc->first_tok_ns > 0 && rc->first_tok_ns >= rc->submit_ns) {
+        ttft = (double)(rc->first_tok_ns - rc->submit_ns) / 1000000.0;
+    }
+    uint64_t elapsed_start = rc->first_tok_ns ? rc->first_tok_ns : rc->submit_ns;
+    if (elapsed_start > 0 && now > elapsed_start) {
+        tps = (double)rc->completion_tokens * 1000000000.0 / (double)(now - elapsed_start);
+    }
+    const char *end = "stop";
+    if (reason == CHONK_FINISH_ERROR) end = "error";
+    else if (reason == CHONK_FINISH_LENGTH) end = "length";
+    else if (reason == CHONK_FINISH_CANCELLED && !rc->stop_seq_matched) end = "cancelled";
+    else if (rc->stop_seq_matched) end = "stop_sequence";
+    else if (rc->valid_tools > 0) end = "tool_calls";
+
+    time_t now_sec = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now_sec, &tm_now);
+    uint32_t new_tokens = rc->prompt_tokens > rc->cache_read_tokens
+                              ? rc->prompt_tokens - rc->cache_read_tokens : 0u;
+    fprintf(stderr,
+            "[req %02d:%02d:%02d] #%llu api=%s lane=%s prompt=%u (cached=%u new=%u) gen=%u ttft=%.1fms tps=%.1f end=%s\n",
+            tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
+            (unsigned long long)rc->req_id,
+            rc->api == API_OPENAI ? "openai" : "anthropic",
+            rc->lane == CHONK_LANE_UTILITY ? "utility" : "main",
+            rc->prompt_tokens, rc->cache_read_tokens, new_tokens,
+            rc->completion_tokens, ttft, tps, end);
+    fflush(stderr);
+}
+
 static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
                            chonk_finish_reason_t reason, uint32_t prompt_tokens,
                            uint32_t cache_read_tokens, chonk_cache_source_t cache_source,
@@ -1046,8 +1319,10 @@ static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
     srv_req_ctx_t *rc = (srv_req_ctx_t *)user;
     rc->prompt_tokens = prompt_tokens;
     rc->cache_read_tokens = cache_read_tokens;
+    if (tok_id >= 0) srv_note_slot(rc);
 
     if (tok_id >= 0 && tok_id != rc->srv->eos_id) {
+        if (rc->first_tok_ns == 0) rc->first_tok_ns = monotonic_ns();
         rc->completion_tokens++;
         uint8_t raw[256];
         size_t raw_len = 0;
@@ -1084,19 +1359,29 @@ static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
     }
 
     if (is_done) {
-        if (reason == CHONK_FINISH_ERROR) {
+        chonk_finish_reason_t final_reason = reason;
+        if (reason == CHONK_FINISH_CANCELLED && rc->stop_seq_matched) {
+            final_reason = CHONK_FINISH_STOP;
+        }
+        if (final_reason == CHONK_FINISH_ERROR) {
+            (void)srv_prepare_tools(rc, final_reason, !rc->stream);
             finish_with_error(rc);
         } else {
             char tail[16];
             size_t tlen = chonk_tok_utf8_stream_flush(&rc->utf8, tail, sizeof(tail));
             if (tlen > 0) chonk_chat_stream_push(&rc->chat, tail, tlen);
             chonk_chat_stream_flush(&rc->chat);
+            if (final_reason == CHONK_FINISH_CANCELLED && rc->stop_seq_matched) {
+                final_reason = CHONK_FINISH_STOP;
+            }
+            (void)srv_prepare_tools(rc, final_reason, !rc->stream);
+            if (final_reason != CHONK_FINISH_CANCELLED) srv_flush_stop_holdback(rc);
 
-            if (reason != CHONK_FINISH_CANCELLED) {
+            if (final_reason != CHONK_FINISH_CANCELLED) {
                 if (!rc->stream) {
-                    finish_non_streaming(rc, reason);
+                    finish_non_streaming(rc, final_reason);
                 } else if (rc->api == API_OPENAI) {
-                    const char *fr = chonk_contract_openai_finish_reason(reason, rc->chat.has_tool_calls);
+                    const char *fr = chonk_contract_openai_finish_reason(final_reason, rc->valid_tools > 0);
                     openai_emit_delta(rc, json_object_new_object(), fr);
 
                     /* Final usage chunk (always included when stream_options.include_usage or default) */
@@ -1126,13 +1411,18 @@ static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
                 } else {
                     anth_ensure_started(rc);
                     anth_close_block(rc);
-                    const char *sr = chonk_contract_anthropic_stop_reason(reason, rc->chat.has_tool_calls, false);
+                    const char *sr = chonk_contract_anthropic_stop_reason(final_reason, rc->valid_tools > 0,
+                                                                           rc->stop_seq_matched);
 
                     json_object *md = json_object_new_object();
                     json_object_object_add(md, "type", json_object_new_string("message_delta"));
                     json_object *d = json_object_new_object();
                     json_object_object_add(d, "stop_reason", json_object_new_string(sr));
-                    json_object_object_add(d, "stop_sequence", NULL);
+                    json_object_object_add(d, "stop_sequence",
+                                           rc->stop_seq_matched
+                                               ? json_object_new_string_len(rc->matched_stop_seq,
+                                                                            (int)rc->matched_stop_len)
+                                               : NULL);
                     json_object_object_add(md, "delta", d);
                     json_object *u = json_object_new_object();
                     json_object_object_add(u, "output_tokens", json_object_new_int64((int64_t)rc->completion_tokens));
@@ -1146,6 +1436,7 @@ static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
             }
         }
 
+        srv_log_request(rc, final_reason);
         pthread_mutex_lock(&rc->srv->io_mu);
         srv_conn_t *c = &rc->srv->conns[rc->conn_idx];
         if (c->active && c->gen == rc->conn_gen && c->req_ctx == rc) {
@@ -2251,6 +2542,21 @@ static bool header_value_ci(const char *hdrs, size_t hdr_len, const char *name,
     return false;
 }
 
+static bool header_value_has_token_ci(const char *value, const char *token) {
+    size_t token_len = strlen(token);
+    const char *p = value;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        const char *end = p;
+        while (*end && *end != ',') end++;
+        const char *trim = end;
+        while (trim > p && (trim[-1] == ' ' || trim[-1] == '\t')) trim--;
+        if ((size_t)(trim - p) == token_len && strncasecmp(p, token, token_len) == 0) return true;
+        p = *end ? end + 1 : end;
+    }
+    return false;
+}
+
 static void handle_health(chonk_server_t *srv, int idx) {
     chonk_sched_stats_t st = {0};
     chonk_sched_get_stats(srv->sched, &st);
@@ -2291,6 +2597,15 @@ static void handle_health(chonk_server_t *srv, int idx) {
 static void handle_slots(chonk_server_t *srv, int idx) {
     chonk_sched_slot_info_t info[CHONK_MAX_SLOTS];
     uint32_t n = chonk_sched_get_slots(srv->sched, info, CHONK_MAX_SLOTS);
+    int64_t last_id_task[CHONK_MAX_SLOTS];
+    pthread_mutex_lock(&srv->io_mu);
+    for (uint32_t i = 0; i < n; i++) {
+        if (info[i].busy && info[i].req_id > 0) {
+            srv->last_id_task[info[i].slot_id] = (int64_t)info[i].req_id;
+        }
+        last_id_task[i] = srv->last_id_task[info[i].slot_id];
+    }
+    pthread_mutex_unlock(&srv->io_mu);
     json_object *arr = json_object_new_array();
     for (uint32_t i = 0; i < n; i++) {
         json_object *o = json_object_new_object();
@@ -2302,8 +2617,8 @@ static void handle_slots(chonk_server_t *srv, int idx) {
         json_object_object_add(o, "busy", json_object_new_boolean(info[i].busy));
         json_object_object_add(o, "is_processing", json_object_new_boolean(info[i].busy));
         json_object_object_add(o, "prefilling", json_object_new_boolean(info[i].prefilling));
-        json_object_object_add(o, "req_id", json_object_new_int64((int64_t)info[i].req_id));
-        json_object_object_add(o, "id_task", json_object_new_int64(info[i].busy ? (int64_t)info[i].req_id : -1));
+        json_object_object_add(o, "req_id", json_object_new_int64(info[i].busy ? (int64_t)info[i].req_id : 0));
+        json_object_object_add(o, "id_task", json_object_new_int64(info[i].busy ? (int64_t)info[i].req_id : last_id_task[i]));
         json_object_object_add(o, "seq_pos", json_object_new_int64((int64_t)info[i].seq_pos));
         json_object_object_add(o, "max_ctx", json_object_new_int64((int64_t)info[i].max_ctx));
         json_object_object_add(o, "n_ctx", json_object_new_int64((int64_t)info[i].max_ctx));
@@ -2338,6 +2653,104 @@ static void handle_models(chonk_server_t *srv, int idx) {
     const char *s = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
     send_http_json(srv, idx, 200, "OK", s);
     json_object_put(root);
+}
+
+static float srv_clamp_penalty(double value) {
+    if (value > 2.0) value = 2.0;
+    if (value < -2.0) value = -2.0;
+    return (float)value;
+}
+
+static int srv_parse_generation_params(json_object *req_obj, api_kind_t api, bool mock_engine,
+                                       uint32_t *out_max_tokens, chonk_sampler_params_t *out_sampler,
+                                       char *err, size_t err_cap) {
+    uint32_t max_tokens = api == API_ANTHROPIC ? 1024u : 512u;
+    json_object *o = NULL, *max_completion = NULL, *max_tokens_obj = NULL;
+    bool has_max_completion = json_object_object_get_ex(req_obj, "max_completion_tokens", &max_completion);
+    bool has_max_tokens = json_object_object_get_ex(req_obj, "max_tokens", &max_tokens_obj);
+    if (has_max_completion && max_completion && !json_object_is_type(max_completion, json_type_null)) {
+        int64_t value = json_object_get_int64(max_completion);
+        if (value > 0) max_tokens = value > UINT32_MAX ? UINT32_MAX : (uint32_t)value;
+    } else if (has_max_tokens) {
+        int64_t value = json_object_get_int64(max_tokens_obj);
+        if (value > 0) max_tokens = value > UINT32_MAX ? UINT32_MAX : (uint32_t)value;
+    }
+
+    chonk_sampler_params_t sp = chonk_sampler_params_default();
+    if (mock_engine) sp.temp = 0.0f;
+    if (json_object_object_get_ex(req_obj, "temperature", &o) && o &&
+        !json_object_is_type(o, json_type_null)) {
+        double temperature = json_object_get_double(o);
+        float as_float = (float)temperature;
+        if (!isfinite(temperature) || !isfinite(as_float) || temperature < 0.0) {
+            snprintf(err, err_cap, "temperature must be a finite non-negative number");
+            return -1;
+        }
+        sp.temp = as_float;
+    }
+    if (json_object_object_get_ex(req_obj, "top_p", &o)) sp.top_p = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "top_k", &o)) sp.top_k = json_object_get_int(o);
+    if (json_object_object_get_ex(req_obj, "min_p", &o)) sp.min_p = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "repeat_penalty", &o)) sp.repeat_penalty = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "frequency_penalty", &o)) {
+        double value = json_object_get_double(o);
+        if (!isfinite(value)) {
+            snprintf(err, err_cap, "frequency_penalty must be finite");
+            return -1;
+        }
+        sp.frequency_penalty = srv_clamp_penalty(value);
+    }
+    if (json_object_object_get_ex(req_obj, "presence_penalty", &o)) {
+        double value = json_object_get_double(o);
+        if (!isfinite(value)) {
+            snprintf(err, err_cap, "presence_penalty must be finite");
+            return -1;
+        }
+        sp.presence_penalty = srv_clamp_penalty(value);
+    }
+    if (json_object_object_get_ex(req_obj, "seed", &o)) {
+        if (!o || json_object_is_type(o, json_type_null)) sp.seed = 0;
+        else {
+            int64_t seed = json_object_get_int64(o);
+            sp.seed = seed < 0 ? 0u : (uint64_t)seed;
+        }
+    }
+    *out_max_tokens = max_tokens;
+    *out_sampler = sp;
+    return 0;
+}
+
+static void srv_parse_stop_sequences(json_object *req_obj, api_kind_t api, srv_req_ctx_t *rc) {
+    json_object *stop = NULL;
+    const char *key = api == API_OPENAI ? "stop" : "stop_sequences";
+    if (!json_object_object_get_ex(req_obj, key, &stop) && api == API_ANTHROPIC) {
+        (void)json_object_object_get_ex(req_obj, "stop", &stop);
+    }
+    if (!stop) return;
+    if (json_object_is_type(stop, json_type_string)) {
+        size_t len = json_object_get_string_len(stop);
+        if (len > 0 && len <= SRV_MAX_STOP_LEN && rc->n_stop_seqs < SRV_MAX_STOP_SEQS) {
+            memcpy(rc->stop_seqs[rc->n_stop_seqs], json_object_get_string(stop), len);
+            rc->stop_lens[rc->n_stop_seqs] = len;
+            rc->stop_seqs[rc->n_stop_seqs][len] = '\0';
+            if (len > rc->max_stop_len) rc->max_stop_len = len;
+            rc->n_stop_seqs++;
+        }
+        return;
+    }
+    if (!json_object_is_type(stop, json_type_array)) return;
+    size_t count = json_object_array_length(stop);
+    for (size_t i = 0; i < count && rc->n_stop_seqs < SRV_MAX_STOP_SEQS; i++) {
+        json_object *item = json_object_array_get_idx(stop, i);
+        if (!item || !json_object_is_type(item, json_type_string)) continue;
+        size_t len = json_object_get_string_len(item);
+        if (len == 0 || len > SRV_MAX_STOP_LEN) continue;
+        memcpy(rc->stop_seqs[rc->n_stop_seqs], json_object_get_string(item), len);
+        rc->stop_lens[rc->n_stop_seqs] = len;
+        rc->stop_seqs[rc->n_stop_seqs][len] = '\0';
+        if (len > rc->max_stop_len) rc->max_stop_len = len;
+        rc->n_stop_seqs++;
+    }
 }
 
 static void handle_inference_vision(chonk_server_t *srv, int idx, api_kind_t api,
@@ -2402,22 +2815,19 @@ static void handle_inference_vision(chonk_server_t *srv, int idx, api_kind_t api
     bool stream = false;
     json_object *o = NULL;
     if (json_object_object_get_ex(req_obj, "stream", &o)) stream = json_object_get_boolean(o);
-    uint32_t max_tokens = (api == API_ANTHROPIC) ? 1024u : 512u;
-    if (json_object_object_get_ex(req_obj, "max_completion_tokens", &o)) {
-        int v = json_object_get_int(o);
-        if (v > 0) max_tokens = (uint32_t)v;
-    } else if (json_object_object_get_ex(req_obj, "max_tokens", &o)) {
-        int v = json_object_get_int(o);
-        if (v > 0) max_tokens = (uint32_t)v;
+    char param_err[256] = {0};
+    uint32_t max_tokens = 0;
+    chonk_sampler_params_t sp;
+    if (srv_parse_generation_params(req_obj, api, srv->mock_engine, &max_tokens, &sp,
+                                    param_err, sizeof(param_err)) != 0) {
+        free(prompt_str);
+        if (grammar) chonk_grammar_free(grammar);
+        srv_image_inputs_free(images, n_images);
+        json_object_put(req_obj);
+        send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
+                       "invalid_request_error", param_err);
+        return;
     }
-    chonk_sampler_params_t sp = chonk_sampler_params_default();
-    if (srv->mock_engine) sp.temp = 0.0f;
-    if (json_object_object_get_ex(req_obj, "temperature", &o)) sp.temp = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "top_p", &o)) sp.top_p = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "top_k", &o)) sp.top_k = json_object_get_int(o);
-    if (json_object_object_get_ex(req_obj, "min_p", &o)) sp.min_p = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "repeat_penalty", &o)) sp.repeat_penalty = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "seed", &o)) sp.seed = (uint64_t)json_object_get_int64(o);
 
     srv_req_ctx_t *rc = (srv_req_ctx_t *)calloc(1, sizeof(*rc));
     if (!rc) goto oom_req;
@@ -2427,6 +2837,10 @@ static void handle_inference_vision(chonk_server_t *srv, int idx, api_kind_t api
     rc->conn_gen = srv->conns[idx].gen;
     pthread_mutex_unlock(&srv->io_mu);
     rc->api = api;
+    rc->lane = lane;
+    rc->slot_id = -1;
+    rc->submit_ns = monotonic_ns();
+    srv_parse_stop_sequences(req_obj, api, rc);
     rc->stream = stream;
     rc->created_ts = (int64_t)time(NULL);
     rc->grammar = grammar;
@@ -2586,22 +3000,16 @@ static void handle_vision_inference(chonk_server_t *srv, int idx, api_kind_t api
     bool stream = false;
     json_object *o = NULL;
     if (json_object_object_get_ex(req_obj, "stream", &o)) stream = json_object_get_boolean(o);
-    job->max_tokens = (api == API_ANTHROPIC) ? 1024u : 512u;
-    if (json_object_object_get_ex(req_obj, "max_completion_tokens", &o)) {
-        int value = json_object_get_int(o);
-        if (value > 0) job->max_tokens = (uint32_t)value;
-    } else if (json_object_object_get_ex(req_obj, "max_tokens", &o)) {
-        int value = json_object_get_int(o);
-        if (value > 0) job->max_tokens = (uint32_t)value;
+    char param_err[256] = {0};
+    if (srv_parse_generation_params(req_obj, api, srv->mock_engine, &job->max_tokens, &job->sampler,
+                                    param_err, sizeof(param_err)) != 0) {
+        if (grammar) chonk_grammar_free(grammar);
+        srv_pending_vision_free(job, true);
+        json_object_put(req_obj);
+        send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
+                       "invalid_request_error", param_err);
+        return;
     }
-    job->sampler = chonk_sampler_params_default();
-    if (srv->mock_engine) job->sampler.temp = 0.0f;
-    if (json_object_object_get_ex(req_obj, "temperature", &o)) job->sampler.temp = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "top_p", &o)) job->sampler.top_p = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "top_k", &o)) job->sampler.top_k = json_object_get_int(o);
-    if (json_object_object_get_ex(req_obj, "min_p", &o)) job->sampler.min_p = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "repeat_penalty", &o)) job->sampler.repeat_penalty = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "seed", &o)) job->sampler.seed = (uint64_t)json_object_get_int64(o);
 
     job->rc = (srv_req_ctx_t *)calloc(1, sizeof(*job->rc));
     if (!job->rc) goto oom_req;
@@ -2609,6 +3017,10 @@ static void handle_vision_inference(chonk_server_t *srv, int idx, api_kind_t api
     rc->srv = srv;
     rc->conn_idx = idx;
     rc->api = api;
+    rc->lane = lane;
+    rc->slot_id = -1;
+    rc->submit_ns = monotonic_ns();
+    srv_parse_stop_sequences(req_obj, api, rc);
     rc->stream = stream;
     rc->created_ts = (int64_t)time(NULL);
     rc->grammar = grammar;
@@ -2859,23 +3271,22 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
     json_object *o = NULL;
     if (json_object_object_get_ex(req_obj, "stream", &o)) stream = json_object_get_boolean(o);
 
-    uint32_t max_tokens = (api == API_ANTHROPIC) ? 1024u : 512u;
-    if (json_object_object_get_ex(req_obj, "max_completion_tokens", &o)) {
-        int v = json_object_get_int(o);
-        if (v > 0) max_tokens = (uint32_t)v;
-    } else if (json_object_object_get_ex(req_obj, "max_tokens", &o)) {
-        int v = json_object_get_int(o);
-        if (v > 0) max_tokens = (uint32_t)v;
+    char param_err[256] = {0};
+    uint32_t max_tokens = 0;
+    chonk_sampler_params_t sp;
+    if (srv_parse_generation_params(req_obj, api, srv->mock_engine, &max_tokens, &sp,
+                                    param_err, sizeof(param_err)) != 0) {
+        free(final_ids);
+        free(img_mask);
+        free(spans);
+        for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
+        free(imgs);
+        if (grammar) chonk_grammar_free(grammar);
+        json_object_put(req_obj);
+        send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
+                       "invalid_request_error", param_err);
+        return;
     }
-
-    chonk_sampler_params_t sp = chonk_sampler_params_default();
-    if (srv->mock_engine) sp.temp = 0.0f;
-    if (json_object_object_get_ex(req_obj, "temperature", &o)) sp.temp = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "top_p", &o)) sp.top_p = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "top_k", &o)) sp.top_k = json_object_get_int(o);
-    if (json_object_object_get_ex(req_obj, "min_p", &o)) sp.min_p = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "repeat_penalty", &o)) sp.repeat_penalty = (float)json_object_get_double(o);
-    if (json_object_object_get_ex(req_obj, "seed", &o)) sp.seed = (uint64_t)json_object_get_int64(o);
 
     /* Allocate request context */
     srv_req_ctx_t *rc = (srv_req_ctx_t *)calloc(1, sizeof(*rc));
@@ -2887,6 +3298,10 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
     rc->conn_idx = idx;
     rc->conn_gen = srv->conns[idx].gen;
     rc->api = api;
+    rc->lane = lane;
+    rc->slot_id = -1;
+    rc->submit_ns = monotonic_ns();
+    srv_parse_stop_sequences(req_obj, api, rc);
     rc->stream = stream;
     rc->created_ts = (int64_t)time(NULL);
     rc->grammar = grammar;
@@ -2994,6 +3409,61 @@ oom_req:
     send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error", "out_of_memory", "out of memory");
 }
 
+static void handle_count_tokens(chonk_server_t *srv, int idx,
+                                const char *body, size_t body_len) {
+    json_tokener *tok = json_tokener_new();
+    json_object *req_obj = tok ? json_tokener_parse_ex(tok, body, (int)body_len) : NULL;
+    if (tok) json_tokener_free(tok);
+    if (!req_obj || !json_object_is_type(req_obj, json_type_object)) {
+        if (req_obj) json_object_put(req_obj);
+        send_api_error(srv, idx, API_ANTHROPIC, 400, "Bad Request", "invalid_request_error",
+                       "invalid_request_error", "invalid JSON body");
+        return;
+    }
+    char *prompt = NULL;
+    size_t prompt_len = 0;
+    if (chonk_chat_render_anthropic(req_obj, &prompt, &prompt_len, NULL, NULL) != 0) {
+        json_object_put(req_obj);
+        send_api_error(srv, idx, API_ANTHROPIC, 400, "Bad Request", "invalid_request_error",
+                       "invalid_request_error", "malformed request");
+        return;
+    }
+    size_t cap = prompt_len + 64u;
+    int32_t *ids = NULL;
+    size_t n_ids = 0;
+    for (;;) {
+        free(ids);
+        ids = (int32_t *)malloc(cap * sizeof(*ids));
+        if (!ids) {
+            free(prompt);
+            json_object_put(req_obj);
+            send_api_error(srv, idx, API_ANTHROPIC, 500, "Internal Server Error", "server_error",
+                           "out_of_memory", "out of memory");
+            return;
+        }
+        n_ids = 0;
+        int rc = chonk_tok_encode(srv->tok, prompt, prompt_len, true, true, ids, cap, &n_ids);
+        if (rc == 0) break;
+        if (n_ids <= cap) {
+            free(ids);
+            free(prompt);
+            json_object_put(req_obj);
+            send_api_error(srv, idx, API_ANTHROPIC, 400, "Bad Request", "invalid_request_error",
+                           "invalid_request_error", "could not tokenize prompt");
+            return;
+        }
+        cap = n_ids + 64u;
+    }
+    json_object *root = json_object_new_object();
+    json_object_object_add(root, "input_tokens", json_object_new_int64((int64_t)n_ids));
+    const char *out = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
+    send_http_json(srv, idx, 200, "OK", out);
+    json_object_put(root);
+    free(ids);
+    free(prompt);
+    json_object_put(req_obj);
+}
+
 static void dispatch_http_request(chonk_server_t *srv, int idx) {
     srv_conn_t *c = &srv->conns[idx];
     const char *hdr = c->inbuf.data;
@@ -3011,23 +3481,37 @@ static void dispatch_http_request(chonk_server_t *srv, int idx) {
     char *q = strchr(path, '?');
     if (q) *q = '\0';
 
-    const char *body = c->inbuf.data + c->header_end;
-    size_t body_len = c->content_len;
+    const char *body = c->chunked ? (c->decoded_body.data ? c->decoded_body.data : "")
+                                  : (c->inbuf.data + c->header_end);
+    size_t body_len = c->chunked ? c->decoded_body.len : c->content_len;
 
+    if (strcmp(method, "OPTIONS") == 0) {
+        send_http_options(srv, idx);
+        return;
+    }
     if (strcmp(method, "GET") == 0) {
-        if (strcmp(path, "/health") == 0) { handle_health(srv, idx); return; }
+        if (strcmp(path, "/health") == 0 || strcmp(path, "/v1/health") == 0) {
+            handle_health(srv, idx); return;
+        }
         if (strcmp(path, "/slots") == 0)  { handle_slots(srv, idx); return; }
-        if (strcmp(path, "/v1/models") == 0) { handle_models(srv, idx); return; }
+        if (strcmp(path, "/v1/models") == 0 || strcmp(path, "/models") == 0) {
+            handle_models(srv, idx); return;
+        }
         send_http_error(srv, idx, 404, "Not Found", "not_found_error", "unknown endpoint");
         return;
     }
     if (strcmp(method, "POST") == 0) {
-        if (strcmp(path, "/v1/chat/completions") == 0) {
+        if (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0) {
             handle_inference(srv, idx, API_OPENAI, hdr, c->header_end, body, body_len);
             return;
         }
-        if (strcmp(path, "/v1/messages") == 0) {
+        if (strcmp(path, "/v1/messages") == 0 || strcmp(path, "/messages") == 0) {
             handle_inference(srv, idx, API_ANTHROPIC, hdr, c->header_end, body, body_len);
+            return;
+        }
+        if (strcmp(path, "/v1/messages/count_tokens") == 0 ||
+            strcmp(path, "/messages/count_tokens") == 0) {
+            handle_count_tokens(srv, idx, body, body_len);
             return;
         }
         send_http_error(srv, idx, 404, "Not Found", "not_found_error", "unknown endpoint");
@@ -3060,6 +3544,7 @@ static void conn_close(chonk_server_t *srv, int idx) {
     c->is_sse = false;
     c->want_write_ev = false;
     sbuf_free(&c->inbuf);
+    sbuf_free(&c->decoded_body);
     sbuf_free(&c->outbuf);
     c->out_sent = 0;
     pthread_mutex_unlock(&srv->io_mu);
@@ -3120,6 +3605,77 @@ static void conn_try_write(chonk_server_t *srv, int idx) {
     else conn_update_write_ev(srv, idx);
 }
 
+/* Decode whatever complete chunk frames are available. Returns 0 for more
+ * input, 1 for the terminal chunk, -1 for malformed framing, -2 for overflow. */
+static int srv_decode_chunked(srv_conn_t *c, size_t max_body_bytes) {
+    if (c->decoded_body.len > max_body_bytes) return -2;
+    const char *buf = c->inbuf.data;
+    for (;;) {
+        if (c->chunk_state == 0) { /* chunk size line */
+            if (c->chunk_pos >= c->inbuf.len) return 0;
+            const char *start = buf + c->chunk_pos;
+            const char *eol = (const char *)memchr(start, '\n', c->inbuf.len - c->chunk_pos);
+            if (!eol) {
+                if (c->inbuf.len - c->chunk_pos > 1024u) return -1;
+                return 0;
+            }
+            if (eol == start || eol[-1] != '\r') return -1;
+            size_t line_len = (size_t)(eol - start - 1);
+            size_t i = 0;
+            size_t chunk_size = 0;
+            bool have_digit = false;
+            while (i < line_len && isxdigit((unsigned char)start[i])) {
+                unsigned digit = (unsigned)(isdigit((unsigned char)start[i])
+                                                ? start[i] - '0'
+                                                : tolower((unsigned char)start[i]) - 'a' + 10);
+                if (chunk_size > (SIZE_MAX - digit) / 16u) return -2;
+                chunk_size = chunk_size * 16u + digit;
+                have_digit = true;
+                i++;
+            }
+            if (!have_digit) return -1;
+            if (i < line_len && start[i] != ';' && !isspace((unsigned char)start[i])) return -1;
+            if (chunk_size > max_body_bytes - c->decoded_body.len) return -2;
+            c->chunk_pos += line_len + 2u;
+            if (chunk_size == 0) {
+                c->chunk_state = 4; /* trailers, ending with an empty line */
+            } else {
+                c->chunk_remaining = chunk_size;
+                c->chunk_state = 1;
+            }
+        } else if (c->chunk_state == 1) { /* chunk data */
+            size_t available = c->inbuf.len - c->chunk_pos;
+            if (available == 0) return 0;
+            size_t take = available < c->chunk_remaining ? available : c->chunk_remaining;
+            if (take > max_body_bytes - c->decoded_body.len) return -2;
+            if (!sbuf_append(&c->decoded_body, buf + c->chunk_pos, take)) return -1;
+            c->chunk_pos += take;
+            c->chunk_remaining -= take;
+            if (c->chunk_remaining == 0) c->chunk_state = 2;
+        } else if (c->chunk_state == 2) { /* CR after data */
+            if (c->chunk_pos >= c->inbuf.len) return 0;
+            if (buf[c->chunk_pos++] != '\r') return -1;
+            c->chunk_state = 3;
+        } else if (c->chunk_state == 3) { /* LF after data */
+            if (c->chunk_pos >= c->inbuf.len) return 0;
+            if (buf[c->chunk_pos++] != '\n') return -1;
+            c->chunk_state = 0;
+        } else { /* trailer section */
+            if (c->chunk_pos >= c->inbuf.len) return 0;
+            const char *start = buf + c->chunk_pos;
+            const char *eol = (const char *)memchr(start, '\n', c->inbuf.len - c->chunk_pos);
+            if (!eol) {
+                if (c->inbuf.len - c->chunk_pos > SRV_MAX_HEADER_BYTES) return -1;
+                return 0;
+            }
+            if (eol == start || eol[-1] != '\r') return -1;
+            size_t line_len = (size_t)(eol - start - 1);
+            c->chunk_pos += line_len + 2u;
+            if (line_len == 0) return 1;
+        }
+    }
+}
+
 static void conn_try_read(chonk_server_t *srv, int idx) {
     srv_conn_t *c = &srv->conns[idx];
     char tmp[8192];
@@ -3147,8 +3703,9 @@ static void conn_try_read(chonk_server_t *srv, int idx) {
                 c->header_end = (size_t)(sep - c->inbuf.data) + 4u;
                 c->headers_parsed = true;
                 char cl_str[32] = {0};
-                if (header_value_ci(c->inbuf.data, c->header_end, "Content-Length",
-                                    cl_str, sizeof(cl_str))) {
+                bool has_content_length = header_value_ci(c->inbuf.data, c->header_end, "Content-Length",
+                                                          cl_str, sizeof(cl_str));
+                if (has_content_length) {
                     unsigned long long cl = strtoull(cl_str, NULL, 10);
                     /* Pre-parse body cap -> HTTP 413 BEFORE allocating/parsing! */
                     if (cl > srv->max_body_bytes) {
@@ -3160,9 +3717,44 @@ static void conn_try_read(chonk_server_t *srv, int idx) {
                         return;
                     }
                     c->content_len = (size_t)cl;
+                } else {
+                    char te[128] = {0};
+                    if (header_value_ci(c->inbuf.data, c->header_end, "Transfer-Encoding",
+                                        te, sizeof(te)) && header_value_has_token_ci(te, "chunked")) {
+                        c->chunked = true;
+                        c->chunk_pos = c->header_end;
+                        c->chunk_state = 0;
+                    }
                 }
             }
             if (c->headers_parsed) {
+                if (c->chunked) {
+                    int chunk_rc = srv_decode_chunked(c, srv->max_body_bytes);
+                    if (chunk_rc == -2) {
+                        send_http_error(srv, idx, 413, "Payload Too Large",
+                                        "invalid_request_error", "decoded request body exceeds size limit");
+                        c->in_done = true;
+                        conn_finish_read_in_flight(srv, idx);
+                        conn_try_write(srv, idx);
+                        return;
+                    }
+                    if (chunk_rc == -1) {
+                        send_http_error(srv, idx, 400, "Bad Request",
+                                        "invalid_request_error", "malformed chunked request body");
+                        c->in_done = true;
+                        conn_finish_read_in_flight(srv, idx);
+                        conn_try_write(srv, idx);
+                        return;
+                    }
+                    if (chunk_rc == 1) {
+                        c->in_done = true;
+                        dispatch_http_request(srv, idx);
+                        conn_finish_read_in_flight(srv, idx);
+                        conn_try_write(srv, idx);
+                        return;
+                    }
+                    continue;
+                }
                 size_t got_body = c->inbuf.len - c->header_end;
                 if (got_body > srv->max_body_bytes) {
                     send_http_error(srv, idx, 413, "Payload Too Large",
@@ -3233,6 +3825,15 @@ static void *engine_thread_main(void *arg) {
         srv_maybe_unload_vision(srv);
 
         int did = chonk_sched_step(srv->sched);
+        chonk_sched_slot_info_t busy_info[CHONK_MAX_SLOTS];
+        uint32_t busy_n = chonk_sched_get_slots(srv->sched, busy_info, CHONK_MAX_SLOTS);
+        pthread_mutex_lock(&srv->io_mu);
+        for (uint32_t i = 0; i < busy_n; i++) {
+            if (busy_info[i].busy && busy_info[i].req_id > 0) {
+                srv->last_id_task[busy_info[i].slot_id] = (int64_t)busy_info[i].req_id;
+            }
+        }
+        pthread_mutex_unlock(&srv->io_mu);
         if (did > 0) {
             was_idle = false;
         } else {
@@ -3478,6 +4079,7 @@ static void usage(const char *prog) {
 int main(int argc, char **argv) {
     chonk_server_t srv;
     memset(&srv, 0, sizeof(srv));
+    for (uint32_t i = 0; i < CHONK_MAX_SLOTS; i++) srv.last_id_task[i] = -1;
     snprintf(srv.host, sizeof(srv.host), "127.0.0.1");
     srv.port = 8080;
     snprintf(srv.model_id, sizeof(srv.model_id), "NemoChonk-Nano-95B-A7B-Preview");

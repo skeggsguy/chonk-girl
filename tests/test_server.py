@@ -11,7 +11,8 @@ import sys
 import tempfile
 import time
 
-BIN = "./build/bin/chonky-server"
+SERVER_BIN = os.environ.get("CHONK_SERVER_BIN", "./build/bin/chonky-server")
+BIN = SERVER_BIN
 TINY_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
 )
@@ -48,7 +49,7 @@ def start_server(port, shelf_dir, extra=None):
     raise RuntimeError(f"chonky-server failed to start: {err}")
 
 
-def req_json(port, method, path, body=None, headers=None):
+def req_json_full(port, method, path, body=None, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     hdrs = {"Content-Type": "application/json"}
     if headers:
@@ -57,8 +58,14 @@ def req_json(port, method, path, body=None, headers=None):
     conn.request(method, path, body=payload, headers=hdrs)
     r = conn.getresponse()
     raw = r.read().decode("utf-8", "replace")
+    response_headers = {k.lower(): v for k, v in r.getheaders()}
     conn.close()
-    return r.status, json.loads(raw) if raw else None
+    return r.status, json.loads(raw) if raw else None, response_headers
+
+
+def req_json(port, method, path, body=None, headers=None):
+    status, parsed, _ = req_json_full(port, method, path, body, headers)
+    return status, parsed
 
 
 def req_sse(port, path, body, headers=None):
@@ -70,9 +77,51 @@ def req_sse(port, path, body, headers=None):
     r = conn.getresponse()
     assert r.status == 200, f"expected 200, got {r.status}"
     assert "text/event-stream" in r.getheader("Content-Type", "")
+    assert r.getheader("Access-Control-Allow-Origin") == "*"
     raw = r.read().decode("utf-8", "replace")
     conn.close()
     return raw
+
+
+def sse_json_events(raw):
+    events = []
+    for frame in raw.replace("\r\n", "\n").split("\n\n"):
+        data = "\n".join(
+            line[5:].lstrip() for line in frame.splitlines() if line.startswith("data:")
+        )
+        if data and data != "[DONE]":
+            events.append(json.loads(data))
+    return events
+
+
+def req_chunked(port, path, body):
+    payload = json.dumps(body).encode()
+    cuts = (3, 17, 29, len(payload))
+    chunks = []
+    start = 0
+    for end in cuts:
+        if end > start:
+            chunks.append(payload[start:end])
+            start = end
+    wire = b"".join(
+        f"{len(chunk):X};test=1\r\n".encode() + chunk + b"\r\n" for chunk in chunks
+    ) + b"0\r\nX-Test: done\r\n\r\n"
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock.sendall(
+        f"POST {path} HTTP/1.1\r\nHost: localhost\r\n"
+        "Content-Type: application/json\r\nTransfer-Encoding: ChUnKeD\r\n\r\n".encode()
+        + wire
+    )
+    raw = b""
+    while True:
+        part = sock.recv(65536)
+        if not part:
+            break
+        raw += part
+    sock.close()
+    head, response_body = raw.split(b"\r\n\r\n", 1)
+    status = int(head.split(b" ", 2)[1])
+    return status, json.loads(response_body)
 
 
 def main():
@@ -370,7 +419,164 @@ def main():
         assert act["type"] == "error" and act["error"]["type"] == "invalid_request_error"
         assert "prompt is too long:" in act["error"]["message"]
 
-        print("test_server.py: ALL 16 CONTRACT SCENARIOS PASSED")
+        # 17. CORS preflight and CORS on ordinary JSON/SSE responses.
+        st, _, headers = req_json_full(port6, "OPTIONS", "/any/route")
+        assert st == 204
+        assert headers["access-control-allow-origin"] == "*"
+        allow_headers = headers["access-control-allow-headers"].lower()
+        assert "x-api-key" in allow_headers and "x-lane" in allow_headers
+        assert headers["access-control-max-age"] == "86400"
+        st, _, headers = req_json_full(port6, "GET", "/health")
+        assert st == 200 and headers["access-control-allow-origin"] == "*"
+
+        # 18. Token counting and SDK route aliases.
+        for path in ("/v1/messages/count_tokens", "/messages/count_tokens"):
+            st, counted = req_json(port6, "POST", path, {
+                "system": "Be helpful.",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "tools": [{"name": "read_file", "input_schema": {"type": "object"}}],
+            })
+            assert st == 200 and counted["input_tokens"] > 0
+        for path in ("/v1/health", "/models"):
+            st, _ = req_json(port6, "GET", path)
+            assert st == 200
+        st, alias_oai = req_json(port6, "POST", "/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 2,
+        })
+        assert st == 200 and "choices" in alias_oai
+        st, alias_anth = req_json(port6, "POST", "/messages", {
+            "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 2,
+        })
+        assert st == 200 and "content" in alias_anth
+
+        # 19. Stop strings spanning mock token boundaries, in both APIs/modes.
+        st, stopped = req_json(port6, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": "lo wo", "stream": False,
+        })
+        assert st == 200
+        assert stopped["choices"][0]["message"]["content"] == "Hel"
+        assert stopped["choices"][0]["finish_reason"] == "stop"
+        st, stopped_a = req_json(port6, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop_sequences": ["lo wo"], "max_tokens": 64, "stream": False,
+        })
+        assert st == 200 and stopped_a["stop_reason"] == "stop_sequence"
+        assert stopped_a["stop_sequence"] == "lo wo"
+        assert "".join(b.get("text", "") for b in stopped_a["content"] if b["type"] == "text") == "Hel"
+
+        oai_stop_sse = req_sse(port6, "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop": ["lo wo"], "stream": True,
+        })
+        oai_events = sse_json_events(oai_stop_sse)
+        oai_text = "".join(
+            choice.get("delta", {}).get("content") or ""
+            for event in oai_events for choice in event.get("choices", [])
+        )
+        assert oai_text == "Hel"
+        assert any(
+            choice.get("finish_reason") == "stop"
+            for event in oai_events for choice in event.get("choices", [])
+        )
+        anth_stop_sse = req_sse(port6, "/v1/messages", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stop_sequences": ["lo wo"], "max_tokens": 64, "stream": True,
+        })
+        anth_events = sse_json_events(anth_stop_sse)
+        anth_text = "".join(
+            event.get("delta", {}).get("text", "") for event in anth_events
+            if event.get("type") == "content_block_delta"
+        )
+        assert anth_text == "Hel"
+        message_delta = next(e for e in anth_events if e.get("type") == "message_delta")
+        assert message_delta["delta"]["stop_reason"] == "stop_sequence"
+        assert message_delta["delta"]["stop_sequence"] == "lo wo"
+
+        # 20. Chunked request decoding with extensions and a trailer.
+        st, chunked = req_chunked(port6, "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}],
+        })
+        assert st == 200 and chunked["choices"][0]["message"]["content"] == "Hello world!"
+
+        # 21. Sampler and generation-parameter hygiene.
+        st, fallback = req_json(port6, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 2, "max_completion_tokens": None,
+        })
+        assert st == 200 and fallback["choices"][0]["finish_reason"] == "length"
+        assert fallback["usage"]["completion_tokens"] == 2
+        st, bad_temp = req_json(port6, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}], "temperature": -1,
+        })
+        assert st == 400 and bad_temp["error"]["type"] == "invalid_request_error"
+        st, _ = req_json(port6, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}], "seed": -1,
+        })
+        assert st == 200
+
+        # 22. Literal "ours" in text must not disturb attached-image alignment.
+        st, vision_ours = req_json(port6, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "literal \"ours\""},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{TINY_PNG_B64}"}},
+            ]}],
+        })
+        assert st == 200 and vision_ours["choices"][0]["message"]["content"] == "Hello world!"
+        st, health_after_vision = req_json(port6, "GET", "/health")
+        assert st == 200 and health_after_vision["status"] == "ok"
+
+        # 23. Idle slots retain the last task ID while req_id returns to zero.
+        for _ in range(30):
+            st, slots_after = req_json(port6, "GET", "/slots")
+            idle_slots = [x for x in slots_after if not x["busy"]]
+            if idle_slots and any(x["id_task"] > 0 for x in idle_slots):
+                break
+            time.sleep(0.02)
+        assert st == 200 and idle_slots
+        assert any(x["id_task"] > 0 for x in idle_slots)
+        assert all(x["req_id"] == 0 for x in idle_slots)
+
+        # 24. Truncated tool calls are dropped, and bind errors fail before startup.
+        for path, api in (("/v1/chat/completions", "openai"), ("/v1/messages", "anthropic")):
+            body = {"messages": [{"role": "user", "content": "trigger_trunc_tool"}],
+                    "max_tokens": 6, "stream": False}
+            st, truncated = req_json(port6, "POST", path, body)
+            assert st == 200
+            if api == "openai":
+                message = truncated["choices"][0]["message"]
+                assert truncated["choices"][0]["finish_reason"] == "length"
+                assert "tool_calls" not in message
+            else:
+                assert truncated["stop_reason"] == "max_tokens"
+                assert all(b["type"] != "tool_use" for b in truncated["content"])
+            body["stream"] = True
+            truncated_sse = req_sse(port6, path, body)
+            assert '"arguments":"{}"' not in truncated_sse
+            assert '"input":{}' not in truncated_sse
+            if api == "openai":
+                assert '"finish_reason":"length"' in truncated_sse
+            else:
+                assert '"stop_reason":"max_tokens"' in truncated_sse
+
+        started = time.monotonic()
+        failed = subprocess.run(
+            [SERVER_BIN, "--mock-engine", "--host", "not-an-ip"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2,
+        )
+        assert failed.returncode != 0 and time.monotonic() - started < 2
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bound:
+            bound.bind(("127.0.0.1", 0))
+            bound.listen(1)
+            started = time.monotonic()
+            failed = subprocess.run(
+                [SERVER_BIN, "--mock-engine", "--host", "127.0.0.1",
+                 "--port", str(bound.getsockname()[1]), "--no-shelf"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2,
+            )
+            assert failed.returncode != 0 and time.monotonic() - started < 2
+
+        print("test_server.py: ALL 24 CONTRACT SCENARIOS PASSED")
     finally:
         if srv is not None and srv.poll() is None:
             srv.send_signal(signal.SIGTERM)
