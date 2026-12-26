@@ -258,6 +258,19 @@ def main():
         st, h3 = req_json(port3, "GET", "/health")
         assert st == 200 and h3["slots_active"] == 0, f"slot leaked after disconnect: {h3}"
 
+        # 10b. Client disconnect BEFORE first token (while sse_headers_pending=true) cancels slot!
+        s2 = socket.create_connection(("127.0.0.1", port3), timeout=2)
+        s2.sendall(
+            f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body_bytes)}\r\n\r\n".encode()
+            + body_bytes
+        )
+        time.sleep(0.01)
+        s2.close()  # disconnect before headers/tokens arrive!
+        time.sleep(0.25)
+        st, h3b = req_json(port3, "GET", "/health")
+        assert st == 200 and h3b["slots_active"] == 0, f"slot leaked on pre-token disconnect: {h3b}"
+
         # 11. --utility-lane <N> sets the utility slot context limit.
         srv.send_signal(signal.SIGTERM)
         assert srv.wait(timeout=5) == 0

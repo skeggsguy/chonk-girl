@@ -514,6 +514,22 @@ static uint64_t conn_enqueue_locked(chonk_server_t *srv, int idx, uint64_t gen,
     return 0u;
 }
 
+static bool conn_flush_sse_headers_locked(srv_conn_t *c, size_t extra_len,
+                                          uint64_t *out_cancel_id) {
+    if (!c->sse_headers_pending) return true;
+    size_t pending = c->outbuf.len - c->out_sent;
+    if (pending + sizeof(kSseHeaders) - 1u + extra_len <= SRV_MAX_OUTBUF_BYTES &&
+        sbuf_append(&c->outbuf, kSseHeaders, sizeof(kSseHeaders) - 1u)) {
+        c->sse_headers_pending = false;
+        c->is_sse = true;
+        c->last_write_sec = monotonic_sec();
+        return true;
+    }
+    if (out_cancel_id) *out_cancel_id = c->req_id;
+    c->close_after_write = true;
+    return false;
+}
+
 static bool conn_enqueue_from_engine(chonk_server_t *srv, int idx, uint64_t gen,
                                      const char *data, size_t len, bool close_after) {
     uint64_t cancel_id = 0u;
@@ -522,19 +538,7 @@ static bool conn_enqueue_from_engine(chonk_server_t *srv, int idx, uint64_t gen,
     srv_conn_t *c = &srv->conns[idx];
     if (c->active && c->gen == gen) {
         accepted = true;
-        if (c->sse_headers_pending) {
-            size_t pending = c->outbuf.len - c->out_sent;
-            if (pending + sizeof(kSseHeaders) - 1u + len <= SRV_MAX_OUTBUF_BYTES &&
-                sbuf_append(&c->outbuf, kSseHeaders, sizeof(kSseHeaders) - 1u)) {
-                c->sse_headers_pending = false;
-                c->is_sse = true;
-                c->last_write_sec = monotonic_sec();
-            } else {
-                cancel_id = c->req_id;
-                c->close_after_write = true;
-            }
-        }
-        if (!c->close_after_write) {
+        if (conn_flush_sse_headers_locked(c, len, &cancel_id) && !c->close_after_write) {
             uint64_t locked_cancel = conn_enqueue_locked(srv, idx, gen, data, len, close_after);
             if (locked_cancel != 0u) cancel_id = locked_cancel;
         }
@@ -1680,6 +1684,7 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
     c->req_ctx = rc;
     c->sse_headers_pending = stream;
     c->is_sse = false;
+    c->last_write_sec = monotonic_sec();
     pthread_mutex_unlock(&srv->io_mu);
 
     int sub_rc = chonk_sched_submit(srv->sched, &sreq, NULL);
@@ -2347,12 +2352,22 @@ int main(int argc, char **argv) {
                 for (int c = 0; c < SRV_MAX_CONNS; c++) {
                     uint64_t cancel_id = 0u;
                     pthread_mutex_lock(&srv.io_mu);
-                    bool ka = srv.conns[c].active && srv.conns[c].is_sse &&
-                              (now - srv.conns[c].last_write_sec >= SRV_KEEPALIVE_SEC);
+                    srv_conn_t *cn = &srv.conns[c];
+                    /* Flush deferred SSE headers + keepalive after 2s of prefill/queueing
+                     * so SDK clients never hit headersTimeout, then keepalive every 15s. */
+                    bool ka_pending = cn->active && cn->sse_headers_pending &&
+                                      (now >= cn->last_write_sec + 2u);
+                    bool ka_sse     = cn->active && cn->is_sse &&
+                                      (now >= cn->last_write_sec + SRV_KEEPALIVE_SEC);
+                    bool ka = ka_pending || ka_sse;
                     if (ka) {
                         static const char kKA[] = ": keepalive\n\n";
-                        cancel_id = conn_enqueue_locked(&srv, c, srv.conns[c].gen, kKA, sizeof(kKA) - 1, false);
-                        srv.conns[c].last_write_sec = now;
+                        if (conn_flush_sse_headers_locked(cn, sizeof(kKA) - 1u, &cancel_id) &&
+                            !cn->close_after_write) {
+                            uint64_t locked_cancel = conn_enqueue_locked(&srv, c, cn->gen, kKA, sizeof(kKA) - 1u, false);
+                            if (locked_cancel != 0u) cancel_id = locked_cancel;
+                            cn->last_write_sec = now;
+                        }
                     }
                     pthread_mutex_unlock(&srv.io_mu);
                     if (cancel_id != 0u) chonk_sched_cancel(srv.sched, cancel_id);
@@ -2397,7 +2412,11 @@ int main(int argc, char **argv) {
             if (e->flags & EV_EOF) {
                 if (e->filter == EVFILT_READ && e->data > 0) conn_try_read(&srv, cidx);
                 if (srv.conns[cidx].active && !srv.conns[cidx].in_done) conn_close(&srv, cidx);
-                else if (srv.conns[cidx].active && srv.conns[cidx].is_sse) conn_close(&srv, cidx);
+                else if (srv.conns[cidx].active &&
+                         (srv.conns[cidx].is_sse || srv.conns[cidx].sse_headers_pending ||
+                          e->filter == EVFILT_WRITE)) {
+                    conn_close(&srv, cidx);
+                }
                 continue;
             }
             if (e->filter == EVFILT_READ) conn_try_read(&srv, cidx);
