@@ -11,6 +11,8 @@
 #include "chonk_gguf.h"
 
 #include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +33,8 @@
 #define VIS_RMS_EPS     1e-5f
 #define VIS_ROPE_THETA  10000.0f
 #define VIS_MAX_IMG_BYTES (32u * 1024u * 1024u)
+#define VIS_MAX_PIXELS    64000000ULL
+#define VIS_MAX_DIM       16384ULL
 
 static const float kClipMean[3] = { 0.48145467f, 0.45782751f, 0.40821072f };
 static const float kClipStd[3]  = { 0.26862955f, 0.26130259f, 0.27577710f };
@@ -189,6 +193,11 @@ static void pixtral_target_size(uint32_t w, uint32_t h,
     *out_h = rh;
 }
 
+static bool vis_dimensions_allowed(uint64_t w, uint64_t h) {
+    return w != 0 && h != 0 && w <= VIS_MAX_DIM && h <= VIS_MAX_DIM &&
+           w * h <= VIS_MAX_PIXELS;
+}
+
 int chonk_vision_preprocess_bytes(const uint8_t *img_bytes, size_t len,
                                   float **out_chw,
                                   uint32_t *out_w, uint32_t *out_h) {
@@ -210,12 +219,37 @@ int chonk_vision_preprocess_bytes(const uint8_t *img_bytes, size_t len,
         CFRelease(cfdata);
         if (!src) return -1;
 
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        if (!props) {
+            CFRelease(src);
+            return -1;
+        }
+        CFNumberRef width_number = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+        CFNumberRef height_number = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+        int64_t encoded_w = 0, encoded_h = 0;
+        bool have_dimensions = width_number && height_number &&
+            CFNumberGetValue(width_number, kCFNumberSInt64Type, &encoded_w) &&
+            CFNumberGetValue(height_number, kCFNumberSInt64Type, &encoded_h);
+        CFRelease(props);
+        if (!have_dimensions || encoded_w <= 0 || encoded_h <= 0 ||
+            !vis_dimensions_allowed((uint64_t)encoded_w, (uint64_t)encoded_h)) {
+            CFRelease(src);
+            return -1;
+        }
+
+        /* Reject oversized images from their headers before rasterizing them. */
         CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
         CFRelease(src);
         if (!img) return -1;
 
-        uint32_t orig_w = (uint32_t)CGImageGetWidth(img);
-        uint32_t orig_h = (uint32_t)CGImageGetHeight(img);
+        size_t decoded_w = CGImageGetWidth(img);
+        size_t decoded_h = CGImageGetHeight(img);
+        if (!vis_dimensions_allowed((uint64_t)decoded_w, (uint64_t)decoded_h)) {
+            CGImageRelease(img);
+            return -1;
+        }
+        uint32_t orig_w = (uint32_t)decoded_w;
+        uint32_t orig_h = (uint32_t)decoded_h;
         uint32_t tw = 0, th = 0;
         pixtral_target_size(orig_w, orig_h, &tw, &th);
 
@@ -273,6 +307,60 @@ int chonk_vision_preprocess_bytes(const uint8_t *img_bytes, size_t len,
 /* Lifecycle & Lazy Metal Loader                                       */
 /* ------------------------------------------------------------------ */
 
+static char *find_vision_shader(void) {
+    char candidates[4][PATH_MAX];
+    size_t n_candidates = 0;
+    const char *shader_dir = getenv("CHONK_SHADER_DIR");
+    if (shader_dir && shader_dir[0] &&
+        snprintf(candidates[n_candidates], sizeof(candidates[n_candidates]),
+                 "%s/chonk_vision.metal", shader_dir) < (int)sizeof(candidates[n_candidates])) {
+        n_candidates++;
+    }
+    if (snprintf(candidates[n_candidates], sizeof(candidates[n_candidates]),
+                 "shaders/chonk_vision.metal") < (int)sizeof(candidates[n_candidates])) {
+        n_candidates++;
+    }
+
+    char exe_path[PATH_MAX];
+    uint32_t exe_path_size = (uint32_t)sizeof(exe_path);
+    if (_NSGetExecutablePath(exe_path, &exe_path_size) == 0) {
+        char *resolved = realpath(exe_path, NULL);
+        const char *exe = resolved ? resolved : exe_path;
+        const char *slash = strrchr(exe, '/');
+        char exe_dir[PATH_MAX];
+        if (slash) {
+            size_t dir_len = (size_t)(slash - exe);
+            if (dir_len == 0) dir_len = 1;
+            if (dir_len < sizeof(exe_dir)) {
+                memcpy(exe_dir, exe, dir_len);
+                exe_dir[dir_len] = '\0';
+                if (n_candidates < 4 &&
+                    snprintf(candidates[n_candidates], sizeof(candidates[n_candidates]),
+                             "%s/../shaders/chonk_vision.metal", exe_dir) <
+                        (int)sizeof(candidates[n_candidates])) {
+                    n_candidates++;
+                }
+                if (n_candidates < 4 &&
+                    snprintf(candidates[n_candidates], sizeof(candidates[n_candidates]),
+                             "%s/shaders/chonk_vision.metal", exe_dir) <
+                        (int)sizeof(candidates[n_candidates])) {
+                    n_candidates++;
+                }
+            }
+        }
+        free(resolved);
+    }
+
+    for (size_t i = 0; i < n_candidates; i++) {
+        if (access(candidates[i], R_OK) == 0) return strdup(candidates[i]);
+    }
+    fprintf(stderr, "chonk_vision: shader not found; searched paths:\n");
+    for (size_t i = 0; i < n_candidates; i++) {
+        fprintf(stderr, "  %s\n", candidates[i]);
+    }
+    return NULL;
+}
+
 chonk_vision_t *chonk_vision_create(const char *mmproj_path,
                                     const char *shader_path,
                                     bool        allow_remote_urls) {
@@ -282,8 +370,14 @@ chonk_vision_t *chonk_vision_create(const char *mmproj_path,
         v->mmproj_path = strdup(mmproj_path);
         if (!v->mmproj_path) { free(v); return NULL; }
     }
-    const char *sp = (shader_path && shader_path[0]) ? shader_path : "shaders/chonk_vision.metal";
+    char *resolved_shader = NULL;
+    const char *sp = shader_path;
+    if (!sp || !sp[0]) {
+        resolved_shader = find_vision_shader();
+        sp = resolved_shader ? resolved_shader : "shaders/chonk_vision.metal";
+    }
     v->shader_path = strdup(sp);
+    free(resolved_shader);
     if (!v->shader_path) { free(v->mmproj_path); free(v); return NULL; }
     v->allow_remote_urls = allow_remote_urls;
     v->loaded = false;
@@ -357,6 +451,25 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
     return pso;
 }
 
+static const char *vis_type_name(uint32_t type) {
+    switch (type) {
+        case CHONK_TYPE_F32: return "F32";
+        case CHONK_TYPE_F16: return "F16";
+        case 2: return "Q4_0";
+        case CHONK_TYPE_Q8_0: return "Q8_0";
+        case CHONK_TYPE_BF16: return "BF16";
+        case CHONK_TYPE_MXFP4: return "MXFP4";
+        default: return "unknown";
+    }
+}
+
+static bool vis_check_tensor_type(const char *name, const chonk_tensor_t *t, uint32_t expected) {
+    if (t->type == expected) return true;
+    fprintf(stderr, "chonk_vision: tensor %s has dtype %s; expected %s\n",
+            name, vis_type_name(t->type), vis_type_name(expected));
+    return false;
+}
+
 static int vis_ensure_loaded(chonk_vision_t *v) {
     if (!v || !v->mmproj_path) return -1;
     if (v->loaded) return 0;
@@ -369,15 +482,20 @@ static int vis_ensure_loaded(chonk_vision_t *v) {
         }
 
         /* Collect required tensors and compute contiguous buffer layout. */
-        typedef struct { const char *name; const chonk_tensor_t *t; size_t *dst_off; } req_t;
+        typedef struct {
+            const char *name;
+            const chonk_tensor_t *t;
+            size_t *dst_off;
+            uint32_t expected_type;
+        } req_t;
         req_t fixed[] = {
-            { "v.patch_embd.weight",     NULL, &v->off_patch_embd },
-            { "v.pre_ln.weight",         NULL, &v->off_pre_ln },
-            { "mm.input_norm.weight",    NULL, &v->off_mm_input_norm },
-            { "mm.patch_merger.weight",  NULL, &v->off_mm_merger },
-            { "mm.1.weight",             NULL, &v->off_mm_1 },
-            { "mm.2.weight",             NULL, &v->off_mm_2 },
-            { "v.token_embd.img_break",  NULL, &v->off_img_break },
+            { "v.patch_embd.weight",     NULL, &v->off_patch_embd, CHONK_TYPE_F32 },
+            { "v.pre_ln.weight",         NULL, &v->off_pre_ln, CHONK_TYPE_F32 },
+            { "mm.input_norm.weight",    NULL, &v->off_mm_input_norm, CHONK_TYPE_F32 },
+            { "mm.patch_merger.weight",  NULL, &v->off_mm_merger, CHONK_TYPE_F32 },
+            { "mm.1.weight",             NULL, &v->off_mm_1, CHONK_TYPE_BF16 },
+            { "mm.2.weight",             NULL, &v->off_mm_2, CHONK_TYPE_BF16 },
+            { "v.token_embd.img_break",  NULL, &v->off_img_break, CHONK_TYPE_F32 },
         };
         const size_t n_fixed = sizeof(fixed) / sizeof(fixed[0]);
 
@@ -386,6 +504,10 @@ static int vis_ensure_loaded(chonk_vision_t *v) {
             fixed[i].t = chonk_gguf_find_tensor(g, fixed[i].name);
             if (!fixed[i].t) {
                 fprintf(stderr, "chonk_vision: missing tensor %s\n", fixed[i].name);
+                chonk_gguf_free(g);
+                return -1;
+            }
+            if (!vis_check_tensor_type(fixed[i].name, fixed[i].t, fixed[i].expected_type)) {
                 chonk_gguf_free(g);
                 return -1;
             }
@@ -413,6 +535,11 @@ static int vis_ensure_loaded(chonk_vision_t *v) {
                 blk_t[l][k] = chonk_gguf_find_tensor(g, tname);
                 if (!blk_t[l][k]) {
                     fprintf(stderr, "chonk_vision: missing tensor %s\n", tname);
+                    chonk_gguf_free(g);
+                    return -1;
+                }
+                uint32_t expected_type = (k < 2) ? CHONK_TYPE_F32 : CHONK_TYPE_BF16;
+                if (!vis_check_tensor_type(tname, blk_t[l][k], expected_type)) {
                     chonk_gguf_free(g);
                     return -1;
                 }

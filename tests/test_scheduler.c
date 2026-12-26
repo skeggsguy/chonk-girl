@@ -5,6 +5,8 @@
 #include "chonk_scheduler.h"
 
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,10 +37,15 @@ typedef struct {
     uint32_t         prefill_calls[CHONK_MAX_SLOTS];
     uint32_t         prefill_tokens[CHONK_MAX_SLOTS];
     uint32_t         decode_calls[CHONK_MAX_SLOTS];
+    bool             fail_slab1;
+    bool             fail_decode_batch2;
+    int32_t          fail_decode_slot; /* >= 0: fail solo decode on this slot */
 } mock_be_t;
 
 static int mock_slab_alloc(uint32_t slab_idx, void *ctx) {
-    (void)slab_idx; (void)ctx; return CHONK_KV_OK;
+    mock_be_t *m = (mock_be_t *)ctx;
+    if (m && m->fail_slab1 && slab_idx >= 1u) return CHONK_KV_ENOMEM;
+    return CHONK_KV_OK;
 }
 static void mock_slab_free(uint32_t slab_idx, void *ctx) {
     (void)slab_idx; (void)ctx;
@@ -99,6 +106,12 @@ static int mb_prefill(void *ctx, uint32_t s, const int32_t *toks, uint32_t n,
 static int mb_decode_batch(void *ctx, const uint32_t *sids, const int32_t *toks,
                            uint32_t B, float *out_lg) {
     mock_be_t *m = (mock_be_t *)ctx;
+    if (m->fail_decode_batch2 && B >= 2u) return -1;
+    if (m->fail_decode_slot >= 0) {
+        for (uint32_t b = 0; b < B; b++) {
+            if ((int32_t)sids[b] == m->fail_decode_slot) return -1;
+        }
+    }
     if (B > m->max_batch_seen) m->max_batch_seen = B;
     for (uint32_t b = 0; b < B; b++) {
         uint32_t s = sids[b];
@@ -376,6 +389,7 @@ static int mb_mtp_commit_batch(void *ctx, const uint32_t *sids, const int32_t *i
 
 static void init_mock(mock_be_t *m, chonk_sched_backend_t *be, uint32_t n_slots, bool has_mtp) {
     memset(m, 0, sizeof(*m));
+    m->fail_decode_slot = -1;
     chonk_kv_slab_callbacks_t cbs = { mock_slab_alloc, mock_slab_free, m };
     m->kv_pool = chonk_kv_pool_create(&cbs, 1u);
     chonk_kv_pool_set_max_slabs(m->kv_pool, 2u);
@@ -436,6 +450,63 @@ static void on_tok(uint64_t req_id, int32_t tok_id, bool is_done,
         r->reason = reason;
         r->done_step = g_step_counter;
     }
+}
+
+typedef struct {
+    chonk_sched_t *sc;
+    atomic_bool   *stop;
+    atomic_uint   *submitted;
+    atomic_uint   *cancelled;
+    uint32_t       worker_id;
+} s19_worker_ctx_t;
+
+static void on_tok_s19(uint64_t req_id, int32_t tok_id, bool is_done,
+                       chonk_finish_reason_t reason, uint32_t prompt_tokens,
+                       uint32_t cache_read_tokens, chonk_cache_source_t cache_src,
+                       void *user) {
+    (void)req_id; (void)tok_id; (void)reason; (void)prompt_tokens;
+    (void)cache_read_tokens; (void)cache_src;
+    if (is_done && user) {
+        atomic_fetch_add((atomic_uint *)user, 1u);
+    }
+}
+
+static void *s19_worker_fn(void *arg) {
+    s19_worker_ctx_t *w = (s19_worker_ctx_t *)arg;
+    int32_t prompt[32];
+    for (uint32_t i = 0; i < 32u; i++) prompt[i] = 5000 + (int32_t)(w->worker_id * 100u + i);
+    uint32_t iter = 0;
+    while (!atomic_load(w->stop)) {
+        uint64_t rid = chonk_sched_reserve_id(w->sc);
+        chonk_sched_req_t rq = {
+            .req_id = rid,
+            .prompt_tokens = prompt,
+            .n_prompt = 32u,
+            .max_tokens = 12u,
+            .lane = (iter & 3u) == 0u ? CHONK_LANE_UTILITY : CHONK_LANE_MAIN,
+            .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok_s19,
+            .user = NULL,
+        };
+        rq.sampler.temp = 0.0f;
+        uint64_t out_id = 0;
+        if (chonk_sched_submit(w->sc, &rq, &out_id) == CHONK_SCHED_OK) {
+            assert(out_id == rid);
+            atomic_fetch_add(w->submitted, 1u);
+            if ((iter & 1u) == 0u) {
+                (void)chonk_sched_cancel(w->sc, rid);
+                atomic_fetch_add(w->cancelled, 1u);
+            }
+        }
+        chonk_sched_slot_info_t slots[CHONK_MAX_SLOTS];
+        uint32_t ns = chonk_sched_get_slots(w->sc, slots, CHONK_MAX_SLOTS);
+        (void)ns;
+        chonk_sched_stats_t st;
+        chonk_sched_get_stats(w->sc, &st);
+        iter++;
+        usleep(100);
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -1814,9 +1885,209 @@ int main(void) {
         char rmcmd[256];
         snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", s17_dir);
         (void)system(rmcmd);
-        printf("  [PASS] S17: OpenCode prompt-end sibling L1 hit (192 tok) + tiny-KV refcount==2 eviction & L2 dedup\n");
+        /* 17c) Full L1 cap (10 ckpts = 5 paired OpenCode convs): Turn 2 of conv 0 at
+         * ckpt_count == 10 MUST keep its prompt-end sibling (100% L1), and a 6th conv
+         * spilling conv 1 MUST spill conv 1's prompt-end so conv 1 gets an L2 hit! */
+        {
+            char s17c_dir[] = "/tmp/chonk_test_s17c_shelf_XXXXXX";
+            assert(mkdtemp(s17c_dir) != NULL);
+            chonk_shelf *shc = chonk_shelf_open(s17c_dir, 64u * 1024u * 1024u,
+                                                0x517C0001ULL, CHONK_SHELF_KV_Q8_0);
+            assert(shc != NULL);
+            mock_be_t mbc; chonk_sched_backend_t bec;
+            init_mock(&mbc, &bec, 6u, false);
+            bec.export_kv_pages = mb_export_kv_pages;
+            chonk_sched_cfg_t cfgc = {
+                .n_main_slots = 5u, .enable_utility_lane = true,
+                .max_ram_ckpts = 10u, .shelf = shc,
+            };
+            chonk_sched_t *scc = chonk_sched_create_with_backend(&bec, &cfgc);
+            assert(scc != NULL);
+
+            int32_t oc[6][260];
+            for (int c = 0; c < 6; c++) {
+                for (int i = 0; i < 200; i++) oc[c][i] = (c + 1) * 20000 + i;
+                for (int i = 200; i < 260; i++) oc[c][i] = (c + 1) * 20000 + 9000 + i;
+            }
+            /* Fill all 10 L1 slots with 5 paired OpenCode conversations (prompt-end + reply-end). */
+            for (int c = 0; c < 5; c++) {
+                rec_t r = {0};
+                chonk_sched_req_t rq = {
+                    .prompt_tokens = oc[c], .n_prompt = 200u, .max_tokens = 80u,
+                    .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                    .on_token = on_tok, .user = &r,
+                };
+                rq.sampler.temp = 0.0f;
+                assert(chonk_sched_submit(scc, &rq, NULL) == CHONK_SCHED_OK);
+                while (chonk_sched_step(scc) > 0) {}
+                assert(r.done && r.n_toks == 80u);
+            }
+            /* Conv 0 Turn 2 (stripped reasoning!) at full ckpt_count == 10 -> L1 hit! */
+            rec_t r0t2 = {0};
+            chonk_sched_req_t rq0t2 = {
+                .prompt_tokens = oc[0], .n_prompt = 260u, .max_tokens = 80u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &r0t2,
+            };
+            rq0t2.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(scc, &rq0t2, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(scc) > 0) {}
+            assert(r0t2.done && r0t2.cache_src == CHONK_CACHE_L1_RAM && r0t2.cache_read == 192u);
+
+            /* Conv 5 (6th conv) spills oldest conv (Conv 1) to L2 shelf! */
+            rec_t r5 = {0};
+            chonk_sched_req_t rq5 = {
+                .prompt_tokens = oc[5], .n_prompt = 200u, .max_tokens = 80u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &r5,
+            };
+            rq5.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(scc, &rq5, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(scc) > 0) {}
+            assert(r5.done && r5.n_toks == 80u);
+
+            /* Conv 1 returns with stripped reasoning -> MUST hit L2 SSD shelf (192 tok)! */
+            rec_t r1_back = {0};
+            chonk_sched_req_t rq1b = {
+                .prompt_tokens = oc[1], .n_prompt = 260u, .max_tokens = 8u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &r1_back,
+            };
+            rq1b.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(scc, &rq1b, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(scc) > 0) {}
+            assert(r1_back.done && r1_back.cache_src == CHONK_CACHE_L2_SHELF &&
+                   r1_back.cache_read == 192u);
+
+            chonk_sched_destroy(scc);
+            chonk_kv_pool_destroy(mbc.kv_pool);
+            chonk_shelf_close(shc);
+            char rmcmd2[256];
+            snprintf(rmcmd2, sizeof(rmcmd2), "rm -rf %s", s17c_dir);
+            (void)system(rmcmd2);
+        }
+
+        printf("  [PASS] S17: OpenCode prompt-end sibling L1+L2 hit (192 tok) + tiny-KV refcount==2 eviction & L2 dedup\n");
     }
 
-    printf("test_scheduler: ALL 17 SCENARIOS PASSED\n");
+    /* ---- S18: Slab-grow ENOMEM retry + CHONK_FINISH_ERROR cause + batch error isolation ---- */
+    {
+        /* 18a) slab_alloc fails on slab 1 while max_slabs == 2: alloc_free_pages
+         * eviction-and-retry reclaims slab 0 L1 checkpoints and completes cleanly! */
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 6u, false);
+        mb.fail_slab1 = true;
+        be.export_kv_pages = mb_export_kv_pages;
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 5u, .enable_utility_lane = true,
+            .prefill_chunk_active = 2048u, .prefill_chunk_idle = 2048u,
+            .max_ram_ckpts = 10u,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        const uint32_t P_LEN = 240u * 64u;
+        int32_t *conv[5];
+        for (int c = 0; c < 5; c++) {
+            conv[c] = (int32_t *)malloc((size_t)P_LEN * sizeof(int32_t));
+            assert(conv[c] != NULL);
+            for (uint32_t i = 0; i < P_LEN; i++) conv[c][i] = (c + 1) * 300000 + (int32_t)i;
+        }
+        for (int c = 0; c < 5; c++) {
+            rec_t r = {0};
+            chonk_sched_req_t rq = {
+                .prompt_tokens = conv[c], .n_prompt = P_LEN, .max_tokens = 2u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &r,
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &rq, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(sc) > 0) {}
+            assert(r.done && r.reason == CHONK_FINISH_LENGTH && r.n_toks == 2u);
+        }
+        for (int c = 0; c < 5; c++) free(conv[c]);
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+
+        /* 18b) Batch error isolation + finish cause: B==2 fails, solo slot 1 fails,
+         * healthy peer slot 0 survives and finishes cleanly with CHONK_FINISH_LENGTH! */
+        mock_be_t mb2; chonk_sched_backend_t be2;
+        init_mock(&mb2, &be2, 5u, false);
+        mb2.fail_decode_batch2 = true;
+        mb2.fail_decode_slot   = 1;
+        chonk_sched_cfg_t cfg2 = { .n_main_slots = 4u, .enable_utility_lane = true };
+        chonk_sched_t *sc2 = chonk_sched_create_with_backend(&be2, &cfg2);
+        assert(sc2 != NULL);
+
+        int32_t p0[32], p1[32];
+        for (int i = 0; i < 32; i++) { p0[i] = 100 + i; p1[i] = 200 + i; }
+        rec_t r0 = {0}, r1 = {0};
+        chonk_sched_req_t rq0 = {
+            .prompt_tokens = p0, .n_prompt = 32u, .max_tokens = 6u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r0,
+        };
+        rq0.sampler.temp = 0.0f;
+        chonk_sched_req_t rq1 = {
+            .prompt_tokens = p1, .n_prompt = 32u, .max_tokens = 6u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r1,
+        };
+        rq1.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc2, &rq0, NULL) == CHONK_SCHED_OK);
+        assert(chonk_sched_submit(sc2, &rq1, NULL) == CHONK_SCHED_OK);
+        chonk_finish_cause_t err_cause = CHONK_CAUSE_NONE;
+        while (chonk_sched_step(sc2) > 0) {
+            if (r1.done && err_cause == CHONK_CAUSE_NONE) {
+                err_cause = chonk_sched_last_finish_cause(sc2);
+            }
+        }
+        assert(r1.done && r1.reason == CHONK_FINISH_ERROR);
+        assert(err_cause == CHONK_CAUSE_FORWARD_FAILED);
+        assert(mb2.seq_pos[1] == 0u && mb2.pages_alloc[1] == 0u);
+        assert(r0.done && r0.reason == CHONK_FINISH_LENGTH && r0.n_toks == 6u);
+        chonk_sched_destroy(sc2);
+        chonk_kv_pool_destroy(mb2.kv_pool);
+        printf("  [PASS] S18: slab-grow ENOMEM retry + CHONK_FINISH_ERROR cause & peer isolation\n");
+    }
+
+    /* ---- S19: Multithreaded concurrency stress (ASan + TSan clean) ---- */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 6u, false);
+        chonk_sched_cfg_t cfg = { .n_main_slots = 5u, .enable_utility_lane = true };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        atomic_bool stop = false;
+        atomic_uint submitted = 0, cancelled = 0;
+        s19_worker_ctx_t wctx[2] = {
+            { .sc = sc, .stop = &stop, .submitted = &submitted, .cancelled = &cancelled, .worker_id = 0 },
+            { .sc = sc, .stop = &stop, .submitted = &submitted, .cancelled = &cancelled, .worker_id = 1 },
+        };
+        pthread_t th[2];
+        assert(pthread_create(&th[0], NULL, s19_worker_fn, &wctx[0]) == 0);
+        assert(pthread_create(&th[1], NULL, s19_worker_fn, &wctx[1]) == 0);
+
+        for (int step = 0; step < 200; step++) {
+            int rc = chonk_sched_step(sc);
+            assert(rc >= 0);
+            if (rc == 0) usleep(200);
+        }
+        atomic_store(&stop, true);
+        pthread_join(th[0], NULL);
+        pthread_join(th[1], NULL);
+        while (chonk_sched_step(sc) > 0) {}
+
+        uint32_t tot_sub = atomic_load(&submitted);
+        uint32_t tot_can = atomic_load(&cancelled);
+        assert(tot_sub > 0u);
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+        printf("  [PASS] S19: multithreaded reserve/submit/cancel/slots/stats stress (sub=%u can=%u)\n",
+               tot_sub, tot_can);
+    }
+
+    printf("test_scheduler: ALL 19 SCENARIOS PASSED\n");
     return 0;
 }

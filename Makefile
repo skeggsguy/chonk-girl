@@ -4,8 +4,15 @@ BUILD ?= build
 
 CC ?= cc
 
-CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -Isrc -I/opt/homebrew/opt/pcre2/include -I/opt/homebrew/opt/json-c/include
-OBJCFLAGS = -fobjc-arc -O2 -Wall -Wextra -Werror -Isrc
+BREW_PREFIX  ?= $(shell brew --prefix 2>/dev/null || echo /opt/homebrew)
+PCRE2_PREFIX ?= $(BREW_PREFIX)/opt/pcre2
+JSONC_PREFIX ?= $(BREW_PREFIX)/opt/json-c
+
+SAN_FLAGS ?=
+CFLAGS = -std=c11 -O2 -Wall -Wextra -Werror -Isrc -I$(PCRE2_PREFIX)/include -I$(JSONC_PREFIX)/include $(SAN_FLAGS)
+OBJCFLAGS = -fobjc-arc -O2 -Wall -Wextra -Werror -Isrc $(SAN_FLAGS)
+PCRE2_LDFLAGS := -L$(PCRE2_PREFIX)/lib -Wl,-rpath,$(PCRE2_PREFIX)/lib -lpcre2-8
+JSONC_LDFLAGS := -L$(JSONC_PREFIX)/lib -Wl,-rpath,$(JSONC_PREFIX)/lib -ljson-c
 
 LIB_SRC  := src/chonk_gguf.c
 LIB_OBJ  := $(BUILD)/obj/chonk_gguf.o
@@ -53,6 +60,8 @@ SAMPLER_OBJ := $(BUILD)/obj/chonk_sampler.o
 SHELF_OBJ   := $(BUILD)/obj/chonk_shelf.o
 SCHED_OBJ   := $(BUILD)/obj/chonk_scheduler.o
 SCHED_BIN   := $(BUILD)/bin/test_scheduler
+CONTRACT_OBJ := $(BUILD)/obj/chonk_contract.o
+CONTRACT_BIN := $(BUILD)/bin/test_contract
 CHAT_OBJ    := $(BUILD)/obj/chonk_chat.o
 CHAT_BIN    := $(BUILD)/bin/test_chat
 GRAM_OBJ    := $(BUILD)/obj/chonk_grammar.o
@@ -62,13 +71,13 @@ VISION_BIN  := $(BUILD)/bin/test_vision
 CLI_BIN     := $(BUILD)/bin/chonky-cli
 SRV_BIN     := $(BUILD)/bin/chonky-server
 
-.PHONY: all test
+.PHONY: all test test-asan test-tsan
 
 all: $(LIB_OBJ) $(CLI_BIN) $(SRV_BIN)
 
 # Tier 1 tests: build then run (must stay < 256 MiB RAM and exit 0).
 # hw-bench and chonky-cli are BUILT here; only Tier 1 tests run here.
-test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CHAT_BIN) $(GRAM_BIN) $(VISION_BIN) $(CLI_BIN) $(SRV_BIN)
+test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CONTRACT_BIN) $(CHAT_BIN) $(GRAM_BIN) $(VISION_BIN) $(CLI_BIN) $(SRV_BIN)
 	./$(TEST_BIN)
 	./$(TEST_METAL_BIN)
 	./$(SHELF_BIN)
@@ -78,11 +87,41 @@ test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) 
 	./$(TOK_BIN)
 	./$(OPS_BIN)
 	./$(SCHED_BIN)
+	./$(CONTRACT_BIN)
 	./$(CHAT_BIN)
 	./$(GRAM_BIN)
 	./$(VISION_BIN)
 	python3 tests/test_server.py
 	bash tests/test_gate.sh
+
+ASAN_FLAGS := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+TSAN_FLAGS := -g -O1 -fsanitize=thread -fno-omit-frame-pointer
+
+test-asan:
+	$(MAKE) BUILD=build-asan SAN_FLAGS="$(ASAN_FLAGS)" \
+		build-asan/bin/test_gguf build-asan/bin/test_shelf build-asan/bin/test_sampler \
+		build-asan/bin/test_desk build-asan/bin/test_kv_pool build-asan/bin/test_tokenizer \
+		build-asan/bin/test_scheduler build-asan/bin/test_contract build-asan/bin/test_chat \
+		build-asan/bin/test_grammar
+	./build-asan/bin/test_gguf
+	./build-asan/bin/test_shelf
+	./build-asan/bin/test_sampler
+	./build-asan/bin/test_desk
+	./build-asan/bin/test_kv_pool
+	./build-asan/bin/test_tokenizer
+	./build-asan/bin/test_scheduler
+	./build-asan/bin/test_contract
+	./build-asan/bin/test_chat
+	./build-asan/bin/test_grammar
+
+test-tsan:
+	$(MAKE) BUILD=build-tsan SAN_FLAGS="$(TSAN_FLAGS)" \
+		build-tsan/bin/test_shelf build-tsan/bin/test_desk \
+		build-tsan/bin/test_scheduler build-tsan/bin/test_contract
+	./build-tsan/bin/test_shelf
+	./build-tsan/bin/test_desk
+	./build-tsan/bin/test_scheduler
+	./build-tsan/bin/test_contract
 
 $(LIB_OBJ): $(LIB_SRC) $(HEADERS) | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -123,7 +162,7 @@ $(KV_BIN): src/chonk_kv_pool.c tests/test_kv_pool.c src/chonk_kv_pool.h | $(BUIL
 	$(CC) $(CFLAGS) src/chonk_kv_pool.c tests/test_kv_pool.c -o $@
 
 $(TOK_BIN): src/chonk_tokenizer.c tests/test_tokenizer.c src/chonk_tokenizer.h | $(BUILD)/bin
-	$(CC) $(CFLAGS) src/chonk_tokenizer.c tests/test_tokenizer.c -L/opt/homebrew/opt/pcre2/lib -lpcre2-8 -o $@
+	$(CC) $(CFLAGS) src/chonk_tokenizer.c tests/test_tokenizer.c $(PCRE2_LDFLAGS) -o $@
 
 $(OPS_OBJ): src/chonk_ops.c src/chonk_ops.h src/chonk_metal.h shaders/chonk_ops.metal | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -146,8 +185,14 @@ $(SAMPLER_OBJ): src/chonk_sampler.c src/chonk_sampler.h | $(BUILD)/obj
 $(SHELF_OBJ): src/chonk_shelf.c src/chonk_shelf.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(SCHED_OBJ): src/chonk_scheduler.c src/chonk_scheduler.h src/chonk_model.h src/chonk_kv_pool.h src/chonk_shelf.h src/chonk_sampler.h | $(BUILD)/obj
+$(SCHED_OBJ): src/chonk_scheduler.c src/chonk_scheduler.h src/chonk_contract.h src/chonk_model.h src/chonk_kv_pool.h src/chonk_shelf.h src/chonk_sampler.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(CONTRACT_OBJ): src/chonk_contract.c src/chonk_contract.h src/chonk_scheduler.h | $(BUILD)/obj
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(CONTRACT_BIN): $(CONTRACT_OBJ) tests/test_contract.c | $(BUILD)/bin
+	$(CC) $(CFLAGS) $(CONTRACT_OBJ) tests/test_contract.c $(JSONC_LDFLAGS) -o $@
 
 $(SCHED_BIN): $(SCHED_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) tests/test_scheduler.c | $(BUILD)/bin
 	$(CC) $(CFLAGS) $(SCHED_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) tests/test_scheduler.c -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
@@ -156,13 +201,13 @@ $(CHAT_OBJ): src/chonk_chat.c src/chonk_chat.h src/chonk_chat_tokens.h | $(BUILD
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(CHAT_BIN): $(CHAT_OBJ) tests/test_chat.c | $(BUILD)/bin
-	$(CC) $(CFLAGS) $(CHAT_OBJ) tests/test_chat.c -L/opt/homebrew/opt/json-c/lib -ljson-c -o $@
+	$(CC) $(CFLAGS) $(CHAT_OBJ) tests/test_chat.c $(JSONC_LDFLAGS) -o $@
 
 $(GRAM_OBJ): src/chonk_grammar.c src/chonk_grammar.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(GRAM_BIN): $(GRAM_OBJ) tests/test_grammar.c | $(BUILD)/bin
-	$(CC) $(CFLAGS) $(GRAM_OBJ) tests/test_grammar.c -L/opt/homebrew/opt/json-c/lib -ljson-c -o $@
+	$(CC) $(CFLAGS) $(GRAM_OBJ) tests/test_grammar.c $(JSONC_LDFLAGS) -o $@
 
 $(VISION_OBJ): src/chonk_vision.m src/chonk_vision.h src/chonk_gguf.h shaders/chonk_vision.metal | $(BUILD)/obj
 	$(CC) $(OBJCFLAGS) -c $< -o $@
@@ -174,10 +219,10 @@ $(MODEL_OBJ): src/chonk_model.c src/chonk_model.h src/chonk_ops.h src/chonk_meta
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(CLI_BIN): tools/chonky_cli.c $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) | $(BUILD)/bin
-	$(CC) $(CFLAGS) $^ -L/opt/homebrew/opt/pcre2/lib -L/opt/homebrew/opt/json-c/lib -lpcre2-8 -ljson-c -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
+	$(CC) $(CFLAGS) $^ $(PCRE2_LDFLAGS) $(JSONC_LDFLAGS) -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
 
-$(SRV_BIN): tools/chonky_server.c $(SCHED_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) $(CHAT_OBJ) $(GRAM_OBJ) $(VISION_OBJ) | $(BUILD)/bin
-	$(CC) $(CFLAGS) $^ -L/opt/homebrew/opt/pcre2/lib -L/opt/homebrew/opt/json-c/lib -lpcre2-8 -ljson-c -lpthread -lm -o $@ $(VISION_FRAMEWORKS)
+$(SRV_BIN): tools/chonky_server.c $(SCHED_OBJ) $(CONTRACT_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) $(CHAT_OBJ) $(GRAM_OBJ) $(VISION_OBJ) | $(BUILD)/bin
+	$(CC) $(CFLAGS) $^ $(PCRE2_LDFLAGS) $(JSONC_LDFLAGS) -lpthread -lm -o $@ $(VISION_FRAMEWORKS)
 
 $(BUILD)/obj:
 	mkdir -p $@

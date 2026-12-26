@@ -15,13 +15,13 @@ typedef struct {
     char think[512];
     char text[512];
     char tool_name[4][64];
+    char tool_id[4][64];
     char tool_args[4][256];
     uint32_t n_tools;
 } stream_cap_t;
 
 static void on_evt(chonk_chat_evt_type_t type, uint32_t idx, const char *tid,
                    const char *tname, const char *data, size_t len, void *user) {
-    (void)tid;
     stream_cap_t *c = (stream_cap_t *)user;
     if (type == CHONK_EVT_THINKING) {
         strncat(c->think, data, len);
@@ -30,6 +30,7 @@ static void on_evt(chonk_chat_evt_type_t type, uint32_t idx, const char *tid,
     } else if (type == CHONK_EVT_TOOL_START) {
         assert(idx < 4u);
         snprintf(c->tool_name[idx], sizeof(c->tool_name[idx]), "%s", tname);
+        snprintf(c->tool_id[idx], sizeof(c->tool_id[idx]), "%s", tid);
         if (idx + 1u > c->n_tools) c->n_tools = idx + 1u;
     } else if (type == CHONK_EVT_TOOL_ARGS_DELTA) {
         assert(idx < 4u);
@@ -155,6 +156,21 @@ int main(void) {
     assert(strcmp(cap.tool_name[1], "get_time") == 0);
     assert(strcmp(cap.tool_args[1], "{\"tz\":\"AEST\"}") == 0);
     printf("  [PASS] Streaming parser (1-byte splits, literal brackets, 2 tool calls)\n");
+
+    /* 4) Fresh streams mint distinct CSPRNG tool-call IDs. */
+    stream_cap_t fresh_cap[2] = {{0}};
+    for (size_t i = 0; i < 2; i++) {
+        chonk_chat_stream_t fresh;
+        chonk_chat_stream_init(&fresh, on_evt, &fresh_cap[i]);
+        const char *one_tool = CHONK_TOK_TOOL_CALLS "ping" CHONK_TOK_ARGS "{}";
+        chonk_chat_stream_push(&fresh, one_tool, strlen(one_tool));
+        chonk_chat_stream_flush(&fresh);
+        assert(fresh_cap[i].n_tools == 1u);
+        assert(strncmp(fresh_cap[i].tool_id[0], "call_", 5) == 0);
+        assert(fresh_cap[i].tool_id[0][5] != '\0');
+    }
+    assert(strcmp(fresh_cap[0].tool_id[0], fresh_cap[1].tool_id[0]) != 0);
+    printf("  [PASS] Fresh streams use unique CSPRNG tool_call_id values\n");
 
     printf("test_chat: ALL PASSED\n");
     return 0;

@@ -17,6 +17,38 @@
 static const char *kTinyPngB64 =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
+static void put_be32(uint8_t *dst, uint32_t value) {
+    dst[0] = (uint8_t)(value >> 24);
+    dst[1] = (uint8_t)(value >> 16);
+    dst[2] = (uint8_t)(value >> 8);
+    dst[3] = (uint8_t)value;
+}
+
+static uint32_t png_crc32(const uint8_t *bytes, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+        }
+    }
+    return ~crc;
+}
+
+static size_t make_oversize_png_header(uint8_t png[33]) {
+    static const uint8_t signature[8] = { 137, 'P', 'N', 'G', '\r', '\n', 26, '\n' };
+    memset(png, 0, 33);
+    memcpy(png, signature, sizeof(signature));
+    put_be32(png + 8, 13);
+    memcpy(png + 12, "IHDR", 4);
+    put_be32(png + 16, 20000);
+    put_be32(png + 20, 20000);
+    png[24] = 8;  /* bit depth */
+    png[25] = 2;  /* truecolor RGB */
+    put_be32(png + 29, png_crc32(png + 12, 17));
+    return 33;
+}
+
 static void test_lazy_zero_ram(void) {
     chonk_vision_t *v = chonk_vision_create("/nonexistent/mmproj.gguf", NULL, false);
     assert(v != NULL);
@@ -94,6 +126,14 @@ static void test_imageio_preprocess(void) {
     /* Garbage bytes must fail cleanly without crashing. */
     const uint8_t junk[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
     assert(chonk_vision_preprocess_bytes(junk, sizeof(junk), &chw, &w, &h) != 0);
+
+    /* A valid IHDR claiming 400 MP is rejected from metadata before decode. */
+    uint8_t huge_png[33];
+    size_t huge_len = make_oversize_png_header(huge_png);
+    chw = NULL;
+    w = h = 0;
+    assert(chonk_vision_preprocess_bytes(huge_png, huge_len, &chw, &w, &h) != 0);
+    assert(chw == NULL && w == 0 && h == 0);
 }
 
 int main(int argc, char **argv) {

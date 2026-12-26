@@ -7,6 +7,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +28,7 @@
         }                                                                    \
     } while (0)
 
-static char *g_dirs[8];
+static char *g_dirs[32];
 static int g_n_dirs;
 
 static void rm_tree(const char *path) {
@@ -64,6 +65,7 @@ static const char *fresh_dir(void) {
     c = malloc(n);
     CHECK(c != NULL);
     memcpy(c, d, n);
+    CHECK(g_n_dirs < (int)(sizeof(g_dirs) / sizeof(g_dirs[0])));
     g_dirs[g_n_dirs++] = c;
     return c;
 }
@@ -86,6 +88,84 @@ static int count_sfx(const char *dir, const char *sfx) {
     }
     closedir(d);
     return n;
+}
+
+static int find_checkpoint(const char *dir, const char *skip, char *path, size_t cap) {
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    int found = 0;
+    CHECK(d != NULL);
+    while ((de = readdir(d)) != NULL) {
+        size_t l = strlen(de->d_name);
+        if (l > 5 && !strcmp(de->d_name + l - 5, ".chks")) {
+            snprintf(path, cap, "%s/%s", dir, de->d_name);
+            if (!skip || strcmp(path, skip) != 0) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static void flip_last_byte(const char *path) {
+    uint8_t b;
+    int fd = open(path, O_RDWR);
+    CHECK(fd >= 0);
+    off_t end = lseek(fd, 0, SEEK_END);
+    CHECK(end > 1);
+    CHECK(lseek(fd, end - 1, SEEK_SET) == end - 1 && read(fd, &b, 1) == 1);
+    b ^= 1u; /* one bit in the final MTP payload byte */
+    CHECK(lseek(fd, end - 1, SEEK_SET) == end - 1 && write(fd, &b, 1) == 1);
+    CHECK(close(fd) == 0);
+}
+
+#define CONCURRENT_ITERS 256u
+#define TEST_RECR_BYTES 257u
+#define TEST_KV_BYTES   1031u
+#define TEST_MTP_BYTES  517u
+
+typedef struct {
+    chonk_shelf *s;
+    const int32_t *tokens;
+    const uint8_t *recr, *kv, *mtp;
+    int read_failed, meta_failed;
+} shelf_concurrent_arg;
+
+static void *shelf_reader(void *opaque) {
+    shelf_concurrent_arg *a = opaque;
+    uint8_t ro[TEST_RECR_BYTES], ko[TEST_KV_BYTES], mo[TEST_MTP_BYTES];
+    for (uint32_t i = 0; i < CONCURRENT_ITERS; ++i) {
+        uint32_t nm = 0;
+        int rc = chonk_shelf_get(a->s, a->tokens, 3, ro, sizeof ro,
+                                 ko, sizeof ko, mo, sizeof mo, &nm);
+        if (rc != CHONK_SHELF_OK || nm != 3 || memcmp(ro, a->recr, sizeof ro) ||
+            memcmp(ko, a->kv, sizeof ko) || memcmp(mo, a->mtp, sizeof mo)) {
+            a->read_failed = 1;
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void *shelf_metadata_reader(void *opaque) {
+    shelf_concurrent_arg *a = opaque;
+    for (uint32_t i = 0; i < CONCURRENT_ITERS; ++i) {
+        chonk_shelf_stats_t st;
+        uint32_t nm = 0;
+        uint64_t kv_bytes = 0, mtp_bytes = 0;
+        int prc = chonk_shelf_peek(a->s, a->tokens, 3, &nm, &kv_bytes, &mtp_bytes);
+        int src = chonk_shelf_stats(a->s, &st);
+        if (prc != CHONK_SHELF_OK || src != CHONK_SHELF_OK || nm != 3 ||
+            kv_bytes != TEST_KV_BYTES || mtp_bytes != TEST_MTP_BYTES ||
+            st.entry_count != 1 || st.misses != 0 || st.corrupt_purged != 0 ||
+            st.hits > CONCURRENT_ITERS) {
+            a->meta_failed = 1;
+            break;
+        }
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -248,6 +328,65 @@ int main(void) {
         chonk_shelf_close(s);
     }
 
-    printf("test_shelf: all 7 scenarios passed\n");
+    /* 8. IEEE check value, exact round-trip, and MTP single-bit corruption purge. */
+    {
+        const char *dir = fresh_dir();
+        chonk_shelf *s = chonk_shelf_open(dir, MAX_BYTES, MODEL_SHA, KV);
+        CHECK(s != NULL);
+        static const uint8_t known[] = "123456789";
+        static uint8_t known_out[sizeof known], r[64], k[128], m[256];
+        static uint8_t ro[64], ko[128], mo[256];
+        const int32_t tok[3] = { 81, 82, 83 };
+        fill(r, sizeof r, 12); fill(k, sizeof k, 13); fill(m, sizeof m, 14);
+        /* Single 9-byte region exercises the slice-by-4 CRC loop directly (n >= 4). */
+        CHECK(chonk_shelf_put(s, NULL, 0, known, 9, NULL, 0, NULL, 0) == CHONK_SHELF_OK);
+        char known_path[4096], corrupt_path[4096];
+        CHECK(find_checkpoint(dir, NULL, known_path, sizeof known_path));
+        int fd = open(known_path, O_RDONLY);
+        uint64_t stored_crc = 0;
+        CHECK(fd >= 0);
+        CHECK(lseek(fd, 48, SEEK_SET) == 48); /* payload_crc in shelf_header */
+        CHECK(read(fd, &stored_crc, sizeof stored_crc) == (ssize_t)sizeof stored_crc);
+        CHECK(close(fd) == 0);
+        CHECK(stored_crc == UINT64_C(0xCBF43926));
+        uint32_t nm = 99;
+        CHECK(chonk_shelf_get(s, NULL, 0, known_out, 9, NULL, 0, NULL, 0, &nm) == CHONK_SHELF_OK);
+        CHECK(nm == 0 && !memcmp(known_out, known, 9));
+
+        CHECK(chonk_shelf_put(s, tok, 3, r, sizeof r, k, sizeof k, m, sizeof m) == CHONK_SHELF_OK);
+        CHECK(find_checkpoint(dir, known_path, corrupt_path, sizeof corrupt_path));
+        flip_last_byte(corrupt_path);
+        CHECK(chonk_shelf_get(s, tok, 3, ro, sizeof ro, ko, sizeof ko,
+                              mo, sizeof mo, &nm) == CHONK_SHELF_MISS);
+        CHECK(chonk_shelf_stats(s, &st) == CHONK_SHELF_OK);
+        CHECK(st.corrupt_purged == 1 && st.entry_count == 1);
+        CHECK(count_sfx(dir, ".chks") == 1);
+        CHECK(chonk_shelf_get(s, NULL, 0, known_out, 9, NULL, 0, NULL, 0, &nm) == CHONK_SHELF_OK);
+        CHECK(!memcmp(known_out, known, 9));
+        chonk_shelf_close(s);
+    }
+
+    /* 9. Concurrent off-lock payload reads with metadata/stats readers. */
+    {
+        chonk_shelf *s = chonk_shelf_open(fresh_dir(), MAX_BYTES, MODEL_SHA, KV);
+        CHECK(s != NULL);
+        static uint8_t r[TEST_RECR_BYTES], k[TEST_KV_BYTES], m[TEST_MTP_BYTES];
+        const int32_t tok[3] = { 91, 92, 93 };
+        fill(r, sizeof r, 15); fill(k, sizeof k, 16); fill(m, sizeof m, 17);
+        CHECK(chonk_shelf_put(s, tok, 3, r, sizeof r, k, sizeof k, m, sizeof m) == CHONK_SHELF_OK);
+        shelf_concurrent_arg a = { .s = s, .tokens = tok, .recr = r, .kv = k, .mtp = m };
+        pthread_t reader, metadata;
+        CHECK(pthread_create(&reader, NULL, shelf_reader, &a) == 0);
+        CHECK(pthread_create(&metadata, NULL, shelf_metadata_reader, &a) == 0);
+        CHECK(pthread_join(reader, NULL) == 0);
+        CHECK(pthread_join(metadata, NULL) == 0);
+        CHECK(a.read_failed == 0 && a.meta_failed == 0);
+        CHECK(chonk_shelf_stats(s, &st) == CHONK_SHELF_OK);
+        CHECK(st.hits == CONCURRENT_ITERS && st.misses == 0 && st.corrupt_purged == 0);
+        CHECK(st.entry_count == 1);
+        chonk_shelf_close(s);
+    }
+
+    printf("test_shelf: all 9 scenarios passed\n");
     return 0;
 }

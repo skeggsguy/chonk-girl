@@ -1,5 +1,7 @@
 # Build artifacts
 build/
+build-asan/
+build-tsan/
 build-goldens/
 deploy/
 __pycache__/

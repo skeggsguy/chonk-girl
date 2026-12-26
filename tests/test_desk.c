@@ -91,6 +91,75 @@ static void *stress_worker(void *arg) {
     return NULL;
 }
 
+static void shrink_regrow_scenario(int fd) {
+    uint8_t *pool = NULL;
+    assert(posix_memalign((void **)&pool, 16384u, 8u * SLOT_STRIDE) == 0);
+    chonk_desk_t *desk = chonk_desk_init(pool, 8u, SLOT_STRIDE, TEST_LAYERS, TEST_EXPERTS, 4u);
+    assert(desk != NULL);
+    assert(chonk_desk_add_drive(desk, 0u, fd) == CHONK_DESK_OK);
+    register_all(desk);
+
+    uint32_t all[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    uint32_t original_slot[8];
+    chonk_desk_plan_t plan;
+    assert(chonk_desk_lookup_and_fetch(desk, 2u, all, 8u, &plan) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &plan) == CHONK_DESK_OK);
+    assert(plan.n_misses == 8u && plan.n_hits == 0u);
+    for (uint32_t i = 0; i < 8u; ++i) {
+        original_slot[plan.miss_experts[i]] = plan.miss_slots[i];
+        verify_slot(pool, plan.miss_slots[i], 2u, plan.miss_experts[i]);
+    }
+    chonk_desk_unpin(desk, &plan);
+
+    assert(chonk_desk_set_active_slots(desk, 4u) == CHONK_DESK_OK);
+    uint32_t low[8], high[8], n_low = 0, n_high = 0;
+    for (uint32_t e = 0; e < 8u; ++e) {
+        if (original_slot[e] < 4u) low[n_low++] = e;
+        else high[n_high++] = e;
+    }
+    assert(n_low == 4u && n_high == 4u);
+    assert(chonk_desk_lookup_and_fetch(desk, 2u, low, n_low, &plan) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &plan) == CHONK_DESK_OK);
+    assert(plan.n_hits == n_low && plan.n_misses == 0u);
+    for (uint32_t i = 0; i < plan.n_hits; ++i) {
+        assert(plan.hit_slots[i] == original_slot[plan.hit_experts[i]]);
+        verify_slot(pool, plan.hit_slots[i], 2u, plan.hit_experts[i]);
+    }
+    chonk_desk_unpin(desk, &plan);
+
+    /* Every released suffix mapping must miss and be reloaded below the shrink. */
+    assert(chonk_desk_lookup_and_fetch(desk, 2u, high, n_high, &plan) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &plan) == CHONK_DESK_OK);
+    assert(plan.n_hits == 0u && plan.n_misses == n_high);
+    for (uint32_t i = 0; i < plan.n_misses; ++i) {
+        assert(plan.miss_slots[i] < 4u);
+        verify_slot(pool, plan.miss_slots[i], 2u, plan.miss_experts[i]);
+    }
+    chonk_desk_unpin(desk, &plan);
+
+    uint32_t fresh_low[4] = {8, 9, 10, 11};
+    assert(chonk_desk_lookup_and_fetch(desk, 3u, fresh_low, 4u, &plan) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &plan) == CHONK_DESK_OK);
+    for (uint32_t i = 0; i < plan.n_misses; ++i) {
+        assert(plan.miss_slots[i] < 4u);
+        verify_slot(pool, plan.miss_slots[i], 3u, plan.miss_experts[i]);
+    }
+    chonk_desk_unpin(desk, &plan);
+
+    assert(chonk_desk_set_active_slots(desk, 8u) == CHONK_DESK_OK);
+    uint32_t fresh_high[4] = {12, 13, 14, 15};
+    assert(chonk_desk_lookup_and_fetch(desk, 3u, fresh_high, 4u, &plan) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &plan) == CHONK_DESK_OK);
+    assert(plan.n_misses == 4u);
+    for (uint32_t i = 0; i < plan.n_misses; ++i) {
+        assert(plan.miss_slots[i] >= 4u && plan.miss_slots[i] < 8u);
+        verify_slot(pool, plan.miss_slots[i], 3u, plan.miss_experts[i]);
+    }
+    chonk_desk_unpin(desk, &plan);
+    chonk_desk_destroy(desk);
+    free(pool);
+}
+
 int main(void) {
     char p0[] = "/tmp/chonk_desk_test0_XXXXXX";
     char p1[] = "/tmp/chonk_desk_test1_XXXXXX";
@@ -236,6 +305,9 @@ int main(void) {
         chonk_desk_destroy(cdesk);
         free(cpool);
     }
+
+    /* 8. Full-desk shrink evicts the suffix; regrow restores exact fresh data. */
+    shrink_regrow_scenario(fd0);
 
     chonk_desk_stats_t st;
     assert(chonk_desk_get_stats(desk, &st) == CHONK_DESK_OK);

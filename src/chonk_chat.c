@@ -741,7 +741,16 @@ static void handle_tag(chonk_chat_stream_t *st, uint32_t tag_idx) {
         st->has_tool_calls = true;
     } else if (tag_idx == 3u) { /* ARGS */
         if (st->state == CHONK_PSTATE_TOOL_NAME) {
-            snprintf(st->tool_id, sizeof(st->tool_id), "call_chonk_%04u", st->tool_count);
+            uint8_t random_id[6];
+            arc4random_buf(random_id, sizeof(random_id));
+            static const char hex[] = "0123456789abcdef";
+            char encoded[13];
+            for (size_t i = 0; i < sizeof(random_id); i++) {
+                encoded[i * 2u] = hex[random_id[i] >> 4];
+                encoded[i * 2u + 1u] = hex[random_id[i] & 0x0fu];
+            }
+            encoded[12] = '\0';
+            snprintf(st->tool_id, sizeof(st->tool_id), "call_%s", encoded);
             uint32_t idx = st->tool_count++;
             st->state = CHONK_PSTATE_TOOL_ARGS;
             if (st->cb) {

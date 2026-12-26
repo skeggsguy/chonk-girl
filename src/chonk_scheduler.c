@@ -6,6 +6,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,7 @@ typedef struct ram_ckpt {
     uint64_t  sibling_ckpt_id; /* paired prefill-end <-> decode-end ckpt of same turn */
     uint64_t  lru_stamp;
     uint32_t  n_pages;
+    uint8_t   client_style;    /* 0=unknown, 1=keeps_reply (Sidekick), 2=strips_reply (OpenCode) */
     int32_t  *tokens;        /* [n_pages * 64] exact token prefix */
     void     *gdp_buf;       /* [gdp_state_bytes] FP32 GDP state  */
     uint32_t *ppages;        /* [n_pages] retained trunk KV pages (lazy L2 spill) */
@@ -81,7 +83,8 @@ typedef struct sched_req_item {
     uint32_t               last_ckpt_pages;    /* page count of last_ckpt_id       */
     uint64_t               parent_ckpt_id;     /* L1 ckpt restored on admission    */
     uint32_t               parent_ckpt_pages;  /* page count of parent_ckpt_id     */
-    bool                   cancelled;
+    uint8_t                client_style;       /* 0=unknown, 1=keeps_reply, 2=strips_reply */
+    _Atomic bool           cancelled;
     chonk_sched_mask_fn    mask_fn;
     chonk_sched_token_cb   on_token;
     void                  *user;
@@ -92,6 +95,9 @@ typedef struct sched_slot {
     chonk_lane_t      lane;
     uint32_t          max_ctx;
     sched_req_item_t *req; /* NULL when free */
+    _Atomic uint32_t  pub_prefill_done;
+    _Atomic uint32_t  pub_generated;
+    _Atomic uint32_t  pub_seq_pos;
 } sched_slot_t;
 
 struct chonk_sched {
@@ -116,6 +122,7 @@ struct chonk_sched {
     uint64_t               next_ckpt_id;
     uint64_t               lru_clock;
     uint64_t               next_req_id;
+    chonk_finish_cause_t   last_finish_cause;
 
     /* Scratch buffers for decoding/sampling (reused across steps). */
     float                 *logits_buf;      /* [max(n_slots, MTP_K+1) * vocab] */
@@ -598,14 +605,29 @@ static void enqueue_async_spill_take(chonk_sched_t *s, ram_ckpt_t *c) {
     ckpt_free_entry(s, c);
 }
 
-static ram_ckpt_t *ckpt_find(chonk_sched_t *s, uint64_t id) {
+static ram_ckpt_t *ckpt_find_notouch(chonk_sched_t *s, uint64_t id) {
+    if (!s || id == 0) return NULL;
     for (uint32_t i = 0; i < s->ckpt_count; i++) {
-        if (s->ckpts[i].id == id) {
-            s->ckpts[i].lru_stamp = ++s->lru_clock;
-            return &s->ckpts[i];
-        }
+        if (s->ckpts[i].id == id) return &s->ckpts[i];
     }
     return NULL;
+}
+
+static ram_ckpt_t *ckpt_find(chonk_sched_t *s, uint64_t id) {
+    ram_ckpt_t *ck = ckpt_find_notouch(s, id);
+    if (ck) {
+        ck->lru_stamp = ++s->lru_clock;
+    }
+    return ck;
+}
+
+static uint64_t ckpt_pair_lru(chonk_sched_t *s, const ram_ckpt_t *ck) {
+    uint64_t stamp = ck->lru_stamp;
+    if (ck->sibling_ckpt_id != 0) {
+        ram_ckpt_t *sib = ckpt_find_notouch(s, ck->sibling_ckpt_id);
+        if (sib && sib->lru_stamp > stamp) stamp = sib->lru_stamp;
+    }
+    return stamp;
 }
 
 static void ckpt_unlink_sibling(chonk_sched_t *s, uint64_t removed_id) {
@@ -617,25 +639,32 @@ static void ckpt_unlink_sibling(chonk_sched_t *s, uint64_t removed_id) {
     }
 }
 
-static void ckpt_evict_by_id(chonk_sched_t *s, uint64_t id, bool spill) {
+static bool ckpt_take_by_id(chonk_sched_t *s, uint64_t id, ram_ckpt_t *out) {
+    if (!s || id == 0) return false;
     for (uint32_t i = 0; i < s->ckpt_count; i++) {
         if (s->ckpts[i].id == id) {
-            ram_ckpt_t evicted = s->ckpts[i];
+            *out = s->ckpts[i];
             if (i + 1u < s->ckpt_count) {
                 s->ckpts[i] = s->ckpts[s->ckpt_count - 1u];
             }
             s->ckpt_count--;
-            ckpt_unlink_sibling(s, evicted.id);
-            if (s->ptree && evicted.tokens && evicted.n_pages > 0u) {
-                chonk_prefix_clear_ckpt(s->ptree, evicted.tokens, evicted.n_pages, evicted.id);
+            ckpt_unlink_sibling(s, out->id);
+            if (s->ptree && out->tokens && out->n_pages > 0u) {
+                chonk_prefix_clear_ckpt(s->ptree, out->tokens, out->n_pages, out->id);
             }
-            if (spill) enqueue_async_spill_take(s, &evicted);
-            else       ckpt_free_entry(s, &evicted);
-            if (s->ptree && !spill) {
-                (void)chonk_prefix_prune_dead_leaves(s->ptree);
-            }
-            return;
+            return true;
         }
+    }
+    return false;
+}
+
+static void ckpt_evict_by_id(chonk_sched_t *s, uint64_t id, bool spill) {
+    ram_ckpt_t evicted;
+    if (!ckpt_take_by_id(s, id, &evicted)) return;
+    if (spill) enqueue_async_spill_take(s, &evicted);
+    else       ckpt_free_entry(s, &evicted);
+    if (s->ptree && !spill) {
+        (void)chonk_prefix_prune_dead_leaves(s->ptree);
     }
 }
 
@@ -651,6 +680,84 @@ static uint32_t pool_free_pages(const chonk_kv_pool_t *pool, bool alloc_only) {
 }
 
 static bool ckpt_shared_by_other_slot(const chonk_sched_t *s, uint32_t my_slot, uint64_t ckpt_id);
+
+/* Evict the oldest L1 conversation (both prompt-end and reply-end siblings as
+ * a unit, never splitting a hot pair!) and spill the right checkpoint to L2:
+ *   - client_style == 1 (confirmed Sidekick/keeps-reply): spill deeper reply-end.
+ *   - client_style == 2 (OpenCode/strips-reply) or 0 (Turn 1): spill shallower
+ *     prompt-end so OpenCode gets ~99.5% L2 hits instead of 0% cold prefills. */
+static bool ckpt_evict_lru_pair(chonk_sched_t *s, uint64_t protect_id,
+                                bool sync_spill, bool prefer_unshared) {
+    if (!s || s->ckpt_count == 0u) return false;
+    int32_t pick = -1;
+    uint64_t pick_lru = 0;
+
+    for (uint32_t pass = 0; pass < (prefer_unshared ? 2u : 1u) && pick < 0; pass++) {
+        for (uint32_t i = 0; i < s->ckpt_count; i++) {
+            const ram_ckpt_t *ck = &s->ckpts[i];
+            if (protect_id != 0 &&
+                (ck->id == protect_id || ck->sibling_ckpt_id == protect_id)) {
+                continue;
+            }
+            if (prefer_unshared && pass == 0u) {
+                if (ckpt_shared_by_other_slot(s, UINT32_MAX, ck->id)) continue;
+                if (ck->sibling_ckpt_id != 0 &&
+                    ckpt_shared_by_other_slot(s, UINT32_MAX, ck->sibling_ckpt_id)) {
+                    continue;
+                }
+            }
+            uint64_t lru = ckpt_pair_lru(s, ck);
+            if (pick < 0 || lru < pick_lru) {
+                pick = (int32_t)i;
+                pick_lru = lru;
+            }
+        }
+    }
+    if (pick < 0) return false;
+
+    uint64_t primary_id = s->ckpts[pick].id;
+    uint64_t sib_id     = s->ckpts[pick].sibling_ckpt_id;
+
+    ram_ckpt_t first;
+    if (!ckpt_take_by_id(s, primary_id, &first)) return false;
+
+    ram_ckpt_t second;
+    bool has_second = (sib_id != 0 && ckpt_take_by_id(s, sib_id, &second));
+
+    ram_ckpt_t to_spill = first;
+    bool has_drop = false;
+    ram_ckpt_t to_drop;
+    memset(&to_drop, 0, sizeof(to_drop));
+
+    if (has_second) {
+        bool first_is_shallow = (first.n_pages <= second.n_pages);
+        ram_ckpt_t shallow = first_is_shallow ? first  : second;
+        ram_ckpt_t deep    = first_is_shallow ? second : first;
+        uint8_t style = deep.client_style ? deep.client_style : shallow.client_style;
+        if (style == 1u) {
+            to_spill = deep;
+            to_drop  = shallow;
+        } else {
+            to_spill = shallow;
+            to_drop  = deep;
+        }
+        has_drop = true;
+    }
+
+    if (has_drop) {
+        ckpt_free_entry(s, &to_drop);
+    }
+    if (sync_spill) {
+        if (s->cfg.shelf) ckpt_spill_to_shelf_sync(s, &to_spill);
+        ckpt_free_entry(s, &to_spill);
+    } else {
+        enqueue_async_spill_take(s, &to_spill);
+    }
+    if (s->ptree) {
+        (void)chonk_prefix_prune_dead_leaves(s->ptree);
+    }
+    return true;
+}
 
 static void ensure_kv_free_pages_ex(chonk_sched_t *s, uint32_t need_p, bool alloc_only) {
     chonk_kv_pool_t *kvp  = s->be.kv_pool ? s->be.kv_pool(s->be.ctx) : NULL;
@@ -684,40 +791,9 @@ static void ensure_kv_free_pages_ex(chonk_sched_t *s, uint32_t need_p, bool allo
         if (!still_kv && !still_mtp) break;
 
         /* Break the refcount == 2 L1 deadlock (and reclaim MTP KV pages):
-         * live L1 ram_ckpt_t entries retain both ppages (trunk) and mtp_ppages,
-         * preventing ptree's refcount==1 leaf evictor from freeing them. Evict
-         * the oldest LRU checkpoint synchronously, clear its ptree marker,
-         * release its page refs, and prune the newly exposed dead leaves! */
-        if (s->ckpt_count > 0u) {
-            int32_t pick = -1;
-            for (uint32_t i = 0; i < s->ckpt_count; i++) {
-                if (ckpt_shared_by_other_slot(s, UINT32_MAX, s->ckpts[i].id)) continue;
-                if (pick < 0 || s->ckpts[i].lru_stamp < s->ckpts[pick].lru_stamp) {
-                    pick = (int32_t)i;
-                }
-            }
-            if (pick < 0) {
-                pick = 0;
-                for (uint32_t i = 1; i < s->ckpt_count; i++) {
-                    if (s->ckpts[i].lru_stamp < s->ckpts[pick].lru_stamp) pick = (int32_t)i;
-                }
-            }
-            ram_ckpt_t evicted = s->ckpts[pick];
-            if ((uint32_t)pick + 1u < s->ckpt_count) {
-                s->ckpts[pick] = s->ckpts[s->ckpt_count - 1u];
-            }
-            s->ckpt_count--;
-            ckpt_unlink_sibling(s, evicted.id);
-            if (s->ptree && evicted.tokens && evicted.n_pages > 0u) {
-                chonk_prefix_clear_ckpt(s->ptree, evicted.tokens, evicted.n_pages, evicted.id);
-            }
-            if (s->cfg.shelf) {
-                ckpt_spill_to_shelf_sync(s, &evicted);
-            }
-            ckpt_free_entry(s, &evicted);
-            if (s->ptree) {
-                (void)chonk_prefix_prune_dead_leaves(s->ptree);
-            }
+         * evict the oldest LRU conversation pair synchronously so both siblings
+         * release their page refs and dead leaves actually free pages! */
+        if (ckpt_evict_lru_pair(s, 0, true /* sync spill */, true /* prefer unshared */)) {
             if (kvp)  (void)chonk_kv_pool_shrink_idle_slabs(kvp);
             if (mkvp) (void)chonk_kv_pool_shrink_idle_slabs(mkvp);
             continue;
@@ -931,10 +1007,13 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     const bool is_decode_save   = use_dec_snap || (r->generated > 0u);
     const bool can_pair_prefill = (s->ckpt_cap >= s->cfg.n_main_slots * 2u);
     uint64_t paired_prefill_id  = 0;
+    entry.client_style = r->client_style;
 
     if (r->last_ckpt_id != 0 && n_full > r->last_ckpt_pages) {
-        if (is_decode_save && can_pair_prefill && s->ckpt_count < s->ckpt_cap) {
-            /* Keep this turn's prompt-end checkpoint alive as a paired sibling! */
+        if (is_decode_save && can_pair_prefill) {
+            /* Always keep this turn's prompt-end checkpoint alive as a paired
+             * sibling even when L1 is at capacity (LRU eviction below makes room
+             * by evicting the oldest *other* conversation pair as a unit!). */
             paired_prefill_id = r->last_ckpt_id;
         } else {
             ckpt_evict_by_id(s, r->last_ckpt_id, false /* drop superseded entry, no spill */);
@@ -944,13 +1023,13 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     }
     if (r->parent_ckpt_id != 0 && n_full > r->parent_ckpt_pages &&
         !ckpt_shared_by_other_slot(s, sl->slot_id, r->parent_ckpt_id)) {
-        ram_ckpt_t *pck = ckpt_find(s, r->parent_ckpt_id);
+        ram_ckpt_t *pck = ckpt_find_notouch(s, r->parent_ckpt_id);
         uint64_t sib_id = pck ? pck->sibling_ckpt_id : 0;
         if (sib_id != 0 && sib_id != r->last_ckpt_id &&
             !ckpt_shared_by_other_slot(s, sl->slot_id, sib_id)) {
             ckpt_evict_by_id(s, sib_id, false /* drop unused sibling from prior turn */);
         }
-        if (is_decode_save && r->last_ckpt_id == 0 && can_pair_prefill && s->ckpt_count < s->ckpt_cap) {
+        if (is_decode_save && r->last_ckpt_id == 0 && can_pair_prefill) {
             /* Turn 2's prompt had no new full page beyond parent_ckpt_id, so
              * parent_ckpt_id IS Turn 2's prompt-end checkpoint: keep it paired! */
             paired_prefill_id = r->parent_ckpt_id;
@@ -961,35 +1040,11 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
         r->parent_ckpt_pages = 0;
     }
 
-    /* Enforce L1 RAM cap: spill LRU checkpoint to SSD (async!) and clear its ptree
-     * marker so dead leaves can be pruned once the spill completes. */
+    /* Enforce L1 RAM cap: evict oldest OTHER conversation pair as a unit so we
+     * never strip prompt-end out from under a hot OpenCode conversation! */
     if (s->ckpt_count >= s->ckpt_cap && s->ckpt_count > 0) {
-        uint32_t oldest = 0;
-        for (uint32_t i = 1; i < s->ckpt_count; i++) {
-            if (s->ckpts[i].lru_stamp < s->ckpts[oldest].lru_stamp) oldest = i;
-        }
-        ram_ckpt_t evicted = s->ckpts[oldest];
-        if (oldest + 1u < s->ckpt_count) {
-            s->ckpts[oldest] = s->ckpts[s->ckpt_count - 1u];
-        }
-        s->ckpt_count--;
-        uint64_t ev_sib = evicted.sibling_ckpt_id;
-        ckpt_unlink_sibling(s, evicted.id);
-        if (s->ptree && evicted.tokens && evicted.n_pages > 0u) {
-            chonk_prefix_clear_ckpt(s->ptree, evicted.tokens, evicted.n_pages, evicted.id);
-        }
-        /* If evicted is merely the shallower prompt-end backup of a paired sibling
-         * still in RAM, drop it without a redundant SSD spill; otherwise spill it
-         * (and drop any shallower backup sibling so the whole conversation moves cleanly). */
-        ram_ckpt_t *sib_ck = ev_sib ? ckpt_find(s, ev_sib) : NULL;
-        if (sib_ck && sib_ck->n_pages > evicted.n_pages) {
-            ckpt_free_entry(s, &evicted);
-            if (s->ptree) (void)chonk_prefix_prune_dead_leaves(s->ptree);
-        } else {
-            if (sib_ck && sib_ck->n_pages < evicted.n_pages) {
-                ckpt_evict_by_id(s, ev_sib, false);
-            }
-            enqueue_async_spill_take(s, &evicted);
+        if (!ckpt_evict_lru_pair(s, paired_prefill_id, false /* async spill */, false)) {
+            (void)ckpt_evict_lru_pair(s, 0, false, false);
         }
     }
 
@@ -1001,10 +1056,12 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
                             true, entry.id) == CHONK_KV_OK &&
         s->ckpt_count < s->ckpt_cap) {
         if (paired_prefill_id != 0) {
-            ram_ckpt_t *pck = ckpt_find(s, paired_prefill_id);
+            ram_ckpt_t *pck = ckpt_find_notouch(s, paired_prefill_id);
             if (pck) {
                 entry.sibling_ckpt_id = paired_prefill_id;
                 pck->sibling_ckpt_id  = entry.id;
+                pck->lru_stamp        = entry.lru_stamp;
+                if (entry.client_style) pck->client_style = entry.client_style;
             }
         }
         s->ckpts[s->ckpt_count++] = entry;
@@ -1018,15 +1075,22 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     free(img_pages);
 }
 
-static void finish_slot(chonk_sched_t *s, sched_slot_t *sl, chonk_finish_reason_t reason) {
+static void finish_slot_with_cause(chonk_sched_t *s, sched_slot_t *sl,
+                                   chonk_finish_reason_t reason,
+                                   chonk_finish_cause_t cause) {
     if (!sl || !sl->req) return;
     sched_req_item_t *r = sl->req;
 
-    /* Save completed session state into L1 RAM prefix tree (including the
-     * latest 64-token decode boundary so follow-up turns cache ~99% of the reply!). */
+    /* Failed requests must never leave a partial GDP/KV state cached for retry. */
     if (reason != CHONK_FINISH_ERROR &&
         (r->prefill_done >= CHONK_KV_PAGE_TOKENS || r->dec_ckpt_n_full > 0u)) {
         save_slot_checkpoint(s, sl, false);
+    } else if (reason == CHONK_FINISH_ERROR && cause == CHONK_CAUSE_FORWARD_FAILED) {
+        chonk_kv_pool_t *kvp = s->be.kv_pool ? s->be.kv_pool(s->be.ctx) : NULL;
+        if (kvp && (chonk_kv_pool_total_free_pages(kvp) == 0u ||
+                    chonk_kv_pool_alloc_free_pages(kvp) == 0u)) {
+            cause = CHONK_CAUSE_KV_EXHAUSTED;
+        }
     }
 
     chonk_sched_token_cb cb = r->on_token;
@@ -1046,12 +1110,27 @@ static void finish_slot(chonk_sched_t *s, sched_slot_t *sl, chonk_finish_reason_
         }
     }
     s->be.slot_reset(s->be.ctx, sl->slot_id);
-    sl->req = NULL;
-    req_item_free(r);
+    atomic_store_explicit(&sl->pub_prefill_done, 0u, memory_order_relaxed);
+    atomic_store_explicit(&sl->pub_generated, 0u, memory_order_relaxed);
+    atomic_store_explicit(&sl->pub_seq_pos, 0u, memory_order_relaxed);
 
+    /* Publish slot ownership before freeing the request. Cancellation can only
+     * mark the old request; it can never free it or observe a dangling sl->req. */
+    pthread_mutex_lock(&s->mu);
+    sl->req = NULL;
+    s->last_finish_cause = (reason == CHONK_FINISH_ERROR) ? cause : CHONK_CAUSE_NONE;
+    pthread_mutex_unlock(&s->mu);
+
+    req_item_free(r);
     if (cb) {
         cb(req_id, -1, true, reason, n_prompt, cache_rd, csrc, user);
     }
+}
+
+static void finish_slot(chonk_sched_t *s, sched_slot_t *sl, chonk_finish_reason_t reason) {
+    finish_slot_with_cause(s, sl, reason,
+                           reason == CHONK_FINISH_ERROR ? CHONK_CAUSE_FORWARD_FAILED
+                                                        : CHONK_CAUSE_NONE);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1259,6 +1338,23 @@ void chonk_sched_destroy(chonk_sched_t *s) {
 /* Submit & Cancel (thread-safe)                                       */
 /* ------------------------------------------------------------------ */
 
+uint64_t chonk_sched_reserve_id(chonk_sched_t *s) {
+    if (!s) return 0u;
+    pthread_mutex_lock(&s->mu);
+    uint64_t req_id = ++s->next_req_id;
+    pthread_mutex_unlock(&s->mu);
+    return req_id;
+}
+
+chonk_finish_cause_t chonk_sched_last_finish_cause(const chonk_sched_t *s) {
+    if (!s) return CHONK_CAUSE_NONE;
+    chonk_sched_t *mutable_s = (chonk_sched_t *)s;
+    pthread_mutex_lock(&mutable_s->mu);
+    chonk_finish_cause_t cause = s->last_finish_cause;
+    pthread_mutex_unlock(&mutable_s->mu);
+    return cause;
+}
+
 int chonk_sched_submit(chonk_sched_t *s, const chonk_sched_req_t *req,
                        uint64_t *out_req_id) {
     if (!s || !req || !req->prompt_tokens || req->n_prompt == 0 || !req->on_token) {
@@ -1288,7 +1384,8 @@ int chonk_sched_submit(chonk_sched_t *s, const chonk_sched_req_t *req,
 
     sched_req_item_t *item = (sched_req_item_t *)calloc(1, sizeof(*item));
     if (!item) { pthread_mutex_unlock(&s->mu); return CHONK_SCHED_ENOMEM; }
-    item->req_id     = ++s->next_req_id;
+    item->req_id = req->req_id > 0u ? req->req_id : ++s->next_req_id;
+    if (s->next_req_id < item->req_id) s->next_req_id = item->req_id;
     item->lane       = lane;
     item->n_prompt   = req->n_prompt;
     item->n_tokens   = req->n_prompt;
@@ -1398,6 +1495,9 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
         }
     }
     s->be.slot_reset(s->be.ctx, sl->slot_id);
+    atomic_store_explicit(&sl->pub_prefill_done, 0u, memory_order_relaxed);
+    atomic_store_explicit(&sl->pub_generated, 0u, memory_order_relaxed);
+    atomic_store_explicit(&sl->pub_seq_pos, 0u, memory_order_relaxed);
 
     uint32_t             prefill_done = 0;
     uint32_t             align_target = 0;
@@ -1406,6 +1506,7 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
     bool                 restored     = false;
     uint64_t             parent_id    = 0;
     uint32_t             parent_pages = 0;
+    uint8_t              client_style = 0;
 
     /* 1) Try L1 RAM CoW prefix tree first (zero-copy!). */
     if (s->ptree && r->n_prompt > CHONK_KV_PAGE_TOKENS) {
@@ -1425,6 +1526,14 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
                     if (sl->lane == CHONK_LANE_MAIN) {
                         parent_id    = pm.best_ckpt_id;
                         parent_pages = pm.best_ckpt_pages;
+                        client_style = ck->client_style;
+                        ram_ckpt_t *sib = ck->sibling_ckpt_id
+                            ? ckpt_find_notouch(s, ck->sibling_ckpt_id) : NULL;
+                        if (sib) {
+                            sib->lru_stamp = ck->lru_stamp;
+                            if (sib->n_pages > ck->n_pages)      client_style = 2u; /* strips reply */
+                            else if (sib->n_pages < ck->n_pages) client_style = 1u; /* keeps reply  */
+                        }
                     }
                     if (sl->lane == CHONK_LANE_MAIN &&
                         ck->mtp_ppages && ck->mtp_pending_h &&
@@ -1512,6 +1621,10 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
     r->mtp_synced        = mtp_synced;
     r->parent_ckpt_id    = parent_id;
     r->parent_ckpt_pages = parent_pages;
+    r->client_style      = client_style;
+    atomic_store_explicit(&sl->pub_prefill_done, prefill_done, memory_order_relaxed);
+    atomic_store_explicit(&sl->pub_generated, 0u, memory_order_relaxed);
+    atomic_store_explicit(&sl->pub_seq_pos, s->be.slot_seq_pos(s->be.ctx, sl->slot_id), memory_order_relaxed);
     if (cache_source == CHONK_CACHE_L1_RAM)        s->stats.l1_ram_hits++;
     else if (cache_source == CHONK_CACHE_L2_SHELF) s->stats.l2_shelf_hits++;
     else                                           s->stats.cache_misses++;
@@ -1521,17 +1634,20 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
 static void drain_cancellations_and_admit(chonk_sched_t *s) {
     sched_slot_t     *to_admit_sl[CHONK_MAX_SLOTS];
     sched_req_item_t *to_admit_req[CHONK_MAX_SLOTS];
+    sched_req_item_t *cancelled_q[CHONK_SCHED_MAX_QUEUE * 2u];
+    sched_slot_t     *cancelled_sl[CHONK_MAX_SLOTS];
     uint32_t          n_admit = 0;
+    uint32_t          n_cancel_q = 0;
+    uint32_t          n_cancel_sl = 0;
 
     pthread_mutex_lock(&s->mu);
 
-    /* Drop cancelled queued items immediately. */
+    /* Remove cancelled queued items under the lock, but invoke user callbacks
+     * only after unlocking. */
     uint32_t w = 0;
     for (uint32_t i = 0; i < s->q_main_len; i++) {
         if (s->q_main[i]->cancelled) {
-            sched_req_item_t *r = s->q_main[i];
-            if (r->on_token) r->on_token(r->req_id, -1, true, CHONK_FINISH_CANCELLED, r->n_prompt, 0, CHONK_CACHE_MISS, r->user);
-            req_item_free(r);
+            cancelled_q[n_cancel_q++] = s->q_main[i];
         } else {
             s->q_main[w++] = s->q_main[i];
         }
@@ -1541,17 +1657,14 @@ static void drain_cancellations_and_admit(chonk_sched_t *s) {
     w = 0;
     for (uint32_t i = 0; i < s->q_util_len; i++) {
         if (s->q_util[i]->cancelled) {
-            sched_req_item_t *r = s->q_util[i];
-            if (r->on_token) r->on_token(r->req_id, -1, true, CHONK_FINISH_CANCELLED, r->n_prompt, 0, CHONK_CACHE_MISS, r->user);
-            req_item_free(r);
+            cancelled_q[n_cancel_q++] = s->q_util[i];
         } else {
             s->q_util[w++] = s->q_util[i];
         }
     }
     s->q_util_len = w;
 
-    /* Finish any cancelled active slots (defer if participating in a paused multi-slot
-     * prefill batch until that chunk finishes so peer slots stay cleanly synced). */
+    /* Defer slots in a paused multi-slot prefill batch until its chunk ends. */
     for (uint32_t i = 0; i < s->n_slots; i++) {
         if (s->slots[i].req && s->slots[i].req->cancelled) {
             bool in_multi_pf = false;
@@ -1560,14 +1673,28 @@ static void drain_cancellations_and_admit(chonk_sched_t *s) {
                     if (s->pf_active_slots[k] == i) { in_multi_pf = true; break; }
                 }
             }
-            if (!in_multi_pf) {
-                finish_slot(s, &s->slots[i], CHONK_FINISH_CANCELLED);
-            }
+            if (!in_multi_pf) cancelled_sl[n_cancel_sl++] = &s->slots[i];
         }
     }
+    pthread_mutex_unlock(&s->mu);
+
+    for (uint32_t i = 0; i < n_cancel_q; i++) {
+        sched_req_item_t *r = cancelled_q[i];
+        if (r->on_token) {
+            r->on_token(r->req_id, -1, true, CHONK_FINISH_CANCELLED,
+                        r->n_prompt, 0, CHONK_CACHE_MISS, r->user);
+        }
+        req_item_free(r);
+    }
+    for (uint32_t i = 0; i < n_cancel_sl; i++) {
+        finish_slot(s, cancelled_sl[i], CHONK_FINISH_CANCELLED);
+    }
+
+    /* Re-admit only after all terminal callbacks and slot resets are complete. */
+    pthread_mutex_lock(&s->mu);
 
     /* Reserve utility slot FIRST (strict lane isolation!), then main slots. */
-    if (s->cfg.enable_utility_lane && s->q_util_len > 0) {
+    if (s->cfg.enable_utility_lane && s->q_util_len > 0 && !s->q_util[0]->cancelled) {
         sched_slot_t *usl = &s->slots[s->cfg.n_main_slots];
         if (!usl->req) {
             sched_req_item_t *r = s->q_util[0];
@@ -1586,7 +1713,7 @@ static void drain_cancellations_and_admit(chonk_sched_t *s) {
     }
 
     for (uint32_t i = 0; i < s->cfg.n_main_slots && s->q_main_len > 0; i++) {
-        if (!s->slots[i].req) {
+        if (!s->slots[i].req && !s->q_main[0]->cancelled) {
             sched_req_item_t *r = s->q_main[0];
             memmove(&s->q_main[0], &s->q_main[1], (s->q_main_len - 1u) * sizeof(sched_req_item_t *));
             s->q_main_len--;
@@ -1653,7 +1780,7 @@ static bool emit_sampled_token(chonk_sched_t *s, sched_slot_t *sl, int32_t tok) 
         return true; /* slot finished */
     }
     if (!req_push_token(r, tok)) {
-        finish_slot(s, sl, CHONK_FINISH_ERROR);
+        finish_slot_with_cause(s, sl, CHONK_FINISH_ERROR, CHONK_CAUSE_OOM);
         return true;
     }
     r->generated++;
@@ -1711,7 +1838,7 @@ static inline void req_mtp_on_skip(sched_req_item_t *r) {
 /* Step: Decode Priority + Batch-Adaptive MTP + Chunked Prefill        */
 /* ------------------------------------------------------------------ */
 
-int chonk_sched_step(chonk_sched_t *s) {
+static int chonk_sched_step_inner(chonk_sched_t *s) {
     if (!s) return CHONK_SCHED_EINVAL;
     reap_completed_spills(s);
     drain_cancellations_and_admit(s);
@@ -2650,6 +2777,21 @@ int chonk_sched_step(chonk_sched_t *s) {
     return 1;
 }
 
+int chonk_sched_step(chonk_sched_t *s) {
+    int rc = chonk_sched_step_inner(s);
+    if (s) {
+        for (uint32_t i = 0; i < s->n_slots; i++) {
+            sched_slot_t *sl = &s->slots[i];
+            if (sl->req) {
+                atomic_store_explicit(&sl->pub_prefill_done, sl->req->prefill_done, memory_order_relaxed);
+                atomic_store_explicit(&sl->pub_generated, sl->req->generated, memory_order_relaxed);
+                atomic_store_explicit(&sl->pub_seq_pos, s->be.slot_seq_pos(s->be.ctx, sl->slot_id), memory_order_relaxed);
+            }
+        }
+    }
+    return rc;
+}
+
 /* ------------------------------------------------------------------ */
 /* Clean SIGTERM Shelf Flush & Introspection                           */
 /* ------------------------------------------------------------------ */
@@ -2687,12 +2829,13 @@ uint32_t chonk_sched_get_slots(chonk_sched_t *s, chonk_sched_slot_info_t *out,
         out[i].max_ctx = sl->max_ctx;
         out[i].busy    = (sl->req != NULL);
         if (sl->req) {
-            out[i].prefilling        = (sl->req->prefill_done < sl->req->n_prompt);
+            uint32_t pfd = atomic_load_explicit(&sl->pub_prefill_done, memory_order_relaxed);
+            out[i].prefilling        = (pfd < sl->req->n_prompt);
             out[i].req_id            = sl->req->req_id;
-            out[i].seq_pos           = s->be.slot_seq_pos(s->be.ctx, sl->slot_id);
+            out[i].seq_pos           = atomic_load_explicit(&sl->pub_seq_pos, memory_order_relaxed);
             out[i].prompt_tokens     = sl->req->n_prompt;
             out[i].cache_read_tokens = sl->req->cache_read_tokens;
-            out[i].generated_tokens  = sl->req->generated;
+            out[i].generated_tokens  = atomic_load_explicit(&sl->pub_generated, memory_order_relaxed);
         } else {
             out[i].prefilling        = false;
             out[i].req_id            = 0;

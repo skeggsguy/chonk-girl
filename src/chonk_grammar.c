@@ -10,10 +10,11 @@
 #include <string.h>
 
 #define MAX_NODES      512u
-#define MAX_PROPS      64u
+#define MAX_PROPS      256u
 #define MAX_ENUMS      32u
 #define MAX_ANYOF      8u
-#define MAX_WS_RUN     4u /* depth-aware whitespace run cap */
+#define WS_SAW_NL      0x80u
+#define WS_RUN_MASK    0x7fu
 
 typedef enum {
     NODE_ANY     = 0,
@@ -25,10 +26,11 @@ typedef enum {
     NODE_BOOLEAN = 6,
     NODE_NULL    = 7,
     NODE_ANYOF   = 8,
+    NODE_LITERAL_ENUM = 9,
 } node_kind_t;
 
 typedef struct {
-    char     name[64];
+    char     name[128];
     uint16_t val_node;
     bool     required;
 } prop_def_t;
@@ -38,7 +40,7 @@ typedef struct {
     /* OBJECT */
     prop_def_t *props;
     uint16_t    n_props;
-    uint64_t    req_mask;
+    uint64_t    req_mask[MAX_PROPS / 64u];
     bool        allow_additional;
     uint16_t    additional_node;
     /* ARRAY */
@@ -83,6 +85,53 @@ static json_object *resolve_ref(json_object *root, const char *ref) {
         p = slash ? (slash + 1) : (p + len);
     }
     return cur;
+}
+
+static uint16_t compile_enum_node(chonk_grammar_t *g, json_object *enum_o) {
+    size_t ne = json_object_array_length(enum_o);
+    if (ne == 0) return 0;
+    if (ne > MAX_ENUMS) ne = MAX_ENUMS;
+
+    bool all_strings = true;
+    for (size_t i = 0; i < ne; i++) {
+        json_object *ev = json_object_array_get_idx(enum_o, i);
+        if (!ev || !json_object_is_type(ev, json_type_string)) {
+            all_strings = false;
+            break;
+        }
+    }
+
+    node_kind_t kind = all_strings ? NODE_STRING : NODE_LITERAL_ENUM;
+    uint16_t before = g->n_nodes;
+    uint16_t id = alloc_node(g, kind);
+    if (g->n_nodes == before) return 0;
+    char **values = (char **)calloc(ne, sizeof(char *));
+    if (!values) return 0;
+    for (size_t i = 0; i < ne; i++) {
+        json_object *ev = json_object_array_get_idx(enum_o, i);
+        if (all_strings) {
+            values[i] = strdup(json_object_get_string(ev));
+        } else if (!ev) {
+            values[i] = strdup("null");
+        } else {
+            const char *serialized = json_object_to_json_string(ev);
+            if (!serialized || json_object_get_type(ev) == json_type_object ||
+                json_object_get_type(ev) == json_type_array) {
+                for (size_t j = 0; j < i; j++) free(values[j]);
+                free(values);
+                return 0;
+            }
+            values[i] = strdup(serialized);
+        }
+        if (!values[i]) {
+            for (size_t j = 0; j < i; j++) free(values[j]);
+            free(values);
+            return 0;
+        }
+    }
+    g->nodes[id].enums = values;
+    g->nodes[id].n_enums = (uint16_t)ne;
+    return id;
 }
 
 static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
@@ -141,13 +190,12 @@ static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
                          ? json_object_get_string(type_o)
                          : NULL;
 
-    /* Enum without explicit type => string enum if strings. */
+    /* Enums constrain the value even when no explicit type is present. */
     json_object *enum_o = NULL;
     json_object_object_get_ex(sch, "enum", &enum_o);
-    if (!ts && enum_o && json_object_is_type(enum_o, json_type_array) &&
-        json_object_array_length(enum_o) > 0 &&
-        json_object_is_type(json_object_array_get_idx(enum_o, 0), json_type_string)) {
-        ts = "string";
+    if (enum_o && json_object_is_type(enum_o, json_type_array) &&
+        json_object_array_length(enum_o) > 0) {
+        return compile_enum_node(g, enum_o);
     }
     json_object *props_o = NULL;
     if (!ts && json_object_object_get_ex(sch, "properties", &props_o)) ts = "object";
@@ -217,7 +265,7 @@ static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
                     for (uint16_t pi = 0; pi < g->nodes[id].n_props; pi++) {
                         if (strcmp(g->nodes[id].props[pi].name, rn) == 0) {
                             g->nodes[id].props[pi].required = true;
-                            g->nodes[id].req_mask |= (1ULL << pi);
+                            g->nodes[id].req_mask[pi / 64u] |= (1ULL << (pi % 64u));
                         }
                     }
                 }
@@ -261,14 +309,176 @@ static bool is_ws(uint8_t c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
+/* ws_run's high bit records a newline in the current inter-token gap. */
+static bool consume_ws(chonk_gram_branch_t *br, uint8_t c) {
+    uint8_t run = br->ws_run & WS_RUN_MASK;
+    bool saw_nl = (br->ws_run & WS_SAW_NL) != 0;
+    if (c == '\n') {
+        if (saw_nl) return false;
+        saw_nl = true;
+    }
+    uint32_t depth = br->depth ? br->depth : 1u;
+    uint32_t cap = saw_nl ? (1u + 4u * depth) : 2u;
+    if (cap > 65u) cap = 65u;
+    if (run >= cap) return false;
+    br->ws_run = (uint8_t)(run + 1u) | (saw_nl ? WS_SAW_NL : 0u);
+    return true;
+}
+
+#define KEY_SEEN_BYTES 24u /* upper 192 property bits while a key is open */
+
+static uint8_t *key_overflow_byte(chonk_gram_branch_t *br, size_t index) {
+    if (br->depth >= CHONK_GRAM_MAX_DEPTH) return NULL;
+    size_t overflow_bytes = (size_t)(CHONK_GRAM_MAX_DEPTH - br->depth) *
+                            sizeof(chonk_gram_frame_t);
+    if (index >= overflow_bytes) return NULL;
+    size_t frame_index = (size_t)br->depth + index / sizeof(chonk_gram_frame_t);
+    size_t byte_index = index % sizeof(chonk_gram_frame_t);
+    return (uint8_t *)&br->stack[frame_index] + byte_index;
+}
+
+static bool key_uses_overflow(const chonk_gram_branch_t *br) {
+    return br->depth < CHONK_GRAM_MAX_DEPTH &&
+           (size_t)(CHONK_GRAM_MAX_DEPTH - br->depth) * sizeof(chonk_gram_frame_t) >= KEY_SEEN_BYTES;
+}
+
+static void key_begin(chonk_gram_branch_t *br) {
+    chonk_gram_frame_t *f = &br->stack[br->depth - 1u];
+    if (key_uses_overflow(br)) {
+        for (size_t i = 0; i < KEY_SEEN_BYTES; i++) {
+            uint8_t *dst = key_overflow_byte(br, i);
+            if (dst) *dst = f->key_buf[i];
+        }
+        memset(f->key_buf, 0, sizeof(f->key_buf));
+    } else {
+        memset(f->key_buf + KEY_SEEN_BYTES, 0, sizeof(f->key_buf) - KEY_SEEN_BYTES);
+    }
+    f->key_len = 0;
+}
+
+static uint8_t key_byte(const chonk_gram_branch_t *br, size_t index) {
+    const chonk_gram_frame_t *f = &br->stack[br->depth - 1u];
+    if (key_uses_overflow(br)) {
+        if (index < sizeof(f->key_buf)) return f->key_buf[index];
+        chonk_gram_branch_t *mutable_br = (chonk_gram_branch_t *)br;
+        uint8_t *p = key_overflow_byte(mutable_br, KEY_SEEN_BYTES + index - sizeof(f->key_buf));
+        return p ? *p : 0;
+    }
+    if (index < sizeof(f->key_buf) - KEY_SEEN_BYTES) return f->key_buf[KEY_SEEN_BYTES + index];
+    return 0;
+}
+
+static bool key_append(chonk_gram_branch_t *br, uint8_t c) {
+    chonk_gram_frame_t *f = &br->stack[br->depth - 1u];
+    size_t index = f->key_len;
+    if (key_uses_overflow(br)) {
+        if (index < sizeof(f->key_buf)) {
+            f->key_buf[index] = (char)c;
+        } else {
+            uint8_t *p = key_overflow_byte(br, KEY_SEEN_BYTES + index - sizeof(f->key_buf));
+            if (!p) return false;
+            *p = c;
+        }
+    } else {
+        if (index >= sizeof(f->key_buf) - KEY_SEEN_BYTES) return false;
+        f->key_buf[KEY_SEEN_BYTES + index] = (char)c;
+    }
+    f->key_len++;
+    return true;
+}
+
+static void key_end(chonk_gram_branch_t *br) {
+    chonk_gram_frame_t *f = &br->stack[br->depth - 1u];
+    if (key_uses_overflow(br)) {
+        for (size_t i = 0; i < KEY_SEEN_BYTES; i++) {
+            uint8_t *p = key_overflow_byte(br, i);
+            if (p) f->key_buf[i] = (char)*p;
+        }
+        size_t overflow_bytes = (size_t)(CHONK_GRAM_MAX_DEPTH - br->depth) *
+                                sizeof(chonk_gram_frame_t);
+        for (size_t i = 0; i < overflow_bytes; i++) {
+            uint8_t *p = key_overflow_byte(br, i);
+            if (p) *p = 0;
+        }
+    }
+}
+
+static bool key_equals(const chonk_gram_branch_t *br, const char *name) {
+    const chonk_gram_frame_t *f = &br->stack[br->depth - 1u];
+    size_t len = strlen(name);
+    if (f->key_len != len) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (key_byte(br, i) != (uint8_t)name[i]) return false;
+    }
+    return true;
+}
+
+static bool key_prefix_matches(const chonk_gram_branch_t *br, const char *name) {
+    const chonk_gram_frame_t *f = &br->stack[br->depth - 1u];
+    size_t len = strlen(name);
+    if (f->key_len > len) return false;
+    for (size_t i = 0; i < f->key_len; i++) {
+        if (key_byte(br, i) != (uint8_t)name[i]) return false;
+    }
+    return true;
+}
+
+static bool seen_get(const chonk_gram_branch_t *br, uint16_t index) {
+    const chonk_gram_frame_t *f = &br->stack[br->depth - 1u];
+    if (index < 64u) return (f->seen_mask & (1ULL << index)) != 0;
+    size_t high = (size_t)index - 64u;
+    if (high >= KEY_SEEN_BYTES * 8u) return false;
+    uint8_t byte = 0;
+    if (f->kind == CHONK_GF_OBJ_KEY && key_uses_overflow(br)) {
+        chonk_gram_branch_t *mutable_br = (chonk_gram_branch_t *)br;
+        uint8_t *p = key_overflow_byte(mutable_br, high / 8u);
+        if (p) byte = *p;
+    } else {
+        byte = (uint8_t)f->key_buf[high / 8u];
+    }
+    return (byte & (uint8_t)(1u << (high % 8u))) != 0;
+}
+
+static void seen_set(chonk_gram_branch_t *br, uint16_t index) {
+    chonk_gram_frame_t *f = &br->stack[br->depth - 1u];
+    if (index < 64u) {
+        f->seen_mask |= 1ULL << index;
+        return;
+    }
+    size_t high = (size_t)index - 64u;
+    if (high >= KEY_SEEN_BYTES * 8u) return;
+    uint8_t *p = NULL;
+    if (f->kind == CHONK_GF_OBJ_KEY && key_uses_overflow(br)) {
+        p = key_overflow_byte(br, high / 8u);
+    } else {
+        p = (uint8_t *)&f->key_buf[high / 8u];
+    }
+    if (p) *p |= (uint8_t)(1u << (high % 8u));
+}
+
+static bool object_ready(const chonk_grammar_t *g, const chonk_gram_branch_t *br) {
+    const chonk_gram_frame_t *f = &br->stack[br->depth - 1u];
+    const gram_node_t *nd = &g->nodes[f->node_id];
+    for (uint16_t pi = 0; pi < nd->n_props; pi++) {
+        if ((nd->req_mask[pi / 64u] & (1ULL << (pi % 64u))) && !seen_get(br, pi)) return false;
+    }
+    return true;
+}
+
 static void add_branch_dedup(chonk_gram_state_t *dst, const chonk_gram_branch_t *br) {
     if (dst->n_branches >= CHONK_GRAM_MAX_BRANCHES) return;
+    size_t stack_bytes = (size_t)br->depth * sizeof(chonk_gram_frame_t);
+    if (br->depth > 0 && br->stack[br->depth - 1u].kind == CHONK_GF_OBJ_KEY &&
+        key_uses_overflow(br)) {
+        const chonk_gram_frame_t *f = &br->stack[br->depth - 1u];
+        stack_bytes += KEY_SEEN_BYTES;
+        if (f->key_len > sizeof(f->key_buf)) stack_bytes += f->key_len - sizeof(f->key_buf);
+    }
     for (uint8_t i = 0; i < dst->n_branches; i++) {
         if (dst->branches[i].depth == br->depth &&
             dst->branches[i].accepted == br->accepted &&
             dst->branches[i].ws_run == br->ws_run &&
-            memcmp(dst->branches[i].stack, br->stack,
-                   (size_t)br->depth * sizeof(chonk_gram_frame_t)) == 0) {
+            memcmp(dst->branches[i].stack, br->stack, stack_bytes) == 0) {
             return;
         }
     }
@@ -328,17 +538,26 @@ static void step_value_start(const chonk_grammar_t *g, chonk_gram_branch_t br,
     node_kind_t k = nd->kind;
 
     if (is_ws(c)) {
-        if (br.ws_run < MAX_WS_RUN) {
-            br.ws_run++;
-            add_branch_dedup(out, &br);
-        }
+        if (consume_ws(&br, c)) add_branch_dedup(out, &br);
         return;
     }
     br.ws_run = 0;
 
+    if (k == NODE_LITERAL_ENUM) {
+        for (uint16_t ei = 0; ei < nd->n_enums; ei++) {
+            chonk_gram_branch_t b2 = br;
+            b2.stack[b2.depth - 1u].kind = CHONK_GF_ENUM_STR;
+            b2.stack[b2.depth - 1u].enum_idx = ei;
+            b2.stack[b2.depth - 1u].sub = 0;
+            step_branch_byte(g, &b2, c, out);
+        }
+        return;
+    }
+
     if (c == '{' && (k == NODE_ANY || k == NODE_OBJECT)) {
         f->kind = CHONK_GF_OBJ_START;
         f->seen_mask = 0;
+        memset(f->key_buf, 0, sizeof(f->key_buf));
         add_branch_dedup(out, &br);
     } else if (c == '[' && (k == NODE_ANY || k == NODE_ARRAY)) {
         f->kind = CHONK_GF_ARR_START;
@@ -380,8 +599,7 @@ static void step_branch_byte(const chonk_grammar_t *g, const chonk_gram_branch_t
                              uint8_t c, chonk_gram_state_t *out) {
     chonk_gram_branch_t br = *br_in;
     if (br.accepted || br.depth == 0) {
-        if (is_ws(c) && br.ws_run < MAX_WS_RUN) {
-            br.ws_run++;
+        if (is_ws(c) && consume_ws(&br, c)) {
             add_branch_dedup(out, &br);
         }
         return;
@@ -420,7 +638,13 @@ static void step_branch_byte(const chonk_grammar_t *g, const chonk_gram_branch_t
             br.ws_run = 0;
             const char *ev = nd->enums[f->enum_idx];
             size_t elen = strlen(ev);
-            if (f->sub < elen) {
+            if (nd->kind == NODE_LITERAL_ENUM) {
+                if (f->sub < elen && c == (uint8_t)ev[f->sub]) {
+                    f->sub++;
+                    if (f->sub == elen) finish_value(&br);
+                    add_branch_dedup(out, &br);
+                }
+            } else if (f->sub < elen) {
                 if (c == (uint8_t)ev[f->sub]) {
                     f->sub++;
                     add_branch_dedup(out, &br);
@@ -472,20 +696,19 @@ static void step_branch_byte(const chonk_grammar_t *g, const chonk_gram_branch_t
 
         case CHONK_GF_OBJ_START:
             if (is_ws(c)) {
-                if (br.ws_run < MAX_WS_RUN) { br.ws_run++; add_branch_dedup(out, &br); }
+                if (consume_ws(&br, c)) add_branch_dedup(out, &br);
                 return;
             }
             br.ws_run = 0;
             if (c == '}') {
-                if ((f->seen_mask & nd->req_mask) == nd->req_mask) {
+                if (object_ready(g, &br)) {
                     finish_value(&br);
                     add_branch_dedup(out, &br);
                 }
             } else if (c == '"') {
                 f->kind = CHONK_GF_OBJ_KEY;
                 f->sub = 0;
-                f->key_len = 0;
-                f->key_buf[0] = '\0';
+                key_begin(&br);
                 add_branch_dedup(out, &br);
             }
             return;
@@ -494,35 +717,32 @@ static void step_branch_byte(const chonk_grammar_t *g, const chonk_gram_branch_t
             br.ws_run = 0;
             if (f->sub == 0u) {
                 if (c == '"') {
-                    /* Match key against schema properties. */
                     int found = -1;
                     for (uint16_t pi = 0; pi < nd->n_props; pi++) {
-                        if (strcmp(nd->props[pi].name, f->key_buf) == 0) { found = (int)pi; break; }
+                        if (key_equals(&br, nd->props[pi].name)) { found = (int)pi; break; }
                     }
                     if (found >= 0) {
-                        if (f->seen_mask & (1ULL << found)) return; /* duplicate key */
-                        f->seen_mask |= (1ULL << found);
+                        if (seen_get(&br, (uint16_t)found)) return; /* duplicate key */
+                        seen_set(&br, (uint16_t)found);
                         f->enum_idx = nd->props[found].val_node;
-                        f->kind = CHONK_GF_OBJ_COLON;
-                        add_branch_dedup(out, &br);
                     } else if (nd->kind == NODE_ANY || nd->allow_additional) {
                         f->enum_idx = (nd->kind == NODE_OBJECT) ? nd->additional_node : 0u;
-                        f->kind = CHONK_GF_OBJ_COLON;
-                        add_branch_dedup(out, &br);
+                    } else {
+                        return;
                     }
+                    key_end(&br);
+                    f->kind = CHONK_GF_OBJ_COLON;
+                    add_branch_dedup(out, &br);
                 } else if (c == '\\') {
                     f->sub = 1u; add_branch_dedup(out, &br);
                 } else if (c >= 0x20u) {
-                    if (f->key_len + 1u < sizeof(f->key_buf)) {
-                        f->key_buf[f->key_len++] = (char)c;
-                        f->key_buf[f->key_len] = '\0';
-                    }
+                    if (!key_append(&br, c)) return;
                     /* Early-prune key prefix if !allow_additional! */
                     if (nd->kind == NODE_OBJECT && !nd->allow_additional) {
                         bool any_ok = false;
                         for (uint16_t pi = 0; pi < nd->n_props; pi++) {
-                            if (f->seen_mask & (1ULL << pi)) continue;
-                            if (strncmp(nd->props[pi].name, f->key_buf, f->key_len) == 0) {
+                            if (seen_get(&br, pi)) continue;
+                            if (key_prefix_matches(&br, nd->props[pi].name)) {
                                 any_ok = true; break;
                             }
                         }
@@ -533,17 +753,14 @@ static void step_branch_byte(const chonk_grammar_t *g, const chonk_gram_branch_t
             } else {
                 /* Escaped char inside key. */
                 f->sub = 0u;
-                if (f->key_len + 1u < sizeof(f->key_buf)) {
-                    f->key_buf[f->key_len++] = (char)c;
-                    f->key_buf[f->key_len] = '\0';
-                }
+                if (!key_append(&br, c)) return;
                 add_branch_dedup(out, &br);
             }
             return;
 
         case CHONK_GF_OBJ_COLON:
             if (is_ws(c)) {
-                if (br.ws_run < MAX_WS_RUN) { br.ws_run++; add_branch_dedup(out, &br); }
+                if (consume_ws(&br, c)) add_branch_dedup(out, &br);
                 return;
             }
             br.ws_run = 0;
@@ -559,7 +776,7 @@ static void step_branch_byte(const chonk_grammar_t *g, const chonk_gram_branch_t
 
         case CHONK_GF_OBJ_AFTER_VAL:
             if (is_ws(c)) {
-                if (br.ws_run < MAX_WS_RUN) { br.ws_run++; add_branch_dedup(out, &br); }
+                if (consume_ws(&br, c)) add_branch_dedup(out, &br);
                 return;
             }
             br.ws_run = 0;
@@ -575,7 +792,7 @@ static void step_branch_byte(const chonk_grammar_t *g, const chonk_gram_branch_t
                 f->sub = 1u;
                 add_branch_dedup(out, &br);
             } else if (c == '}') {
-                if ((f->seen_mask & nd->req_mask) == nd->req_mask) {
+                if (object_ready(g, &br)) {
                     finish_value(&br);
                     add_branch_dedup(out, &br);
                 }
@@ -584,7 +801,7 @@ static void step_branch_byte(const chonk_grammar_t *g, const chonk_gram_branch_t
 
         case CHONK_GF_ARR_START:
             if (is_ws(c)) {
-                if (br.ws_run < MAX_WS_RUN) { br.ws_run++; add_branch_dedup(out, &br); }
+                if (consume_ws(&br, c)) add_branch_dedup(out, &br);
                 return;
             }
             br.ws_run = 0;
@@ -607,7 +824,7 @@ static void step_branch_byte(const chonk_grammar_t *g, const chonk_gram_branch_t
 
         case CHONK_GF_ARR_AFTER_VAL:
             if (is_ws(c)) {
-                if (br.ws_run < MAX_WS_RUN) { br.ws_run++; add_branch_dedup(out, &br); }
+                if (consume_ws(&br, c)) add_branch_dedup(out, &br);
                 return;
             }
             br.ws_run = 0;

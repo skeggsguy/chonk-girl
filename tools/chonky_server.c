@@ -42,6 +42,7 @@
 
 #include "chonk_chat.h"
 #include "chonk_chat_tokens.h"
+#include "chonk_contract.h"
 #include "chonk_gguf.h"
 #include "chonk_grammar.h"
 #include "chonk_model.h"
@@ -153,7 +154,7 @@ typedef struct mock_engine {
     uint32_t         n_slots;
     uint32_t         slot_pos[CHONK_MAX_SLOTS];
     uint32_t         slot_step[CHONK_MAX_SLOTS];
-    int32_t          slot_mode[CHONK_MAX_SLOTS]; /* 0=think+text, 1=tool, 2=json */
+    int32_t          slot_mode[CHONK_MAX_SLOTS]; /* 0=think+text, 1=tool, 2=json, 3=fail decode */
     uint32_t         slot_pages[CHONK_MAX_SLOTS][64];
     uint32_t         slot_n_pages[CHONK_MAX_SLOTS];
     uint32_t         delay_ms;
@@ -188,6 +189,7 @@ static void mock_fill_logits(mock_engine_t *m, uint32_t sl, float *out) {
 
     uint32_t st = m->slot_step[sl]++;
     int32_t want = (st < slen) ? seq[st] : MOCK_EOS;
+    if (m->slot_mode[sl] == 3) want = 8; /* emit a parser-visible token before decode failure */
     for (uint32_t v = 0; v < MOCK_VOCAB; v++) out[v] = -5.0f;
     out[want] = 20.0f;
 }
@@ -220,7 +222,10 @@ static int mock_slot_prefill(void *ctx, uint32_t sl, const int32_t *tokens,
                              uint32_t n_tokens, bool compute_logits, float *out_logits) {
     mock_engine_t *m = (mock_engine_t *)ctx;
     if (m->delay_ms > 0) usleep(m->delay_ms * 1000u);
-    if (mock_toks_contain_ascii(tokens, n_tokens, "read_file")) m->slot_mode[sl] = 1;
+    if (mock_toks_contain_ascii(tokens, n_tokens, "trigger_error")) return -1;
+    if (mock_toks_contain_ascii(tokens, n_tokens, "trigger_mid_error")) {
+        m->slot_mode[sl] = 3;
+    } else if (mock_toks_contain_ascii(tokens, n_tokens, "read_file")) m->slot_mode[sl] = 1;
     else if (mock_toks_contain_ascii(tokens, n_tokens, "json_mode")) m->slot_mode[sl] = 2;
     m->slot_pos[sl] += n_tokens;
     if (mock_ensure_pages(m, sl, m->slot_pos[sl]) != 0) return -1;
@@ -245,6 +250,7 @@ static int mock_decode_batch(void *ctx, const uint32_t *slot_ids,
     if (m->delay_ms > 0) usleep(m->delay_ms * 1000u);
     for (uint32_t b = 0; b < B; b++) {
         uint32_t sl = slot_ids[b];
+        if (m->slot_mode[sl] == 3) return -1;
         m->slot_pos[sl] += 1u;
         if (mock_ensure_pages(m, sl, m->slot_pos[sl]) != 0) return -1;
         mock_fill_logits(m, sl, out_logits + (size_t)b * MOCK_VOCAB);
@@ -371,6 +377,7 @@ typedef struct srv_conn {
     bool            in_done;
     bool            read_in_flight;
     bool            is_sse;
+    bool            sse_headers_pending;
     bool            close_after_write;
     bool            want_write_ev;
     uint64_t        last_write_sec;
@@ -425,6 +432,8 @@ typedef struct chonk_server {
     srv_img_cache_entry_t img_cache[SRV_IMG_CACHE_CAP];
     uint64_t           img_cache_clock;
     chonk_sched_t     *sched;
+    uint32_t           main_max_ctx;
+    uint32_t           utility_max_ctx; /* 0 = utility lane disabled */
     uint32_t           vocab_size;
     int32_t            eos_id;
     int32_t            think_close_id;
@@ -480,31 +489,65 @@ static void conn_finish_read_in_flight(chonk_server_t *srv, int idx) {
     pthread_mutex_unlock(&srv->io_mu);
 }
 
-static void conn_enqueue_locked(chonk_server_t *srv, int idx, uint64_t gen,
-                                const char *data, size_t len, bool close_after) {
+static const char kSseHeaders[] =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/event-stream\r\n"
+    "Cache-Control: no-cache\r\n"
+    "Connection: close\r\n"
+    "X-Accel-Buffering: no\r\n"
+    "\r\n";
+
+/* io_mu must already be held. Returns a request ID to cancel after unlocking. */
+static uint64_t conn_enqueue_locked(chonk_server_t *srv, int idx, uint64_t gen,
+                                    const char *data, size_t len, bool close_after) {
     srv_conn_t *c = &srv->conns[idx];
-    if (!c->active || c->gen != gen) return;
+    if (!c->active || c->gen != gen) return 0u;
     size_t pending = c->outbuf.len - c->out_sent;
-    if (pending + len > SRV_MAX_OUTBUF_BYTES) {
-        /* Slow client backpressure: cancel request and close connection. */
-        if (c->req_id) chonk_sched_cancel(srv->sched, c->req_id);
+    uint64_t cancel_id = 0u;
+    if (pending + len > SRV_MAX_OUTBUF_BYTES || !sbuf_append(&c->outbuf, data, len)) {
+        /* Slow client backpressure or allocation failure: cancel off io_mu. */
+        cancel_id = c->req_id;
         c->close_after_write = true;
-        return;
+        return cancel_id;
     }
-    (void)sbuf_append(&c->outbuf, data, len);
     if (close_after) c->close_after_write = true;
+    return 0u;
 }
 
-static void conn_enqueue_from_engine(chonk_server_t *srv, int idx, uint64_t gen,
+static bool conn_enqueue_from_engine(chonk_server_t *srv, int idx, uint64_t gen,
                                      const char *data, size_t len, bool close_after) {
+    uint64_t cancel_id = 0u;
+    bool accepted = false;
     pthread_mutex_lock(&srv->io_mu);
-    conn_enqueue_locked(srv, idx, gen, data, len, close_after);
+    srv_conn_t *c = &srv->conns[idx];
+    if (c->active && c->gen == gen) {
+        accepted = true;
+        if (c->sse_headers_pending) {
+            size_t pending = c->outbuf.len - c->out_sent;
+            if (pending + sizeof(kSseHeaders) - 1u + len <= SRV_MAX_OUTBUF_BYTES &&
+                sbuf_append(&c->outbuf, kSseHeaders, sizeof(kSseHeaders) - 1u)) {
+                c->sse_headers_pending = false;
+                c->is_sse = true;
+                c->last_write_sec = monotonic_sec();
+            } else {
+                cancel_id = c->req_id;
+                c->close_after_write = true;
+            }
+        }
+        if (!c->close_after_write) {
+            uint64_t locked_cancel = conn_enqueue_locked(srv, idx, gen, data, len, close_after);
+            if (locked_cancel != 0u) cancel_id = locked_cancel;
+        }
+    }
     pthread_mutex_unlock(&srv->io_mu);
+
+    if (cancel_id != 0u) chonk_sched_cancel(srv->sched, cancel_id);
     srv_wake_io(srv);
+    return accepted;
 }
 
-static void send_http_json(chonk_server_t *srv, int idx, int status,
-                           const char *reason, const char *json_body) {
+static void send_http_json_gen(chonk_server_t *srv, int idx, uint64_t gen,
+                               int status, const char *reason, const char *json_body) {
     size_t blen = strlen(json_body);
     char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
@@ -514,39 +557,49 @@ static void send_http_json(chonk_server_t *srv, int idx, int status,
                         "Connection: close\r\n"
                         "\r\n",
                         status, reason, blen);
+    uint64_t cancel_id = 0u;
     pthread_mutex_lock(&srv->io_mu);
-    srv_conn_t *c = &srv->conns[idx];
-    conn_enqueue_locked(srv, idx, c->gen, hdr, (size_t)hlen, false);
-    conn_enqueue_locked(srv, idx, c->gen, json_body, blen, true);
+    uint64_t first_cancel = conn_enqueue_locked(srv, idx, gen, hdr, (size_t)hlen, false);
+    uint64_t second_cancel = conn_enqueue_locked(srv, idx, gen, json_body, blen, true);
+    cancel_id = first_cancel != 0u ? first_cancel : second_cancel;
     pthread_mutex_unlock(&srv->io_mu);
+    if (cancel_id != 0u) chonk_sched_cancel(srv->sched, cancel_id);
+    srv_wake_io(srv);
+}
+
+static void send_http_json(chonk_server_t *srv, int idx, int status,
+                           const char *reason, const char *json_body) {
+    pthread_mutex_lock(&srv->io_mu);
+    uint64_t gen = srv->conns[idx].gen;
+    pthread_mutex_unlock(&srv->io_mu);
+    send_http_json_gen(srv, idx, gen, status, reason, json_body);
+}
+
+static void send_api_error_gen(chonk_server_t *srv, int idx, uint64_t gen,
+                               api_kind_t api, int status, const char *reason,
+                               const char *type, const char *code, const char *msg) {
+    char body[2048];
+    size_t n = (api == API_ANTHROPIC)
+        ? chonk_contract_format_anthropic_error(body, sizeof(body), type, msg)
+        : chonk_contract_format_openai_error(body, sizeof(body), type, code, msg);
+    if (n == 0u) {
+        snprintf(body, sizeof(body), "%s", "{\"error\":{\"message\":\"internal error\"}}");
+    }
+    send_http_json_gen(srv, idx, gen, status, reason, body);
+}
+
+static void send_api_error(chonk_server_t *srv, int idx, api_kind_t api, int status,
+                           const char *reason, const char *type, const char *code,
+                           const char *msg) {
+    pthread_mutex_lock(&srv->io_mu);
+    uint64_t gen = srv->conns[idx].gen;
+    pthread_mutex_unlock(&srv->io_mu);
+    send_api_error_gen(srv, idx, gen, api, status, reason, type, code, msg);
 }
 
 static void send_http_error(chonk_server_t *srv, int idx, int status,
                             const char *reason, const char *err_type, const char *msg) {
-    json_object *root = json_object_new_object();
-    json_object *e = json_object_new_object();
-    json_object_object_add(e, "type", json_object_new_string(err_type));
-    json_object_object_add(e, "message", json_object_new_string(msg));
-    json_object_object_add(root, "error", e);
-    const char *s = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
-    send_http_json(srv, idx, status, reason, s);
-    json_object_put(root);
-}
-
-static void send_sse_headers(chonk_server_t *srv, int idx) {
-    static const char kHdr[] =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream\r\n"
-        "Cache-Control: no-cache\r\n"
-        "Connection: close\r\n"
-        "X-Accel-Buffering: no\r\n"
-        "\r\n";
-    pthread_mutex_lock(&srv->io_mu);
-    srv_conn_t *c = &srv->conns[idx];
-    c->is_sse = true;
-    c->last_write_sec = monotonic_sec();
-    conn_enqueue_locked(srv, idx, c->gen, kHdr, sizeof(kHdr) - 1, false);
-    pthread_mutex_unlock(&srv->io_mu);
+    send_api_error(srv, idx, API_OPENAI, status, reason, err_type, err_type, msg);
 }
 
 /* ------------------------------------------------------------------ */
@@ -791,9 +844,7 @@ static void req_ctx_free(srv_req_ctx_t *rc) {
 static void finish_non_streaming(srv_req_ctx_t *rc, chonk_finish_reason_t reason) {
     json_object *root = json_object_new_object();
     if (rc->api == API_OPENAI) {
-        const char *fr = "stop";
-        if (rc->acc_n_tools > 0) fr = "tool_calls";
-        else if (reason == CHONK_FINISH_LENGTH) fr = "length";
+        const char *fr = chonk_contract_openai_finish_reason(reason, rc->acc_n_tools > 0);
 
         json_object_object_add(root, "id", json_object_new_string(rc->resp_id));
         json_object_object_add(root, "object", json_object_new_string("chat.completion"));
@@ -846,9 +897,7 @@ static void finish_non_streaming(srv_req_ctx_t *rc, chonk_finish_reason_t reason
         json_object_object_add(usage, "prompt_tokens_details", pd);
         json_object_object_add(root, "usage", usage);
     } else {
-        const char *sr = "end_turn";
-        if (rc->acc_n_tools > 0) sr = "tool_use";
-        else if (reason == CHONK_FINISH_LENGTH) sr = "max_tokens";
+        const char *sr = chonk_contract_anthropic_stop_reason(reason, rc->acc_n_tools > 0, false);
 
         json_object_object_add(root, "id", json_object_new_string(rc->resp_id));
         json_object_object_add(root, "type", json_object_new_string("message"));
@@ -903,19 +952,54 @@ static void finish_non_streaming(srv_req_ctx_t *rc, chonk_finish_reason_t reason
                         "Content-Length: %zu\r\n"
                         "Connection: close\r\n"
                         "\r\n", blen);
+    uint64_t cancel_id = 0u;
     pthread_mutex_lock(&rc->srv->io_mu);
-    conn_enqueue_locked(rc->srv, rc->conn_idx, rc->conn_gen, hdr, (size_t)hlen, false);
-    conn_enqueue_locked(rc->srv, rc->conn_idx, rc->conn_gen, body, blen, true);
+    uint64_t first_cancel = conn_enqueue_locked(rc->srv, rc->conn_idx, rc->conn_gen, hdr, (size_t)hlen, false);
+    uint64_t second_cancel = conn_enqueue_locked(rc->srv, rc->conn_idx, rc->conn_gen, body, blen, true);
+    cancel_id = first_cancel != 0u ? first_cancel : second_cancel;
     pthread_mutex_unlock(&rc->srv->io_mu);
+    if (cancel_id != 0u) chonk_sched_cancel(rc->srv->sched, cancel_id);
     srv_wake_io(rc->srv);
     json_object_put(root);
+}
+
+static void finish_with_error(srv_req_ctx_t *rc) {
+    chonk_finish_cause_t cause = chonk_sched_last_finish_cause(rc->srv->sched);
+    chonk_contract_error_info_t ei = chonk_contract_cause_info(cause);
+    bool send_http = !rc->stream;
+
+    pthread_mutex_lock(&rc->srv->io_mu);
+    srv_conn_t *c = &rc->srv->conns[rc->conn_idx];
+    if (c->gen == rc->conn_gen && c->sse_headers_pending) {
+        c->sse_headers_pending = false;
+        c->is_sse = false;
+        send_http = true;
+    }
+    pthread_mutex_unlock(&rc->srv->io_mu);
+
+    if (send_http) {
+        send_api_error_gen(rc->srv, rc->conn_idx, rc->conn_gen, rc->api,
+                           ei.http_status, ei.http_reason,
+                           rc->api == API_ANTHROPIC ? ei.anth_type : ei.oai_type,
+                           ei.code, ei.message);
+        return;
+    }
+
+    char ebuf[1024];
+    size_t n = (rc->api == API_ANTHROPIC)
+        ? chonk_contract_format_anthropic_sse_error(ebuf, sizeof(ebuf), cause, NULL)
+        : chonk_contract_format_openai_sse_error(ebuf, sizeof(ebuf), cause, NULL);
+    if (n > 0u) {
+        (void)conn_enqueue_from_engine(rc->srv, rc->conn_idx, rc->conn_gen,
+                                       ebuf, n, true);
+    }
 }
 
 static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
                            chonk_finish_reason_t reason, uint32_t prompt_tokens,
                            uint32_t cache_read_tokens, chonk_cache_source_t cache_source,
                            void *user) {
-    (void)req_id; (void)cache_source;
+    (void)cache_source;
     srv_req_ctx_t *rc = (srv_req_ctx_t *)user;
     rc->prompt_tokens = prompt_tokens;
     rc->cache_read_tokens = cache_read_tokens;
@@ -948,66 +1032,74 @@ static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
         }
     }
 
+    if (!is_done) {
+        pthread_mutex_lock(&rc->srv->io_mu);
+        srv_conn_t *c = &rc->srv->conns[rc->conn_idx];
+        bool connected = c->active && c->gen == rc->conn_gen && c->req_ctx == rc;
+        pthread_mutex_unlock(&rc->srv->io_mu);
+        if (!connected) chonk_sched_cancel(rc->srv->sched, req_id);
+    }
+
     if (is_done) {
-        char tail[16];
-        size_t tlen = chonk_tok_utf8_stream_flush(&rc->utf8, tail, sizeof(tail));
-        if (tlen > 0) chonk_chat_stream_push(&rc->chat, tail, tlen);
-        chonk_chat_stream_flush(&rc->chat);
+        if (reason == CHONK_FINISH_ERROR) {
+            finish_with_error(rc);
+        } else {
+            char tail[16];
+            size_t tlen = chonk_tok_utf8_stream_flush(&rc->utf8, tail, sizeof(tail));
+            if (tlen > 0) chonk_chat_stream_push(&rc->chat, tail, tlen);
+            chonk_chat_stream_flush(&rc->chat);
 
-        if (reason != CHONK_FINISH_CANCELLED) {
-            if (!rc->stream) {
-                finish_non_streaming(rc, reason);
-            } else if (rc->api == API_OPENAI) {
-                const char *fr = "stop";
-                if (rc->chat.has_tool_calls) fr = "tool_calls";
-                else if (reason == CHONK_FINISH_LENGTH) fr = "length";
-                openai_emit_delta(rc, json_object_new_object(), fr);
+            if (reason != CHONK_FINISH_CANCELLED) {
+                if (!rc->stream) {
+                    finish_non_streaming(rc, reason);
+                } else if (rc->api == API_OPENAI) {
+                    const char *fr = chonk_contract_openai_finish_reason(reason, rc->chat.has_tool_calls);
+                    openai_emit_delta(rc, json_object_new_object(), fr);
 
-                /* Final usage chunk (always included when stream_options.include_usage or default) */
-                json_object *u_root = json_object_new_object();
-                json_object_object_add(u_root, "id", json_object_new_string(rc->resp_id));
-                json_object_object_add(u_root, "object", json_object_new_string("chat.completion.chunk"));
-                json_object_object_add(u_root, "created", json_object_new_int64(rc->created_ts));
-                json_object_object_add(u_root, "model", json_object_new_string(rc->srv->model_id));
-                json_object_object_add(u_root, "choices", json_object_new_array());
-                json_object *usage = json_object_new_object();
-                json_object_object_add(usage, "prompt_tokens", json_object_new_int64((int64_t)rc->prompt_tokens));
-                json_object_object_add(usage, "completion_tokens", json_object_new_int64((int64_t)rc->completion_tokens));
-                json_object_object_add(usage, "total_tokens",
-                                       json_object_new_int64((int64_t)(rc->prompt_tokens + rc->completion_tokens)));
-                json_object *pd = json_object_new_object();
-                json_object_object_add(pd, "cached_tokens", json_object_new_int64((int64_t)rc->cache_read_tokens));
-                json_object_object_add(usage, "prompt_tokens_details", pd);
-                json_object_object_add(u_root, "usage", usage);
-                const char *ujs = json_object_to_json_string_ext(u_root, JSON_C_TO_STRING_PLAIN);
-                sbuf_t fin = {0};
-                sbuf_append_str(&fin, "data: ");
-                sbuf_append_str(&fin, ujs);
-                sbuf_append_str(&fin, "\n\ndata: [DONE]\n\n");
-                conn_enqueue_from_engine(rc->srv, rc->conn_idx, rc->conn_gen, fin.data, fin.len, true);
-                sbuf_free(&fin);
-                json_object_put(u_root);
-            } else {
-                anth_ensure_started(rc);
-                anth_close_block(rc);
-                const char *sr = "end_turn";
-                if (rc->chat.has_tool_calls) sr = "tool_use";
-                else if (reason == CHONK_FINISH_LENGTH) sr = "max_tokens";
+                    /* Final usage chunk (always included when stream_options.include_usage or default) */
+                    json_object *u_root = json_object_new_object();
+                    json_object_object_add(u_root, "id", json_object_new_string(rc->resp_id));
+                    json_object_object_add(u_root, "object", json_object_new_string("chat.completion.chunk"));
+                    json_object_object_add(u_root, "created", json_object_new_int64(rc->created_ts));
+                    json_object_object_add(u_root, "model", json_object_new_string(rc->srv->model_id));
+                    json_object_object_add(u_root, "choices", json_object_new_array());
+                    json_object *usage = json_object_new_object();
+                    json_object_object_add(usage, "prompt_tokens", json_object_new_int64((int64_t)rc->prompt_tokens));
+                    json_object_object_add(usage, "completion_tokens", json_object_new_int64((int64_t)rc->completion_tokens));
+                    json_object_object_add(usage, "total_tokens",
+                                           json_object_new_int64((int64_t)(rc->prompt_tokens + rc->completion_tokens)));
+                    json_object *pd = json_object_new_object();
+                    json_object_object_add(pd, "cached_tokens", json_object_new_int64((int64_t)rc->cache_read_tokens));
+                    json_object_object_add(usage, "prompt_tokens_details", pd);
+                    json_object_object_add(u_root, "usage", usage);
+                    const char *ujs = json_object_to_json_string_ext(u_root, JSON_C_TO_STRING_PLAIN);
+                    sbuf_t fin = {0};
+                    sbuf_append_str(&fin, "data: ");
+                    sbuf_append_str(&fin, ujs);
+                    sbuf_append_str(&fin, "\n\ndata: [DONE]\n\n");
+                    (void)conn_enqueue_from_engine(rc->srv, rc->conn_idx, rc->conn_gen, fin.data, fin.len, true);
+                    sbuf_free(&fin);
+                    json_object_put(u_root);
+                } else {
+                    anth_ensure_started(rc);
+                    anth_close_block(rc);
+                    const char *sr = chonk_contract_anthropic_stop_reason(reason, rc->chat.has_tool_calls, false);
 
-                json_object *md = json_object_new_object();
-                json_object_object_add(md, "type", json_object_new_string("message_delta"));
-                json_object *d = json_object_new_object();
-                json_object_object_add(d, "stop_reason", json_object_new_string(sr));
-                json_object_object_add(d, "stop_sequence", NULL);
-                json_object_object_add(md, "delta", d);
-                json_object *u = json_object_new_object();
-                json_object_object_add(u, "output_tokens", json_object_new_int64((int64_t)rc->completion_tokens));
-                json_object_object_add(md, "usage", u);
-                anth_emit_event(rc, "message_delta", md);
-                json_object_put(md);
+                    json_object *md = json_object_new_object();
+                    json_object_object_add(md, "type", json_object_new_string("message_delta"));
+                    json_object *d = json_object_new_object();
+                    json_object_object_add(d, "stop_reason", json_object_new_string(sr));
+                    json_object_object_add(d, "stop_sequence", NULL);
+                    json_object_object_add(md, "delta", d);
+                    json_object *u = json_object_new_object();
+                    json_object_object_add(u, "output_tokens", json_object_new_int64((int64_t)rc->completion_tokens));
+                    json_object_object_add(md, "usage", u);
+                    anth_emit_event(rc, "message_delta", md);
+                    json_object_put(md);
 
-                static const char kStop[] = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-                conn_enqueue_from_engine(rc->srv, rc->conn_idx, rc->conn_gen, kStop, sizeof(kStop) - 1, true);
+                    static const char kStop[] = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                    (void)conn_enqueue_from_engine(rc->srv, rc->conn_idx, rc->conn_gen, kStop, sizeof(kStop) - 1, true);
+                }
             }
         }
 
@@ -1016,6 +1108,10 @@ static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
         if (c->active && c->gen == rc->conn_gen && c->req_ctx == rc) {
             c->req_ctx = NULL;
             c->req_id = 0;
+            if (c->sse_headers_pending) {
+                c->sse_headers_pending = false;
+                c->is_sse = false;
+            }
         }
         pthread_mutex_unlock(&rc->srv->io_mu);
         req_ctx_free(rc);
@@ -1333,7 +1429,7 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
     json_tokener_free(tok);
     if (!req_obj || !json_object_is_type(req_obj, json_type_object)) {
         if (req_obj) json_object_put(req_obj);
-        send_http_error(srv, idx, 400, "Bad Request", "invalid_request_error", "invalid JSON body");
+        send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error", "invalid_request_error", "invalid JSON body");
         return;
     }
 
@@ -1351,7 +1447,7 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
     char img_err[256] = {0};
     if (extract_and_encode_images(srv, api, req_obj, &imgs, &n_imgs, img_err, sizeof(img_err)) != 0) {
         json_object_put(req_obj);
-        send_http_error(srv, idx, 400, "Bad Request", "invalid_request_error", img_err);
+        send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error", "invalid_request_error", img_err);
         return;
     }
 
@@ -1482,6 +1578,27 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
         raw_ids = NULL;
     }
 
+    /* Reject empty/oversized prompts before reserving an ID or starting SSE. */
+    uint32_t lane_max = srv->main_max_ctx ? srv->main_max_ctx : 409600u;
+    if (lane == CHONK_LANE_UTILITY && srv->utility_max_ctx > 0u) {
+        lane_max = srv->utility_max_ctx;
+    }
+    if (n_final == 0u || n_final >= lane_max) {
+        free(final_ids);
+        free(img_mask);
+        free(spans);
+        for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
+        free(imgs);
+        if (grammar) chonk_grammar_free(grammar);
+        json_object_put(req_obj);
+        char ctx_buf[512];
+        size_t ctx_len = (api == API_ANTHROPIC)
+            ? chonk_contract_format_anthropic_ctx_error(ctx_buf, sizeof(ctx_buf), n_final, lane_max)
+            : chonk_contract_format_openai_ctx_error(ctx_buf, sizeof(ctx_buf), n_final, lane_max);
+        if (ctx_len > 0u) send_http_json(srv, idx, 400, "Bad Request", ctx_buf);
+        return;
+    }
+
     /* Parse sampling & streaming parameters */
     bool stream = false;
     json_object *o = NULL;
@@ -1527,9 +1644,11 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
              api == API_OPENAI ? "chatcmpl-" : "msg_", (unsigned long long)seq);
     chonk_chat_stream_init(&rc->chat, on_chat_event, rc);
 
-    if (stream) send_sse_headers(srv, idx);
+    uint64_t req_id = chonk_sched_reserve_id(srv->sched);
+    rc->req_id = req_id;
 
     chonk_sched_req_t sreq = {
+        .req_id         = req_id,
         .prompt_tokens  = final_ids,
         .n_prompt       = n_final,
         .has_image_mask = img_mask,
@@ -1543,8 +1662,27 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
         .user           = rc,
     };
 
-    uint64_t req_id = 0;
-    int sub_rc = chonk_sched_submit(srv->sched, &sreq, &req_id);
+    /* Publish callback state before submission can run on the engine thread. */
+    pthread_mutex_lock(&srv->io_mu);
+    srv_conn_t *c = &srv->conns[idx];
+    if (!c->active || c->gen != rc->conn_gen) {
+        pthread_mutex_unlock(&srv->io_mu);
+        req_ctx_free(rc);
+        free(final_ids);
+        free(img_mask);
+        free(spans);
+        for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
+        free(imgs);
+        json_object_put(req_obj);
+        return;
+    }
+    c->req_id = req_id;
+    c->req_ctx = rc;
+    c->sse_headers_pending = stream;
+    c->is_sse = false;
+    pthread_mutex_unlock(&srv->io_mu);
+
+    int sub_rc = chonk_sched_submit(srv->sched, &sreq, NULL);
     free(final_ids);
     free(img_mask);
     free(spans);
@@ -1552,35 +1690,31 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
     free(imgs);
     json_object_put(req_obj);
 
-    if (sub_rc == CHONK_SCHED_EBUSY) {
-        req_ctx_free(rc);
-        /* Reset outbuf in case SSE headers were already enqueued */
-        pthread_mutex_lock(&srv->io_mu);
-        srv->conns[idx].outbuf.len = 0;
-        srv->conns[idx].out_sent = 0;
-        srv->conns[idx].is_sse = false;
-        pthread_mutex_unlock(&srv->io_mu);
-        send_http_error(srv, idx, 429, "Too Many Requests", "rate_limit_error",
-                        "server queue saturated; retry shortly");
-        return;
-    }
     if (sub_rc != CHONK_SCHED_OK) {
-        req_ctx_free(rc);
         pthread_mutex_lock(&srv->io_mu);
-        srv->conns[idx].outbuf.len = 0;
-        srv->conns[idx].out_sent = 0;
-        srv->conns[idx].is_sse = false;
+        c = &srv->conns[idx];
+        if (c->active && c->gen == rc->conn_gen && c->req_ctx == rc) {
+            c->req_ctx = NULL;
+            c->req_id = 0;
+            c->sse_headers_pending = false;
+            c->is_sse = false;
+        }
         pthread_mutex_unlock(&srv->io_mu);
-        send_http_error(srv, idx, 400, "Bad Request", "invalid_request_error",
-                        "prompt rejected (exceeds context limit or empty)");
+        req_ctx_free(rc);
+        if (sub_rc == CHONK_SCHED_EBUSY) {
+            send_api_error(srv, idx, api, 429, "Too Many Requests", "rate_limit_error",
+                           "rate_limit_error", "server queue saturated; retry shortly");
+        } else if (sub_rc == CHONK_SCHED_EINVAL) {
+            send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
+                           "invalid_request_error", "prompt rejected (exceeds context limit or empty)");
+        } else {
+            send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error",
+                           "out_of_memory", "out of memory");
+        }
         return;
     }
 
-    pthread_mutex_lock(&srv->io_mu);
-    srv->conns[idx].req_id = req_id;
-    srv->conns[idx].req_ctx = rc;
-    rc->req_id = req_id;
-    pthread_mutex_unlock(&srv->io_mu);
+    /* On success the scheduler owns rc; do not touch it after this point. */
     /* Defer wakeup until the current kqueue batch finishes reading/tokenizing
      * all ready sockets so concurrent arrivals batch from token 0! */
     srv->pending_engine_wake = true;
@@ -1592,7 +1726,7 @@ bad_req:
     for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
     free(imgs);
     json_object_put(req_obj);
-    send_http_error(srv, idx, 400, "Bad Request", "invalid_request_error", "malformed request");
+    send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error", "invalid_request_error", "malformed request");
     return;
 
 oom_req:
@@ -1601,7 +1735,7 @@ oom_req:
     for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
     free(imgs);
     json_object_put(req_obj);
-    send_http_error(srv, idx, 500, "Internal Server Error", "server_error", "out of memory");
+    send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error", "out_of_memory", "out of memory");
 }
 
 static void dispatch_http_request(chonk_server_t *srv, int idx) {
@@ -1665,6 +1799,8 @@ static void conn_close(chonk_server_t *srv, int idx) {
     c->fd = -1;
     c->req_id = 0;
     c->req_ctx = NULL;
+    c->sse_headers_pending = false;
+    c->is_sse = false;
     c->want_write_ev = false;
     sbuf_free(&c->inbuf);
     sbuf_free(&c->outbuf);
@@ -2068,6 +2204,9 @@ int main(int argc, char **argv) {
         .shelf               = srv.shelf,
     };
 
+    srv.main_max_ctx = scfg.main_max_ctx;
+    srv.utility_max_ctx = enable_utility ? utility_max_ctx : 0u;
+
     if (srv.mock_engine) {
         srv.tok = create_mock_tokenizer();
         srv.vocab_size = MOCK_VOCAB;
@@ -2206,15 +2345,17 @@ int main(int argc, char **argv) {
                     fflush(stderr);
                 }
                 for (int c = 0; c < SRV_MAX_CONNS; c++) {
+                    uint64_t cancel_id = 0u;
                     pthread_mutex_lock(&srv.io_mu);
                     bool ka = srv.conns[c].active && srv.conns[c].is_sse &&
                               (now - srv.conns[c].last_write_sec >= SRV_KEEPALIVE_SEC);
                     if (ka) {
                         static const char kKA[] = ": keepalive\n\n";
-                        conn_enqueue_locked(&srv, c, srv.conns[c].gen, kKA, sizeof(kKA) - 1, false);
+                        cancel_id = conn_enqueue_locked(&srv, c, srv.conns[c].gen, kKA, sizeof(kKA) - 1, false);
                         srv.conns[c].last_write_sec = now;
                     }
                     pthread_mutex_unlock(&srv.io_mu);
+                    if (cancel_id != 0u) chonk_sched_cancel(srv.sched, cancel_id);
                     if (ka) conn_try_write(&srv, c);
                 }
                 continue;

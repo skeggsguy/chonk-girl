@@ -88,7 +88,59 @@ int main(void) {
     assert(!accepts(g2, "{\"b\": 999}"));
     assert(!accepts(g2, "{\"c\": 1}"));
 
-    /* 3) Random fuzz test (5,000 byte sequences, no crash/UB). */
+    /* 3) Depth-aware pretty printing, typeless enums, and long keys. */
+    const char *nested_sch =
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\",\"properties\":{"
+        "\"b\":{\"type\":\"object\",\"properties\":{\"c\":{\"type\":\"integer\"}}}}}}}";
+    json_object *nested_js = json_tokener_parse(nested_sch);
+    assert(nested_js != NULL);
+    chonk_grammar_t *nested = chonk_grammar_compile(nested_js);
+    assert(nested != NULL);
+    assert(accepts(nested,
+        "{\n  \"a\": {\n    \"b\": {\n      \"c\": 2\n    }\n  }\n}"));
+    assert(accepts(nested,
+        "{\n    \"a\": {\n        \"b\": {\n            \"c\": 2\n        }\n    }\n}"));
+    chonk_grammar_free(nested);
+    json_object_put(nested_js);
+
+    json_object *enum_js = json_tokener_parse("{\"enum\":[1,2,3]}");
+    assert(enum_js != NULL);
+    chonk_grammar_t *enum_gram = chonk_grammar_compile(enum_js);
+    assert(enum_gram != NULL);
+    assert(accepts(enum_gram, "2"));
+    assert(!accepts(enum_gram, "4"));
+    assert(!accepts(enum_gram, "\"2\""));
+    chonk_grammar_free(enum_gram);
+    json_object_put(enum_js);
+
+    json_object *mixed_js = json_tokener_parse("{\"enum\":[true,false,null,1,\"auto\"]}");
+    assert(mixed_js != NULL);
+    chonk_grammar_t *mixed = chonk_grammar_compile(mixed_js);
+    assert(mixed != NULL);
+    assert(accepts(mixed, "true") && accepts(mixed, "null") && accepts(mixed, "\"auto\""));
+    assert(!accepts(mixed, "falsex") && !accepts(mixed, "2"));
+    chonk_grammar_free(mixed);
+    json_object_put(mixed_js);
+
+    char long_key[101];
+    memset(long_key, 'k', 100);
+    long_key[100] = '\0';
+    char long_sch[512];
+    snprintf(long_sch, sizeof(long_sch),
+             "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"%s\"],\"properties\":{\"%s\":{\"type\":\"string\"}}}",
+             long_key, long_key);
+    json_object *long_js = json_tokener_parse(long_sch);
+    assert(long_js != NULL);
+    chonk_grammar_t *long_gram = chonk_grammar_compile(long_js);
+    assert(long_gram != NULL);
+    char long_json[256];
+    snprintf(long_json, sizeof(long_json), "{\"%s\":\"value\"}", long_key);
+    assert(accepts(long_gram, long_json));
+    chonk_grammar_free(long_gram);
+    json_object_put(long_js);
+    printf("  [PASS] pretty JSON + typeless/mixed enums + 100-byte property key\n");
+
+    /* 4) Random fuzz test (5,000 byte sequences, no crash/UB). */
     uint64_t rng = 0x123456789ABCDEF0ULL;
     for (int iter = 0; iter < 5000; iter++) {
         chonk_gram_state_t fst;

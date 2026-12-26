@@ -283,7 +283,81 @@ def main():
         }, headers={"X-Lane": "utility"})
         assert st == 200 and fallback["stop_reason"] == "end_turn"
 
-        print("test_server.py: ALL 12 CONTRACT SCENARIOS PASSED")
+        # 13. Non-streaming CHONK_FINISH_ERROR returns real HTTP 500/503 + error JSON (never 200)
+        st, oerr = req_json(port5, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "trigger_error"}],
+            "stream": False,
+        })
+        assert st in (500, 503), f"expected 500/503 on OpenAI non-stream error, got {st}: {oerr}"
+        assert "error" in oerr and isinstance(oerr["error"], dict)
+
+        st, aerr = req_json(port5, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": "trigger_error"}],
+            "max_tokens": 32,
+            "stream": False,
+        })
+        assert st in (500, 503), f"expected 500/503 on Anthropic non-stream error, got {st}: {aerr}"
+        assert aerr.get("type") == "error" and isinstance(aerr.get("error"), dict)
+
+        # 14. Pre-token streaming CHONK_FINISH_ERROR (deferred SSE headers -> real HTTP 500/503)
+        st, oserr = req_json(port5, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "trigger_error"}],
+            "stream": True,
+        })
+        assert st in (500, 503), f"expected 500/503 on OpenAI pre-token stream error, got {st}: {oserr}"
+        assert "error" in oserr
+
+        st, aserr = req_json(port5, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": "trigger_error"}],
+            "max_tokens": 32,
+            "stream": True,
+        })
+        assert st in (500, 503), f"expected 500/503 on Anthropic pre-token stream error, got {st}: {aserr}"
+        assert aserr.get("type") == "error"
+
+        # 15. Mid-stream SSE CHONK_FINISH_ERROR emits explicit SSE error event (never stop/message_stop)
+        omid = req_sse(port5, "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "trigger_mid_error"}],
+            "stream": True,
+        })
+        assert '"error"' in omid and "data: [DONE]" in omid, f"missing OpenAI SSE error: {omid}"
+        assert '"finish_reason":"stop"' not in omid and '"finish_reason": "stop"' not in omid, (
+            f"unexpected stop finish_reason on mid-stream error: {omid}"
+        )
+
+        amid = req_sse(port5, "/v1/messages", {
+            "messages": [{"role": "user", "content": "trigger_mid_error"}],
+            "max_tokens": 32,
+            "stream": True,
+        })
+        assert "event: error" in amid, f"missing Anthropic SSE error: {amid}"
+        assert "event: message_stop" not in amid, f"unexpected message_stop on mid-stream error: {amid}"
+
+        # 16. Over-context HTTP 400 envelopes before SSE on both APIs
+        srv.send_signal(signal.SIGTERM)
+        assert srv.wait(timeout=5) == 0
+        srv = None
+        port6 = free_port()
+        srv = start_server(port6, shelf_dir, extra=["--utility-lane", "32"])
+        big_msg = "Hello world! " * 40  # > 32 tokens
+        st, oct = req_json(port6, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": big_msg}],
+            "stream": True,
+        }, headers={"X-Lane": "utility"})
+        assert st == 400, f"expected 400 on OpenAI over-context, got {st}: {oct}"
+        assert oct["error"]["code"] == "context_length_exceeded"
+        assert oct["error"]["n_prompt_tokens"] >= 32 and oct["error"]["n_ctx"] == 32
+
+        st, act = req_json(port6, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": big_msg}],
+            "max_tokens": 16,
+            "stream": True,
+        }, headers={"X-Lane": "utility"})
+        assert st == 400, f"expected 400 on Anthropic over-context, got {st}: {act}"
+        assert act["type"] == "error" and act["error"]["type"] == "invalid_request_error"
+        assert "prompt is too long:" in act["error"]["message"]
+
+        print("test_server.py: ALL 16 CONTRACT SCENARIOS PASSED")
     finally:
         if srv is not None and srv.poll() is None:
             srv.send_signal(signal.SIGTERM)

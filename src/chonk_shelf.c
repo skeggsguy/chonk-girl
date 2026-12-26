@@ -80,9 +80,12 @@ static void crc32_init_table(void) {
         for (int k = 0; k < 8; k++)
             c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1u)));
         crc32_table[0][i] = c;
+    }
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = crc32_table[0][i];
         for (int k = 1; k < 4; k++) {
-            c = crc32_table[k - 1][i];
-            crc32_table[k][i] = (c >> 8) ^ crc32_table[0][c & 0xFFu];
+            c = (c >> 8) ^ crc32_table[0][c & 0xFFu];
+            crc32_table[k][i] = c;
         }
     }
 }

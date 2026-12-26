@@ -46,6 +46,18 @@ typedef enum {
     CHONK_FINISH_ERROR     = 5,
 } chonk_finish_reason_t;
 
+#ifndef CHONK_FINISH_CAUSE_DEFINED
+#define CHONK_FINISH_CAUSE_DEFINED
+typedef enum chonk_finish_cause {
+    CHONK_CAUSE_NONE = 0,
+    CHONK_CAUSE_PROMPT_TOO_LONG = 1,
+    CHONK_CAUSE_KV_EXHAUSTED = 2,
+    CHONK_CAUSE_FORWARD_FAILED = 3,
+    CHONK_CAUSE_IMAGE_FAILED = 4,
+    CHONK_CAUSE_OOM = 5
+} chonk_finish_cause_t;
+#endif
+
 typedef enum {
     CHONK_CACHE_MISS     = 0,
     CHONK_CACHE_L1_RAM   = 1,
@@ -204,6 +216,7 @@ typedef struct chonk_sched_image_span {
 } chonk_sched_image_span_t;
 
 typedef struct chonk_sched_req {
+    uint64_t                       req_id;         /* optional pre-reserved ID; 0 = auto-assign */
     const int32_t                  *prompt_tokens;
     uint32_t                        n_prompt;
     const uint8_t                  *has_image_mask; /* optional [n_prompt] (multimodal CoW rule) */
@@ -267,8 +280,14 @@ void chonk_sched_destroy(chonk_sched_t *s);
 int chonk_sched_submit(chonk_sched_t *s, const chonk_sched_req_t *req,
                        uint64_t *out_req_id);
 
+/* Reserve an ID before publishing request callback state to other threads. */
+uint64_t chonk_sched_reserve_id(chonk_sched_t *s);
+
 /* Cancel a queued or active request cleanly (idempotent). */
 int chonk_sched_cancel(chonk_sched_t *s, uint64_t req_id);
+
+/* Cause associated with the most recently completed failed request. */
+chonk_finish_cause_t chonk_sched_last_finish_cause(const chonk_sched_t *s);
 
 /* Run one scheduler iteration (admit -> decode batch / MTP -> 1 prefill chunk).
  * Returns >0 if work was performed, 0 if completely idle, <0 on fatal error. */
