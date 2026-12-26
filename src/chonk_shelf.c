@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +31,7 @@
 
 #define SHELF_MAGIC    0x31534B43u               /* "CKS1" */
 #define SHELF_VERSION  1u
-#define SHELF_IO_CHUNK ((uint64_t)8u * 1024u * 1024u)
+#define SHELF_IO_CHUNK ((uint64_t)CHONK_SHELF_CHUNK)
 #define SHELF_MAX_TOKENS ((uint32_t)64u * 1024u * 1024u)
 
 typedef struct {
@@ -61,7 +62,7 @@ struct chonk_shelf {
     uint64_t        max_bytes;
     uint64_t        model_sha_prefix;
     uint32_t        kv_format;
-    uint64_t        seq;
+    _Atomic uint64_t seq;
     int             oom;
     pthread_mutex_t lock;
     shelf_entry    *mru, *lru;
@@ -164,6 +165,65 @@ static int read_all(int fd, void *dst, uint64_t n, uint32_t *crc) {
             *crc = crc32_buf(*crc, p, (size_t)r);
         p += r;
         n -= (uint64_t)r;
+    }
+    return 0;
+}
+
+static int pwrite_all(int fd, const void *buf, size_t n, uint64_t off) {
+    const uint8_t *p = buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = pwrite(fd, p + done, n - done, (off_t)(off + done));
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return -1;
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+/* Fill one shelf chunk from a caller payload and fold it into the running
+ * CRC. -2 denotes a callback error; -1 denotes an allocation-independent I/O
+ * or callback-contract error. */
+static int stream_write_payload(int fd, void *chunk, size_t chunk_cap,
+                                uint64_t bytes, chonk_shelf_read_fn read_fn,
+                                void *read_ctx, uint32_t *crc) {
+    uint64_t off = 0;
+    while (off < bytes) {
+        size_t n = (size_t)(bytes - off < (uint64_t)chunk_cap
+                                ? bytes - off : (uint64_t)chunk_cap);
+        if (read_fn(read_ctx, off, chunk, n) != 0)
+            return -2;
+        *crc = crc32_buf(*crc, chunk, n);
+        if (write_all(fd, chunk, n) != 0)
+            return -1;
+        off += n;
+    }
+    return 0;
+}
+
+/* Read one on-disk payload region and deliver each chunk to the caller. */
+static int stream_read_payload(int fd, void *chunk, size_t chunk_cap,
+                               uint64_t bytes, chonk_shelf_write_fn write_fn,
+                               void *write_ctx, uint32_t *crc) {
+    uint64_t off = 0;
+    while (off < bytes) {
+        size_t n = (size_t)(bytes - off < (uint64_t)chunk_cap
+                                ? bytes - off : (uint64_t)chunk_cap);
+        size_t done = 0;
+        while (done < n) {
+            ssize_t r = read(fd, (uint8_t *)chunk + done, n - done);
+            if (r < 0 && errno == EINTR)
+                continue;
+            if (r <= 0)
+                return -1;
+            done += (size_t)r;
+        }
+        *crc = crc32_buf(*crc, chunk, n);
+        if (write_fn(write_ctx, off, chunk, n) != 0)
+            return -2;
+        off += n;
     }
     return 0;
 }
@@ -389,56 +449,95 @@ void chonk_shelf_close(chonk_shelf *shelf) {
     free(shelf);
 }
 
-int chonk_shelf_put(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
-                    const void *recr, uint64_t recr_bytes,
-                    const void *kv, uint64_t kv_bytes,
-                    const void *mtp, uint64_t mtp_bytes) {
-    if (!s || (n_tokens && !tokens) || (recr_bytes && !recr) || (kv_bytes && !kv) ||
-        (mtp_bytes && !mtp) || n_tokens > SHELF_MAX_TOKENS)
+typedef struct {
+    const uint8_t *data;
+    uint64_t bytes;
+} shelf_mem_read_ctx;
+
+typedef struct {
+    uint8_t *data;
+    uint64_t bytes;
+} shelf_mem_write_ctx;
+
+static int shelf_mem_read(void *opaque, uint64_t off, void *dst, size_t len) {
+    shelf_mem_read_ctx *c = opaque;
+    if (off > c->bytes || (uint64_t)len > c->bytes - off)
+        return -1;
+    memcpy(dst, c->data + off, len);
+    return 0;
+}
+
+static int shelf_mem_write(void *opaque, uint64_t off, const void *src, size_t len) {
+    shelf_mem_write_ctx *c = opaque;
+    if (off > c->bytes || (uint64_t)len > c->bytes - off)
+        return -1;
+    memcpy(c->data + off, src, len);
+    return 0;
+}
+
+int chonk_shelf_put_stream(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
+                           const void *recr, uint64_t recr_bytes,
+                           uint64_t kv_bytes, chonk_shelf_read_fn kv_read, void *kv_ctx,
+                           uint64_t mtp_bytes, chonk_shelf_read_fn mtp_read, void *mtp_ctx) {
+    if (!s || (n_tokens && !tokens) || (recr_bytes && !recr) ||
+        (kv_bytes && !kv_read) || (mtp_bytes && !mtp_read) ||
+        n_tokens > SHELF_MAX_TOKENS)
         return CHONK_SHELF_EINVAL;
     const uint64_t entry_bytes = sizeof(shelf_header) + (uint64_t)n_tokens * 4 +
                                  recr_bytes + kv_bytes + mtp_bytes;
     const uint64_t hash = fnv1a64(tokens, (size_t)n_tokens * 4);
     int rc = CHONK_SHELF_OK;
 
-    /* Phase 1: Tiny critical section to check quota and reserve unique tmp seq. */
-    pthread_mutex_lock(&s->lock);
-    if (entry_bytes > s->max_bytes) {
-        pthread_mutex_unlock(&s->lock);
-        return CHONK_SHELF_EBIG;            /* refuse cleanly, evict nothing */
-    }
-    uint64_t seq = s->seq++;
-    pthread_mutex_unlock(&s->lock);
+    /* Phase 1: quota check and atomic temporary-name reservation are off-lock. */
+    if (entry_bytes > s->max_bytes)
+        return CHONK_SHELF_EBIG;
+    uint64_t seq = atomic_fetch_add_explicit(&s->seq, 1, memory_order_relaxed);
 
-    /* Phase 2: 100% OFF-LOCK CRC, tmp file write_all() + fsync(), and entry alloc
-     * so /health (chonk_shelf_stats), chonk_shelf_peek(), and chonk_shelf_get()
-     * never block behind a 500-1200 MB SSD spill! */
     char tmp_path[PATH_MAX], final_path[PATH_MAX];
     snprintf(tmp_path, sizeof tmp_path, "%s/.tmp.%016llx.%ld.%llu", s->dir,
-             (unsigned long long)hash, (long)getpid(),
-             (unsigned long long)seq);
+             (unsigned long long)hash, (long)getpid(), (unsigned long long)seq);
     snprintf(final_path, sizeof final_path, "%s/%016llx_%u.chks", s->dir,
              (unsigned long long)hash, n_tokens);
     int fd = open_nocache(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return CHONK_SHELF_EIO;
 
-    uint32_t crc = crc32_buf(0, tokens, (size_t)n_tokens * 4);
-    crc = crc32_buf(crc, recr, recr_bytes);
-    crc = crc32_buf(crc, kv, kv_bytes);
-    crc = crc32_buf(crc, mtp, mtp_bytes);
-    shelf_header h = { SHELF_MAGIC, SHELF_VERSION, s->model_sha_prefix,
-                       s->kv_format, n_tokens, recr_bytes, kv_bytes,
-                       mtp_bytes, crc };
-    if (write_all(fd, &h, sizeof h) ||
-        write_all(fd, tokens, (uint64_t)n_tokens * 4) ||
-        write_all(fd, recr, recr_bytes) || write_all(fd, kv, kv_bytes) ||
-        write_all(fd, mtp, mtp_bytes) || fsync(fd)) {
+    uint64_t max_payload = kv_bytes > mtp_bytes ? kv_bytes : mtp_bytes;
+    size_t chunk_cap = (size_t)(max_payload < (uint64_t)CHONK_SHELF_CHUNK
+                                    ? max_payload : (uint64_t)CHONK_SHELF_CHUNK);
+    uint8_t *chunk = chunk_cap ? malloc(chunk_cap) : NULL;
+    if (chunk_cap && !chunk) {
         close(fd);
         unlink(tmp_path);
+        return CHONK_SHELF_ENOMEM;
+    }
+
+    /* The placeholder is overwritten only after the single KV/MTP pass has
+     * produced the final incremental IEEE CRC. */
+    shelf_header h = { SHELF_MAGIC, SHELF_VERSION, s->model_sha_prefix,
+                       s->kv_format, n_tokens, recr_bytes, kv_bytes, mtp_bytes, 0 };
+    uint32_t crc = crc32_buf(0, tokens, (size_t)n_tokens * 4);
+    crc = crc32_buf(crc, recr, (size_t)recr_bytes);
+    int io_rc = write_all(fd, &h, sizeof h) ||
+                write_all(fd, tokens, (uint64_t)n_tokens * 4) ||
+                write_all(fd, recr, recr_bytes);
+    if (!io_rc && kv_bytes)
+        io_rc = stream_write_payload(fd, chunk, chunk_cap, kv_bytes,
+                                     kv_read, kv_ctx, &crc) != 0;
+    if (!io_rc && mtp_bytes)
+        io_rc = stream_write_payload(fd, chunk, chunk_cap, mtp_bytes,
+                                     mtp_read, mtp_ctx, &crc) != 0;
+    h.payload_crc = crc;
+    if (!io_rc && (pwrite_all(fd, &h, sizeof h, 0) || fsync(fd)))
+        io_rc = 1;
+    if (close(fd) != 0)
+        io_rc = 1;
+    if (io_rc) {
+        unlink(tmp_path);
+        free(chunk);
         return CHONK_SHELF_EIO;
     }
-    close(fd);
+    free(chunk);
 
     shelf_entry *e = calloc(1, sizeof *e);
     if (e) {
@@ -466,9 +565,9 @@ int chonk_shelf_put(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
     e->payload_crc = crc;
     e->mtime = time(NULL);
 
-    /* Phase 3: Tiny critical section for LRU trim, atomic rename, and index insert. */
+    /* Phase 3: LRU trim, atomic rename, and index insertion only. */
     pthread_mutex_lock(&s->lock);
-    for (shelf_entry *cur = s->mru; cur;) { /* replace same-identity entry */
+    for (shelf_entry *cur = s->mru; cur;) {
         shelf_entry *next = cur->next;
         if (cur->hash == hash && cur->n_tokens == n_tokens)
             drop_entry(s, cur);
@@ -493,19 +592,35 @@ out:
     return rc;
 }
 
-int chonk_shelf_get(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
-                    void *out_recr, uint64_t max_recr,
-                    void *out_kv, uint64_t max_kv,
-                    void *out_mtp, uint64_t max_mtp,
-                    uint32_t *out_n_matched) {
+int chonk_shelf_put(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
+                    const void *recr, uint64_t recr_bytes,
+                    const void *kv, uint64_t kv_bytes,
+                    const void *mtp, uint64_t mtp_bytes) {
+    if ((kv_bytes && !kv) || (mtp_bytes && !mtp))
+        return CHONK_SHELF_EINVAL;
+    shelf_mem_read_ctx kc = { kv, kv_bytes };
+    shelf_mem_read_ctx mc = { mtp, mtp_bytes };
+    return chonk_shelf_put_stream(s, tokens, n_tokens, recr, recr_bytes,
+                                  kv_bytes, kv_bytes ? shelf_mem_read : NULL, &kc,
+                                  mtp_bytes, mtp_bytes ? shelf_mem_read : NULL, &mc);
+}
+
+int chonk_shelf_get_stream(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
+                           void *out_recr, uint64_t max_recr,
+                           uint64_t max_kv, chonk_shelf_write_fn kv_write, void *kv_ctx,
+                           uint64_t max_mtp, chonk_shelf_write_fn mtp_write, void *mtp_ctx,
+                           uint32_t *out_n_matched) {
     if (!s || (n_tokens && !tokens) || !out_n_matched ||
-        (max_recr && !out_recr) || (max_kv && !out_kv) || (max_mtp && !out_mtp))
+        (max_recr && !out_recr) || (max_kv && !kv_write) ||
+        (max_mtp && !mtp_write))
         return CHONK_SHELF_EINVAL;
 
     shelf_entry snapshot, *best = NULL, *current;
     char path[PATH_MAX];
     int32_t *expected = NULL, *disk = NULL;
-    int fd;
+    uint8_t *chunk = NULL;
+    int fd = -1;
+    int rc = CHONK_SHELF_OK;
     memset(&snapshot, 0, sizeof snapshot);
     snapshot.path = path;
 
@@ -514,8 +629,8 @@ int chonk_shelf_get(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
     for (shelf_entry *e = s->mru; e; e = e->next) {
         uint32_t m = prefix_len(e->tokens, e->n_tokens, tokens, n_tokens);
         if (m != e->n_tokens)
-            continue;                        /* not a prefix of the request */
-        if (m == n_tokens) {                 /* exact match wins */
+            continue;
+        if (m == n_tokens) {
             best = e;
             break;
         }
@@ -528,8 +643,6 @@ int chonk_shelf_get(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
         best->mtp_bytes > max_mtp || strlen(best->path) >= sizeof path)
         goto miss_locked;
 
-    /* Snapshot everything needed after unlocking.  The generation prevents a
-     * replaced entry from being confused with this read's original inode. */
     snprintf(path, sizeof path, "%s", best->path);
     snapshot.hash = best->hash;
     snapshot.generation = best->generation;
@@ -542,17 +655,28 @@ int chonk_shelf_get(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
         expected = malloc((size_t)best->n_tokens * 4);
         disk = malloc((size_t)best->n_tokens * 4);
         if (!expected || !disk)
-            goto miss_locked;
+            goto enomem_locked;
         memcpy(expected, best->tokens, (size_t)best->n_tokens * 4);
     }
 
-    /* Keep only open(2) in the critical section.  F_NOCACHE, all reads, and
-     * CRC verification happen after the unlock so /health and spills stay live. */
-    fd = open(path, O_RDONLY, 0);
+    fd = open_nocache(path, O_RDONLY, 0);
     if (fd < 0)
         goto purge_locked;
     pthread_mutex_unlock(&s->lock);
-    (void)fcntl(fd, F_NOCACHE, 1);
+
+    uint64_t max_payload = snapshot.kv_bytes > snapshot.mtp_bytes
+                               ? snapshot.kv_bytes : snapshot.mtp_bytes;
+    size_t chunk_cap = (size_t)(max_payload < (uint64_t)CHONK_SHELF_CHUNK
+                                    ? max_payload : (uint64_t)CHONK_SHELF_CHUNK);
+    if (chunk_cap) {
+        chunk = malloc(chunk_cap);
+        if (!chunk) {
+            close(fd);
+            fd = -1;
+            rc = CHONK_SHELF_ENOMEM;
+            goto out_offlock;
+        }
+    }
 
     shelf_header h;
     uint32_t crc = 0;
@@ -568,14 +692,33 @@ int chonk_shelf_get(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
         if (!bad)
             crc = crc32_buf(crc, disk, (size_t)snapshot.n_tokens * 4);
     }
-    /* Streams recr/kv/mtp into the caller's buffers while CRC'ing.  On a CRC
-     * mismatch the caller gets MISS and must ignore the buffers. */
     if (!bad)
-        bad = read_all(fd, out_recr, snapshot.recr_bytes, &crc) ||
-              read_all(fd, out_kv, snapshot.kv_bytes, &crc) ||
-              read_all(fd, out_mtp, snapshot.mtp_bytes, &crc);
+        bad = read_all(fd, out_recr, snapshot.recr_bytes, &crc) != 0;
+
+    int callback_failed = 0;
+    if (!bad && snapshot.kv_bytes) {
+        int src = stream_read_payload(fd, chunk, chunk_cap, snapshot.kv_bytes,
+                                      kv_write, kv_ctx, &crc);
+        callback_failed = (src == -2);
+        bad = (src != 0 && !callback_failed);
+    }
+    if (!bad && !callback_failed && snapshot.mtp_bytes) {
+        int src = stream_read_payload(fd, chunk, chunk_cap, snapshot.mtp_bytes,
+                                      mtp_write, mtp_ctx, &crc);
+        callback_failed = (src == -2);
+        bad = (src != 0 && !callback_failed);
+    }
     free(disk);
+    disk = NULL;
+    free(chunk);
+    chunk = NULL;
     close(fd);
+    fd = -1;
+
+    if (callback_failed) {
+        rc = CHONK_SHELF_EIO;
+        goto out_offlock;
+    }
     if (bad || crc != h.payload_crc)
         goto corrupt_offlock;
 
@@ -591,7 +734,7 @@ int chonk_shelf_get(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
         struct timeval tv, times[2];
         gettimeofday(&tv, NULL);
         times[0] = times[1] = tv;
-        (void)utimes(current->path, times);  /* refresh mtime, then MRU */
+        (void)utimes(current->path, times);
         current->mtime = tv.tv_sec;
         list_detach(s, current);
         list_push_front(s, current);
@@ -616,23 +759,48 @@ corrupt_offlock:
     s->stats.corrupt_purged++;
     s->stats.misses++;
     pthread_mutex_unlock(&s->lock);
-    free(expected);
-    return CHONK_SHELF_MISS;
+    rc = CHONK_SHELF_MISS;
+    goto out_offlock;
 
 purge_locked:
     drop_entry(s, best);
     s->stats.corrupt_purged++;
     s->stats.misses++;
-    free(expected);
-    free(disk);
-    pthread_mutex_unlock(&s->lock);
-    return CHONK_SHELF_MISS;
+    rc = CHONK_SHELF_MISS;
+    goto out_locked;
 miss_locked:
     s->stats.misses++;
+    rc = CHONK_SHELF_MISS;
+    goto out_locked;
+enomem_locked:
+    rc = CHONK_SHELF_ENOMEM;
+out_locked:
     free(expected);
     free(disk);
     pthread_mutex_unlock(&s->lock);
-    return CHONK_SHELF_MISS;
+    return rc;
+out_offlock:
+    free(expected);
+    free(disk);
+    free(chunk);
+    if (fd >= 0)
+        close(fd);
+    return rc;
+}
+
+int chonk_shelf_get(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
+                    void *out_recr, uint64_t max_recr,
+                    void *out_kv, uint64_t max_kv,
+                    void *out_mtp, uint64_t max_mtp,
+                    uint32_t *out_n_matched) {
+    if ((max_kv && !out_kv) || (max_mtp && !out_mtp))
+        return CHONK_SHELF_EINVAL;
+    shelf_mem_write_ctx kc = { out_kv, max_kv };
+    shelf_mem_write_ctx mc = { out_mtp, max_mtp };
+    return chonk_shelf_get_stream(s, tokens, n_tokens, out_recr, max_recr,
+                                  max_kv, max_kv ? shelf_mem_write : NULL, &kc,
+                                  max_mtp, max_mtp ? shelf_mem_write : NULL, &mc,
+                                  out_n_matched);
 }
 
 int chonk_shelf_peek(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,

@@ -13,6 +13,7 @@
 #ifndef CHONK_SHELF_H
 #define CHONK_SHELF_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -22,6 +23,7 @@ extern "C" {
 /* kv_format codes stored in the checkpoint header. */
 #define CHONK_SHELF_KV_Q8_0 8u
 #define CHONK_SHELF_KV_F16  1u
+#define CHONK_SHELF_CHUNK   (8u * 1024u * 1024u)
 
 /* Return codes. get() returns 0 on hit, CHONK_SHELF_MISS on miss, negative
  * on error. put() returns CHONK_SHELF_OK on success, CHONK_SHELF_EBIG when
@@ -37,6 +39,9 @@ enum {
 };
 
 typedef struct chonk_shelf chonk_shelf;
+
+typedef int (*chonk_shelf_read_fn)(void *ctx, uint64_t off, void *dst, size_t len);
+typedef int (*chonk_shelf_write_fn)(void *ctx, uint64_t off, const void *src, size_t len);
 
 typedef struct {
     uint64_t entry_count;    /* live *.chks entries in the index            */
@@ -73,6 +78,20 @@ int chonk_shelf_put(chonk_shelf *shelf, const int32_t *tokens, uint32_t n_tokens
                     const void *recr, uint64_t recr_bytes,
                     const void *kv, uint64_t kv_bytes,
                     const void *mtp, uint64_t mtp_bytes);
+
+/* Callback-based variants stream KV and MTP through one buffer of at most
+ * CHONK_SHELF_CHUNK bytes. Offsets are relative to each payload. A nonzero
+ * callback result aborts the operation without purging an existing entry. */
+int chonk_shelf_put_stream(chonk_shelf *shelf, const int32_t *tokens, uint32_t n_tokens,
+                           const void *recr, uint64_t recr_bytes,
+                           uint64_t kv_bytes, chonk_shelf_read_fn kv_read, void *kv_ctx,
+                           uint64_t mtp_bytes, chonk_shelf_read_fn mtp_read, void *mtp_ctx);
+
+int chonk_shelf_get_stream(chonk_shelf *shelf, const int32_t *tokens, uint32_t n_tokens,
+                           void *out_recr, uint64_t max_recr,
+                           uint64_t max_kv, chonk_shelf_write_fn kv_write, void *kv_ctx,
+                           uint64_t max_mtp, chonk_shelf_write_fn mtp_write, void *mtp_ctx,
+                           uint32_t *out_n_matched);
 
 /*
  * Look up a session state. Exact token match wins; otherwise the longest

@@ -376,10 +376,20 @@ int    chonk_model_export_kv_pages(const chonk_model_t *m,
                                    void *out_kv);
 int    chonk_model_slot_import_kv(chonk_model_t *m, uint32_t slot,
                                   uint32_t n_pages, const void *kv_buf);
+int    chonk_model_slot_alloc_kv(chonk_model_t *m, uint32_t slot, uint32_t n_pages);
+int    chonk_model_slot_write_kv_pages(chonk_model_t *m, uint32_t slot,
+                                        uint32_t start_page, uint32_t n_pages,
+                                        const void *kv_buf);
 size_t chonk_model_mtp_kv_page_bytes(const chonk_model_t *m);
 int    chonk_model_export_mtp_kv_pages(const chonk_model_t *m,
                                        const uint32_t *ppages, uint32_t n_pages,
                                        void *out_kv);
+int    chonk_model_slot_alloc_mtp_kv(chonk_model_t *m, uint32_t slot, uint32_t n_pages);
+int    chonk_model_slot_write_mtp_kv_pages(chonk_model_t *m, uint32_t slot,
+                                            uint32_t start_page, uint32_t n_pages,
+                                            const void *kv_buf);
+int    chonk_model_slot_set_mtp_pending_h(chonk_model_t *m, uint32_t slot,
+                                           const float *pending_h);
 int    chonk_model_slot_import_mtp_ckpt(chonk_model_t *m, uint32_t slot,
                                         uint32_t n_pages, const void *kv_buf,
                                         const float *pending_h);

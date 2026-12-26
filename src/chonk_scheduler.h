@@ -133,6 +133,9 @@ typedef struct chonk_sched_backend {
                          uint32_t n_pages, const void *gdp_ckpt);
     int  (*export_kv)(void *ctx, uint32_t slot, uint32_t n_pages, void *out_kv);
     int  (*import_kv)(void *ctx, uint32_t slot, uint32_t n_pages, const void *kv_buf);
+    int  (*alloc_kv)(void *ctx, uint32_t slot, uint32_t n_pages);
+    int  (*write_kv_pages)(void *ctx, uint32_t slot, uint32_t start_page,
+                           uint32_t n_pages, const void *kv_buf);
     /* Optional per-slot MTP hooks (slots 0..n_main_slots-1). */
     int  (*mtp_prefill)(void *ctx, uint32_t slot, const int32_t *tokens,
                         uint32_t n_tokens, float *out_logits_last);
@@ -188,6 +191,10 @@ typedef struct chonk_sched_backend {
                                         uint32_t n_pages, void *out_kv);
     int          (*import_mtp_ckpt)(void *ctx, uint32_t slot, uint32_t n_pages,
                                     const void *kv_buf, const float *pending_h);
+    int          (*alloc_mtp_kv)(void *ctx, uint32_t slot, uint32_t n_pages);
+    int          (*write_mtp_kv_pages)(void *ctx, uint32_t slot, uint32_t start_page,
+                                       uint32_t n_pages, const void *kv_buf);
+    int          (*set_mtp_pending_h)(void *ctx, uint32_t slot, const float *pending_h);
 } chonk_sched_backend_t;
 
 typedef struct chonk_sched_cfg {

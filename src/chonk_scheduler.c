@@ -246,6 +246,14 @@ static int mbe_export_kv(void *ctx, uint32_t slot, uint32_t n_pages, void *out_k
 static int mbe_import_kv(void *ctx, uint32_t slot, uint32_t n_pages, const void *kv_buf) {
     return chonk_model_slot_import_kv((chonk_model_t *)ctx, slot, n_pages, kv_buf);
 }
+static int mbe_alloc_kv(void *ctx, uint32_t slot, uint32_t n_pages) {
+    return chonk_model_slot_alloc_kv((chonk_model_t *)ctx, slot, n_pages);
+}
+static int mbe_write_kv_pages(void *ctx, uint32_t slot, uint32_t start_page,
+                              uint32_t n_pages, const void *kv_buf) {
+    return chonk_model_slot_write_kv_pages((chonk_model_t *)ctx, slot, start_page,
+                                           n_pages, kv_buf);
+}
 static int mbe_mtp_prefill(void *ctx, uint32_t slot, const int32_t *tokens,
                            uint32_t n_tokens, float *out_logits_last) {
     return chonk_model_slot_mtp_prefill((chonk_model_t *)ctx, slot, tokens,
@@ -322,6 +330,17 @@ static int mbe_export_mtp_kv_pages(void *ctx, const uint32_t *ppages,
 static int mbe_import_mtp_ckpt(void *ctx, uint32_t slot, uint32_t n_pages,
                                const void *kv_buf, const float *pending_h) {
     return chonk_model_slot_import_mtp_ckpt((chonk_model_t *)ctx, slot, n_pages, kv_buf, pending_h);
+}
+static int mbe_alloc_mtp_kv(void *ctx, uint32_t slot, uint32_t n_pages) {
+    return chonk_model_slot_alloc_mtp_kv((chonk_model_t *)ctx, slot, n_pages);
+}
+static int mbe_write_mtp_kv_pages(void *ctx, uint32_t slot, uint32_t start_page,
+                                  uint32_t n_pages, const void *kv_buf) {
+    return chonk_model_slot_write_mtp_kv_pages((chonk_model_t *)ctx, slot, start_page,
+                                               n_pages, kv_buf);
+}
+static int mbe_set_mtp_pending_h(void *ctx, uint32_t slot, const float *pending_h) {
+    return chonk_model_slot_set_mtp_pending_h((chonk_model_t *)ctx, slot, pending_h);
 }
 static const float *mbe_logits_ptr(void *ctx) {
     return chonk_model_logits_ptr((const chonk_model_t *)ctx);
@@ -424,26 +443,164 @@ static void ckpt_free_entry(chonk_sched_t *s, ram_ckpt_t *c) {
     memset(c, 0, sizeof(*c));
 }
 
-static bool ckpt_spill_to_shelf_io(chonk_sched_t *s, const ram_ckpt_t *c) {
-    if (!s->cfg.shelf || !c || !c->tokens || !c->gdp_buf || c->n_pages == 0) return false;
+typedef int (*sched_export_pages_fn)(void *ctx, const uint32_t *ppages,
+                                     uint32_t n_pages, void *out_kv);
+
+typedef struct {
+    chonk_sched_t *s;
+    const uint32_t *ppages;
+    uint32_t n_pages;
+    size_t page_bytes;
+    sched_export_pages_fn export_fn;
+    uint8_t *page_buf;
+    uint32_t cached_page;
+    bool cached_valid;
+} sched_page_export_t;
+
+static int sched_page_export_init(sched_page_export_t *c) {
+    if (!c->s || !c->ppages || c->n_pages == 0 || c->page_bytes == 0 || !c->export_fn)
+        return -1;
+    if (c->page_bytes > UINT64_MAX / c->n_pages)
+        return -1;
+    c->page_buf = malloc(c->page_bytes);
+    c->cached_valid = false;
+    return c->page_buf ? 0 : -1;
+}
+
+static void sched_page_export_destroy(sched_page_export_t *c) {
+    free(c->page_buf);
+    c->page_buf = NULL;
+}
+
+/* Export exactly one cached page at a time. A chunk may begin or end in the
+ * middle of a page; the cached remainder avoids reading that page twice. */
+static int sched_page_export_read(void *opaque, uint64_t off, void *dst, size_t len) {
+    sched_page_export_t *c = opaque;
+    uint64_t total = (uint64_t)c->n_pages * c->page_bytes;
+    if (off > total || (uint64_t)len > total - off)
+        return -1;
+    size_t done = 0;
+    while (done < len) {
+        uint64_t pos = off + done;
+        uint32_t page = (uint32_t)(pos / c->page_bytes);
+        size_t within = (size_t)(pos % c->page_bytes);
+        size_t take = c->page_bytes - within;
+        if (take > len - done)
+            take = len - done;
+        if (!c->cached_valid || c->cached_page != page) {
+            if (c->export_fn(c->s->be.ctx, c->ppages + page, 1, c->page_buf) != 0)
+                return -1;
+            c->cached_page = page;
+            c->cached_valid = true;
+        }
+        memcpy((uint8_t *)dst + done, c->page_buf + within, take);
+        done += take;
+    }
+    return 0;
+}
+
+typedef struct {
+    sched_page_export_t pages;
+    uint8_t *prefix;
+    size_t prefix_bytes;
+} sched_mtp_spill_t;
+
+static int sched_mtp_spill_read(void *opaque, uint64_t off, void *dst, size_t len) {
+    sched_mtp_spill_t *c = opaque;
+    uint64_t total = (uint64_t)c->prefix_bytes +
+                     (uint64_t)c->pages.n_pages * c->pages.page_bytes;
+    if (off > total || (uint64_t)len > total - off)
+        return -1;
+    size_t done = 0;
+    while (done < len) {
+        uint64_t pos = off + done;
+        if (pos < c->prefix_bytes) {
+            size_t take = c->prefix_bytes - (size_t)pos;
+            if (take > len - done)
+                take = len - done;
+            memcpy((uint8_t *)dst + done, c->prefix + pos, take);
+            done += take;
+        } else {
+            size_t take = len - done;
+            if (sched_page_export_read(&c->pages, pos - c->prefix_bytes,
+                                       (uint8_t *)dst + done, take) != 0)
+                return -1;
+            done += take;
+        }
+    }
+    return 0;
+}
+
+static bool ckpt_spill_to_shelf_stream(chonk_sched_t *s, const ram_ckpt_t *c) {
     uint32_t n_tok = c->n_pages * CHONK_KV_PAGE_TOKENS;
     uint64_t kv_sz = (uint64_t)c->n_pages * (uint64_t)s->be.kv_page_bytes;
-    if (kv_sz == 0) return false;
+    if (kv_sz == 0 || s->be.kv_page_bytes == 0)
+        return false;
 
-    const void *kv_ptr = c->kv_buf;
-    void *kv_tmp = NULL;
-    if (!kv_ptr && c->ppages && s->be.export_kv_pages) {
-        kv_tmp = malloc((size_t)kv_sz);
-        if (!kv_tmp) return false;
-        if (s->be.export_kv_pages(s->be.ctx, c->ppages, c->n_pages, kv_tmp) != 0) {
-            free(kv_tmp);
-            return false;
-        }
-        kv_ptr = kv_tmp;
+    sched_page_export_t kv = {0};
+    kv.s = s;
+    kv.ppages = c->ppages;
+    kv.n_pages = c->n_pages;
+    kv.page_bytes = s->be.kv_page_bytes;
+    kv.export_fn = s->be.export_kv_pages;
+    if (sched_page_export_init(&kv) != 0)
+        return false;
+
+    sched_mtp_spill_t mtp = {0};
+    uint64_t mtp_sz = 0;
+    if (c->mtp_ppages && c->mtp_pending_h && s->be.export_mtp_kv_pages &&
+        s->be.mtp_kv_page_bytes > 0 && s->be.mtp_h_dim > 0) {
+        size_t hdr_sz = 2u * sizeof(uint32_t);
+        size_t h_sz = (size_t)s->be.mtp_h_dim * sizeof(float);
+        if (h_sz > SIZE_MAX - hdr_sz ||
+            (size_t)c->n_pages > SIZE_MAX / s->be.mtp_kv_page_bytes)
+            goto fail;
+        size_t prefix_bytes = hdr_sz + h_sz;
+        size_t mkv_sz = (size_t)c->n_pages * s->be.mtp_kv_page_bytes;
+        mtp.prefix = malloc(prefix_bytes);
+        if (!mtp.prefix)
+            goto fail;
+        mtp.prefix_bytes = prefix_bytes;
+        mtp.pages.s = s;
+        mtp.pages.ppages = c->mtp_ppages;
+        mtp.pages.n_pages = c->n_pages;
+        mtp.pages.page_bytes = s->be.mtp_kv_page_bytes;
+        mtp.pages.export_fn = s->be.export_mtp_kv_pages;
+        if (sched_page_export_init(&mtp.pages) != 0)
+            goto fail;
+        uint32_t hdr[2] = { CHONK_SHELF_MTP_MAGIC, c->n_pages };
+        memcpy(mtp.prefix, hdr, hdr_sz);
+        memcpy(mtp.prefix + hdr_sz, c->mtp_pending_h, h_sz);
+        mtp_sz = (uint64_t)prefix_bytes + mkv_sz;
     }
-    if (!kv_ptr) return false;
 
-    /* Optional Layer-40 MTP KV + pending_h persistence so L2 shelf restores keep MTP active! */
+    bool ok = chonk_shelf_put_stream(s->cfg.shelf, c->tokens, n_tok,
+                                     c->gdp_buf, (uint64_t)s->be.gdp_state_bytes,
+                                     kv_sz, sched_page_export_read, &kv,
+                                     mtp_sz, mtp_sz ? sched_mtp_spill_read : NULL,
+                                     &mtp) == CHONK_SHELF_OK;
+    sched_page_export_destroy(&mtp.pages);
+    free(mtp.prefix);
+    sched_page_export_destroy(&kv);
+    return ok;
+
+fail:
+    sched_page_export_destroy(&mtp.pages);
+    free(mtp.prefix);
+    sched_page_export_destroy(&kv);
+    return false;
+}
+
+static bool ckpt_spill_to_shelf_io(chonk_sched_t *s, const ram_ckpt_t *c) {
+    if (!s->cfg.shelf || !c || !c->tokens || !c->gdp_buf || c->n_pages == 0) return false;
+    if (c->ppages && s->be.export_kv_pages)
+        return ckpt_spill_to_shelf_stream(s, c);
+
+    uint32_t n_tok = c->n_pages * CHONK_KV_PAGE_TOKENS;
+    uint64_t kv_sz = (uint64_t)c->n_pages * (uint64_t)s->be.kv_page_bytes;
+    if (kv_sz == 0 || !c->kv_buf) return false;
+
+    /* Optional Layer-40 MTP KV + pending_h persistence for eager-KV backends. */
     void *mtp_tmp = NULL;
     uint64_t mtp_sz = 0;
     if (c->mtp_ppages && c->mtp_pending_h && s->be.export_mtp_kv_pages &&
@@ -469,9 +626,8 @@ static bool ckpt_spill_to_shelf_io(chonk_sched_t *s, const ram_ckpt_t *c) {
 
     bool ok = (chonk_shelf_put(s->cfg.shelf, c->tokens, n_tok,
                                c->gdp_buf, (uint64_t)s->be.gdp_state_bytes,
-                               kv_ptr, kv_sz, mtp_tmp, mtp_sz) == CHONK_SHELF_OK);
+                               c->kv_buf, kv_sz, mtp_tmp, mtp_sz) == CHONK_SHELF_OK);
     free(mtp_tmp);
-    free(kv_tmp);
     return ok;
 }
 
@@ -1272,6 +1428,8 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .attach_pages    = mbe_attach_pages,
         .export_kv       = mbe_export_kv,
         .import_kv       = mbe_import_kv,
+        .alloc_kv        = mbe_alloc_kv,
+        .write_kv_pages  = mbe_write_kv_pages,
         .mtp_prefill          = mbe_mtp_prefill,
         .mtp_draft            = mbe_mtp_draft,
         .mtp_verify           = mbe_mtp_verify,
@@ -1290,6 +1448,9 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .export_kv_pages      = mbe_export_kv_pages,
         .export_mtp_kv_pages  = mbe_export_mtp_kv_pages,
         .import_mtp_ckpt      = mbe_import_mtp_ckpt,
+        .alloc_mtp_kv         = mbe_alloc_mtp_kv,
+        .write_mtp_kv_pages   = mbe_write_mtp_kv_pages,
+        .set_mtp_pending_h    = mbe_set_mtp_pending_h,
     };
     return chonk_sched_create_with_backend(&be, cfg);
 }
@@ -1477,6 +1638,182 @@ int chonk_sched_cancel(chonk_sched_t *s, uint64_t req_id) {
     return CHONK_SCHED_OK;
 }
 
+typedef int (*sched_write_pages_fn)(void *ctx, uint32_t slot, uint32_t start_page,
+                                    uint32_t n_pages, const void *kv_buf);
+
+typedef struct {
+    chonk_sched_t *s;
+    uint32_t slot;
+    uint32_t n_pages;
+    uint32_t next_page;
+    size_t page_bytes;
+    sched_write_pages_fn write_fn;
+    uint8_t *remainder;
+    size_t remainder_bytes;
+    uint64_t received;
+} sched_page_restore_t;
+
+static int sched_page_restore_init(sched_page_restore_t *c) {
+    if (!c->s || c->page_bytes == 0 || !c->write_fn ||
+        c->page_bytes > UINT64_MAX / (c->n_pages ? c->n_pages : 1u))
+        return -1;
+    c->remainder = malloc(c->page_bytes);
+    c->remainder_bytes = 0;
+    c->next_page = 0;
+    c->received = 0;
+    return c->remainder ? 0 : -1;
+}
+
+static void sched_page_restore_destroy(sched_page_restore_t *c) {
+    free(c->remainder);
+    c->remainder = NULL;
+}
+
+static bool sched_page_restore_finish(const sched_page_restore_t *c) {
+    return c->received == (uint64_t)c->n_pages * c->page_bytes &&
+           c->remainder_bytes == 0 && c->next_page == c->n_pages;
+}
+
+static int sched_page_restore_write(void *opaque, uint64_t off,
+                                    const void *src, size_t len) {
+    sched_page_restore_t *c = opaque;
+    uint64_t total = (uint64_t)c->n_pages * c->page_bytes;
+    if (off != c->received || off > total || (uint64_t)len > total - off)
+        return -1;
+    size_t done = 0;
+    while (done < len) {
+        if (c->remainder_bytes > 0) {
+            size_t take = c->page_bytes - c->remainder_bytes;
+            if (take > len - done)
+                take = len - done;
+            memcpy(c->remainder + c->remainder_bytes,
+                   (const uint8_t *)src + done, take);
+            c->remainder_bytes += take;
+            done += take;
+            if (c->remainder_bytes == c->page_bytes) {
+                if (c->next_page >= c->n_pages ||
+                    c->write_fn(c->s->be.ctx, c->slot, c->next_page, 1,
+                                c->remainder) != 0)
+                    return -1;
+                c->next_page++;
+                c->remainder_bytes = 0;
+            }
+        } else if (len - done >= c->page_bytes) {
+            size_t avail = (len - done) / c->page_bytes;
+            uint32_t count = avail > UINT32_MAX ? UINT32_MAX : (uint32_t)avail;
+            if (count > c->n_pages - c->next_page)
+                count = c->n_pages - c->next_page;
+            if (count == 0 ||
+                c->write_fn(c->s->be.ctx, c->slot, c->next_page, count,
+                            (const uint8_t *)src + done) != 0)
+                return -1;
+            c->next_page += count;
+            done += (size_t)count * c->page_bytes;
+        } else {
+            memcpy(c->remainder, (const uint8_t *)src + done, len - done);
+            c->remainder_bytes = len - done;
+            done = len;
+        }
+    }
+    c->received += len;
+    return 0;
+}
+
+typedef struct {
+    chonk_sched_t *s;
+    uint32_t slot;
+    uint32_t n_pages;
+    size_t hdr_sz;
+    size_t h_sz;
+    size_t prefix_bytes;
+    uint8_t *prefix;
+    size_t prefix_received;
+    bool header_ok;
+    bool pending_set;
+    uint64_t received;
+    sched_page_restore_t pages;
+} sched_mtp_restore_t;
+
+static int sched_mtp_restore_init(sched_mtp_restore_t *c) {
+    if (c->h_sz > SIZE_MAX - c->hdr_sz)
+        return -1;
+    c->prefix_bytes = c->hdr_sz + c->h_sz;
+    c->prefix = malloc(c->prefix_bytes);
+    if (!c->prefix)
+        return -1;
+    c->pages.s = c->s;
+    c->pages.slot = c->slot;
+    c->pages.n_pages = c->n_pages;
+    c->pages.page_bytes = c->s->be.mtp_kv_page_bytes;
+    c->pages.write_fn = c->s->be.write_mtp_kv_pages;
+    if (sched_page_restore_init(&c->pages) != 0) {
+        free(c->prefix);
+        c->prefix = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static void sched_mtp_restore_destroy(sched_mtp_restore_t *c) {
+    sched_page_restore_destroy(&c->pages);
+    free(c->prefix);
+    c->prefix = NULL;
+}
+
+static bool sched_mtp_restore_finish(const sched_mtp_restore_t *c) {
+    return c->prefix_received == c->prefix_bytes && c->header_ok &&
+           c->pending_set && sched_page_restore_finish(&c->pages);
+}
+
+static int sched_mtp_restore_write(void *opaque, uint64_t off,
+                                   const void *src, size_t len) {
+    sched_mtp_restore_t *c = opaque;
+    uint64_t total = (uint64_t)c->prefix_bytes +
+                     (uint64_t)c->n_pages * c->pages.page_bytes;
+    if (off != c->received || off > total || (uint64_t)len > total - off)
+        return -1;
+    size_t done = 0;
+    while (done < len) {
+        uint64_t pos = off + done;
+        if (c->prefix_received < c->prefix_bytes) {
+            size_t take = c->prefix_bytes - c->prefix_received;
+            if (take > len - done)
+                take = len - done;
+            memcpy(c->prefix + c->prefix_received, (const uint8_t *)src + done, take);
+            c->prefix_received += take;
+            done += take;
+            if (c->prefix_received == c->prefix_bytes) {
+                uint32_t hdr[2];
+                memcpy(hdr, c->prefix, sizeof hdr);
+                if (hdr[0] != CHONK_SHELF_MTP_MAGIC || hdr[1] != c->n_pages)
+                    return -1;
+                if (c->s->be.set_mtp_pending_h(c->s->be.ctx, c->slot,
+                                               (const float *)(c->prefix + c->hdr_sz)) != 0)
+                    return -1;
+                c->header_ok = true;
+                c->pending_set = true;
+            }
+        } else {
+            size_t take = len - done;
+            if (sched_page_restore_write(&c->pages, pos - c->prefix_bytes,
+                                         (const uint8_t *)src + done, take) != 0)
+                return -1;
+            done += take;
+        }
+    }
+    c->received += len;
+    return 0;
+}
+
+static int sched_shelf_discard_write(void *ctx, uint64_t off,
+                                     const void *src, size_t len) {
+    (void)ctx;
+    (void)off;
+    (void)src;
+    (void)len;
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* Admission: L1 CoW Prefix Match -> L2 Cold SSD Shelf -> Fresh Slot   */
 /* ------------------------------------------------------------------ */
@@ -1562,54 +1899,128 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
                              &peek_toks, &peek_kv, &peek_mtp) == CHONK_SHELF_OK &&
             peek_toks >= CHONK_KV_PAGE_TOKENS && (peek_toks % CHONK_KV_PAGE_TOKENS) == 0 &&
             peek_kv > 0) {
-            void *tmp_kv  = malloc((size_t)peek_kv);
-            void *tmp_mtp = peek_mtp > 0 ? malloc((size_t)peek_mtp) : NULL;
-            if (tmp_mtp && peek_mtp >= 2u * sizeof(uint32_t)) {
-                memset(tmp_mtp, 0, 2u * sizeof(uint32_t));
-            }
-            uint32_t matched = 0;
-            if (tmp_kv && (peek_mtp == 0 || tmp_mtp) &&
-                chonk_shelf_get(s->cfg.shelf, r->tokens, r->n_prompt - 1u,
-                                s->tmp_gdp, (uint64_t)s->be.gdp_state_bytes,
-                                tmp_kv, peek_kv, tmp_mtp, peek_mtp,
-                                &matched) == CHONK_SHELF_OK &&
-                matched >= CHONK_KV_PAGE_TOKENS && (matched % CHONK_KV_PAGE_TOKENS) == 0) {
-                uint32_t np = matched / CHONK_KV_PAGE_TOKENS;
-                /* Ensure KV pool has room, reclaiming spills or evicting L1 leaves/ckpts. */
+            uint32_t np = peek_toks / CHONK_KV_PAGE_TOKENS;
+            uint64_t expected_kv = (uint64_t)np * (uint64_t)s->be.kv_page_bytes;
+            bool stream_kv = s->be.alloc_kv && s->be.write_kv_pages &&
+                             s->be.kv_page_bytes > 0 && peek_kv == expected_kv;
+            if (stream_kv) {
+                /* Allocate first, then let the shelf callbacks fill pages as
+                 * they arrive. Only one page of remainder storage is needed. */
                 ensure_kv_free_pages(s, np);
-                int imp_rc = s->be.import_kv(s->be.ctx, sl->slot_id, np, tmp_kv);
-                if (imp_rc != 0) {
-                    /* Slab-grow ENOMEM retry: force eviction inside already-allocated slabs. */
+                int alloc_rc = s->be.alloc_kv(s->be.ctx, sl->slot_id, np);
+                if (alloc_rc != 0) {
                     ensure_kv_free_pages_ex(s, np, true);
-                    imp_rc = s->be.import_kv(s->be.ctx, sl->slot_id, np, tmp_kv);
+                    alloc_rc = s->be.alloc_kv(s->be.ctx, sl->slot_id, np);
                 }
-                if (imp_rc == 0 &&
-                    s->be.import_gdp(s->be.ctx, sl->slot_id, s->tmp_gdp) == 0) {
-                    prefill_done = matched;
-                    cache_source = CHONK_CACHE_L2_SHELF;
-                    restored     = true;
-                    /* Restore persisted Layer-40 MTP KV + pending_h if present! */
-                    if (sl->lane == CHONK_LANE_MAIN && tmp_mtp &&
-                        s->be.import_mtp_ckpt && s->be.mtp_kv_page_bytes > 0 &&
-                        s->be.mtp_h_dim > 0) {
-                        size_t hdr_sz = 2u * sizeof(uint32_t);
-                        size_t h_sz   = (size_t)s->be.mtp_h_dim * sizeof(float);
-                        size_t mkv_sz = (size_t)np * s->be.mtp_kv_page_bytes;
-                        if (peek_mtp == (uint64_t)(hdr_sz + h_sz + mkv_sz)) {
-                            const uint32_t *hdr = (const uint32_t *)tmp_mtp;
-                            if (hdr[0] == CHONK_SHELF_MTP_MAGIC && hdr[1] == np) {
-                                const float *ph = (const float *)((const uint8_t *)tmp_mtp + hdr_sz);
-                                const void *mkv = (const uint8_t *)tmp_mtp + hdr_sz + h_sz;
-                                if (s->be.import_mtp_ckpt(s->be.ctx, sl->slot_id, np, mkv, ph) == 0) {
-                                    mtp_synced = true;
+
+                sched_page_restore_t kv = {0};
+                sched_mtp_restore_t mtp = {0};
+                bool kv_ready = false, mtp_ready = false;
+                uint64_t hdr_sz = 2u * sizeof(uint32_t);
+                uint64_t h_sz = (uint64_t)s->be.mtp_h_dim * sizeof(float);
+                uint64_t mkv_sz = (uint64_t)np * (uint64_t)s->be.mtp_kv_page_bytes;
+                bool stream_mtp = sl->lane == CHONK_LANE_MAIN && alloc_rc == 0 &&
+                                  peek_mtp == hdr_sz + h_sz + mkv_sz &&
+                                  s->be.alloc_mtp_kv && s->be.write_mtp_kv_pages &&
+                                  s->be.set_mtp_pending_h && s->be.mtp_kv_page_bytes > 0 &&
+                                  s->be.mtp_h_dim > 0;
+                if (alloc_rc == 0) {
+                    kv.s = s;
+                    kv.slot = sl->slot_id;
+                    kv.n_pages = np;
+                    kv.page_bytes = s->be.kv_page_bytes;
+                    kv.write_fn = s->be.write_kv_pages;
+                    kv_ready = sched_page_restore_init(&kv) == 0;
+                    if (stream_mtp &&
+                        s->be.alloc_mtp_kv(s->be.ctx, sl->slot_id, np) != 0) {
+                        alloc_rc = -1;
+                    }
+                    if (alloc_rc == 0 && stream_mtp) {
+                        mtp.s = s;
+                        mtp.slot = sl->slot_id;
+                        mtp.n_pages = np;
+                        mtp.hdr_sz = (size_t)hdr_sz;
+                        mtp.h_sz = (size_t)h_sz;
+                        mtp_ready = sched_mtp_restore_init(&mtp) == 0;
+                        if (!mtp_ready)
+                            alloc_rc = -1;
+                    }
+                }
+
+                if (alloc_rc == 0 && kv_ready && (!stream_mtp || mtp_ready)) {
+                    uint32_t matched = 0;
+                    int get_rc = chonk_shelf_get_stream(
+                        s->cfg.shelf, r->tokens, r->n_prompt - 1u,
+                        s->tmp_gdp, (uint64_t)s->be.gdp_state_bytes,
+                        peek_kv, sched_page_restore_write, &kv,
+                        peek_mtp,
+                        peek_mtp ? (stream_mtp ? sched_mtp_restore_write
+                                               : sched_shelf_discard_write) : NULL,
+                        stream_mtp ? &mtp : NULL, &matched);
+                    bool complete = get_rc == CHONK_SHELF_OK && matched == peek_toks &&
+                                    matched >= CHONK_KV_PAGE_TOKENS &&
+                                    (matched % CHONK_KV_PAGE_TOKENS) == 0 &&
+                                    sched_page_restore_finish(&kv) &&
+                                    (!stream_mtp || sched_mtp_restore_finish(&mtp));
+                    if (complete &&
+                        s->be.import_gdp(s->be.ctx, sl->slot_id, s->tmp_gdp) == 0) {
+                        prefill_done = matched;
+                        cache_source = CHONK_CACHE_L2_SHELF;
+                        restored = true;
+                        mtp_synced = stream_mtp;
+                    }
+                }
+                sched_mtp_restore_destroy(&mtp);
+                sched_page_restore_destroy(&kv);
+                if (!restored)
+                    s->be.slot_reset(s->be.ctx, sl->slot_id);
+            } else {
+                /* Mock and legacy backends retain the original contiguous import. */
+                void *tmp_kv = malloc((size_t)peek_kv);
+                void *tmp_mtp = peek_mtp > 0 ? malloc((size_t)peek_mtp) : NULL;
+                if (tmp_mtp && peek_mtp >= 2u * sizeof(uint32_t))
+                    memset(tmp_mtp, 0, 2u * sizeof(uint32_t));
+                uint32_t matched = 0;
+                if (tmp_kv && (peek_mtp == 0 || tmp_mtp) &&
+                    chonk_shelf_get(s->cfg.shelf, r->tokens, r->n_prompt - 1u,
+                                    s->tmp_gdp, (uint64_t)s->be.gdp_state_bytes,
+                                    tmp_kv, peek_kv, tmp_mtp, peek_mtp,
+                                    &matched) == CHONK_SHELF_OK &&
+                    matched >= CHONK_KV_PAGE_TOKENS &&
+                    (matched % CHONK_KV_PAGE_TOKENS) == 0) {
+                    np = matched / CHONK_KV_PAGE_TOKENS;
+                    ensure_kv_free_pages(s, np);
+                    int imp_rc = s->be.import_kv(s->be.ctx, sl->slot_id, np, tmp_kv);
+                    if (imp_rc != 0) {
+                        ensure_kv_free_pages_ex(s, np, true);
+                        imp_rc = s->be.import_kv(s->be.ctx, sl->slot_id, np, tmp_kv);
+                    }
+                    if (imp_rc == 0 &&
+                        s->be.import_gdp(s->be.ctx, sl->slot_id, s->tmp_gdp) == 0) {
+                        prefill_done = matched;
+                        cache_source = CHONK_CACHE_L2_SHELF;
+                        restored = true;
+                        if (sl->lane == CHONK_LANE_MAIN && tmp_mtp &&
+                            s->be.import_mtp_ckpt && s->be.mtp_kv_page_bytes > 0 &&
+                            s->be.mtp_h_dim > 0) {
+                            size_t hdr_sz = 2u * sizeof(uint32_t);
+                            size_t h_sz = (size_t)s->be.mtp_h_dim * sizeof(float);
+                            size_t mkv_sz = (size_t)np * s->be.mtp_kv_page_bytes;
+                            if (peek_mtp == (uint64_t)(hdr_sz + h_sz + mkv_sz)) {
+                                const uint32_t *hdr = (const uint32_t *)tmp_mtp;
+                                if (hdr[0] == CHONK_SHELF_MTP_MAGIC && hdr[1] == np) {
+                                    const float *ph = (const float *)((const uint8_t *)tmp_mtp + hdr_sz);
+                                    const void *mkv = (const uint8_t *)tmp_mtp + hdr_sz + h_sz;
+                                    if (s->be.import_mtp_ckpt(s->be.ctx, sl->slot_id, np, mkv, ph) == 0)
+                                        mtp_synced = true;
                                 }
                             }
                         }
                     }
                 }
+                free(tmp_mtp);
+                free(tmp_kv);
             }
-            free(tmp_mtp);
-            free(tmp_kv);
         }
     }
 

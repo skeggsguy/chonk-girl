@@ -65,6 +65,12 @@ static uint64_t monotonic_sec(void) {
     return (uint64_t)ts.tv_sec;
 }
 
+static uint64_t monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 /* ------------------------------------------------------------------ */
 /* Dynamic byte buffer                                                 */
 /* ------------------------------------------------------------------ */
@@ -378,6 +384,7 @@ typedef struct srv_conn {
     bool            read_in_flight;
     bool            is_sse;
     bool            sse_headers_pending;
+    bool            vision_pending;
     bool            close_after_write;
     bool            want_write_ev;
     uint64_t        last_write_sec;
@@ -410,6 +417,29 @@ typedef struct {
     uint64_t lru;
 } srv_img_cache_entry_t;
 
+typedef struct srv_image_input {
+    char     *data;       /* OpenAI data/remote URI, or Anthropic base64 payload */
+    char     *sentinel;   /* unique rendered-prompt marker for this image */
+    uint64_t  hash1;
+    uint64_t  hash2;
+    size_t    src_len;
+} srv_image_input_t;
+
+typedef struct srv_pending_vision {
+    struct srv_pending_vision *next;
+    srv_req_ctx_t             *rc;
+    char                      *prompt_str;
+    size_t                     prompt_len;
+    srv_image_input_t         *images;
+    uint32_t                   n_images;
+    chonk_lane_t               lane;
+    uint32_t                   max_tokens;
+    uint32_t                   lane_max;
+    chonk_sampler_params_t     sampler;
+    int32_t                    stop_tokens[8];
+    uint32_t                   n_stop_tokens;
+} srv_pending_vision_t;
+
 typedef struct chonk_server {
     char               host[64];
     int                port;
@@ -428,7 +458,9 @@ typedef struct chonk_server {
     chonk_tokenizer_t *tok;
     chonk_shelf       *shelf;
     chonk_vision_t    *vision;
-    uint64_t           vision_last_used_sec;
+    uint64_t           last_vision_use_ns;
+    bool               vision_loaded;
+    size_t             vision_gpu_bytes;
     srv_img_cache_entry_t img_cache[SRV_IMG_CACHE_CAP];
     uint64_t           img_cache_clock;
     chonk_sched_t     *sched;
@@ -453,6 +485,13 @@ typedef struct chonk_server {
     bool               engine_stop;
     bool               wake_signaled;
     bool               pending_engine_wake; /* I/O thread batch-wakeup flag */
+
+    /* Vision jobs and cached introspection state. Only the engine thread encodes
+     * or unloads the encoder; the I/O thread reads the cached state below. */
+    pthread_mutex_t    vision_mu;
+    srv_pending_vision_t *vision_head;
+    srv_pending_vision_t *vision_tail;
+    uint64_t           next_sentinel;
 
     /* Connection table + outgoing buffer lock */
     pthread_mutex_t    io_mu;
@@ -1187,7 +1226,512 @@ static void srv_img_cache_store(chonk_server_t *srv, uint64_t h1, uint64_t h2, s
     srv->img_cache[slot].lru      = ++srv->img_cache_clock;
 }
 
-static int extract_and_encode_images(chonk_server_t *srv, api_kind_t api,
+static void srv_image_inputs_free(srv_image_input_t *images, uint32_t n) {
+    if (!images) return;
+    for (uint32_t i = 0; i < n; i++) {
+        free(images[i].data);
+        free(images[i].sentinel);
+    }
+    free(images);
+}
+
+static bool srv_image_role(const char *role) {
+    return role && (strcmp(role, "user") == 0 || strcmp(role, "tool") == 0);
+}
+
+static bool srv_image_part_type(api_kind_t api, const char *type) {
+    return type && ((api == API_OPENAI && strcmp(type, "image_url") == 0) ||
+                    (api == API_ANTHROPIC && strcmp(type, "image") == 0));
+}
+
+/* Validate policy and copy only the raw source on the I/O thread. Decoding and
+ * ViT execution happen later on the engine thread. */
+static int srv_collect_image_inputs(chonk_server_t *srv, api_kind_t api,
+                                    json_object *req_obj,
+                                    srv_image_input_t **out_images, uint32_t *out_n,
+                                    char *err_msg, size_t err_cap) {
+    *out_images = NULL;
+    *out_n = 0;
+    json_object *msgs = NULL;
+    if (!json_object_object_get_ex(req_obj, "messages", &msgs) ||
+        !json_object_is_type(msgs, json_type_array)) return 0;
+
+    srv_image_input_t *list = NULL;
+    uint32_t count = 0;
+    size_t n_msg = json_object_array_length(msgs);
+    for (size_t i = 0; i < n_msg; i++) {
+        json_object *m = json_object_array_get_idx(msgs, i);
+        json_object *role_obj = NULL, *content = NULL;
+        if (!json_object_object_get_ex(m, "role", &role_obj) ||
+            !json_object_is_type(role_obj, json_type_string)) continue;
+        if (!srv_image_role(json_object_get_string(role_obj))) continue;
+        if (!json_object_object_get_ex(m, "content", &content) ||
+            !json_object_is_type(content, json_type_array)) continue;
+        size_t n_parts = json_object_array_length(content);
+        for (size_t j = 0; j < n_parts; j++) {
+            json_object *p = json_object_array_get_idx(content, j);
+            json_object *type_obj = NULL;
+            if (!json_object_object_get_ex(p, "type", &type_obj) ||
+                !json_object_is_type(type_obj, json_type_string)) continue;
+            const char *type = json_object_get_string(type_obj);
+            if (!srv_image_part_type(api, type)) continue;
+
+            const char *source = NULL;
+            if (api == API_OPENAI) {
+                json_object *iu = NULL, *url = NULL;
+                if (!json_object_object_get_ex(p, "image_url", &iu) ||
+                    !json_object_object_get_ex(iu, "url", &url) ||
+                    !json_object_is_type(url, json_type_string)) {
+                    snprintf(err_msg, err_cap, "missing image_url.url");
+                    goto fail;
+                }
+                source = json_object_get_string(url);
+                if (!chonk_vision_uri_allowed(srv->vision, source)) {
+                    snprintf(err_msg, err_cap, "image_url URI scheme rejected by policy");
+                    goto fail;
+                }
+            } else {
+                json_object *src = NULL, *st = NULL, *data = NULL;
+                if (!json_object_object_get_ex(p, "source", &src) ||
+                    !json_object_object_get_ex(src, "type", &st) ||
+                    !json_object_is_type(st, json_type_string)) {
+                    snprintf(err_msg, err_cap, "missing image.source");
+                    goto fail;
+                }
+                if (strcmp(json_object_get_string(st), "base64") != 0 ||
+                    !json_object_object_get_ex(src, "data", &data) ||
+                    !json_object_is_type(data, json_type_string)) {
+                    snprintf(err_msg, err_cap, "only base64 image source is permitted");
+                    goto fail;
+                }
+                source = json_object_get_string(data);
+            }
+
+            srv_image_input_t *nl = (srv_image_input_t *)realloc(
+                list, (size_t)(count + 1u) * sizeof(*nl));
+            if (!nl) { snprintf(err_msg, err_cap, "oom"); goto fail; }
+            list = nl;
+            memset(&list[count], 0, sizeof(list[count]));
+            count++;
+            list[count - 1u].data = strdup(source ? source : "");
+            if (!list[count - 1u].data) { snprintf(err_msg, err_cap, "oom"); goto fail; }
+            list[count - 1u].src_len = strlen(list[count - 1u].data);
+            srv_hash128(list[count - 1u].data, list[count - 1u].src_len,
+                        &list[count - 1u].hash1, &list[count - 1u].hash2);
+        }
+    }
+    *out_images = list;
+    *out_n = count;
+    return 0;
+
+fail:
+    srv_image_inputs_free(list, count);
+    return -1;
+}
+
+static void srv_publish_vision_state(chonk_server_t *srv) {
+    pthread_mutex_lock(&srv->vision_mu);
+    srv->vision_loaded = chonk_vision_is_loaded(srv->vision);
+    srv->vision_gpu_bytes = chonk_vision_gpu_bytes(srv->vision);
+    pthread_mutex_unlock(&srv->vision_mu);
+}
+
+static int srv_encode_image_inputs(chonk_server_t *srv, api_kind_t api,
+                                   const srv_image_input_t *inputs, uint32_t n_inputs,
+                                   encoded_img_t **out_imgs, uint32_t *out_n,
+                                   char *err_msg, size_t err_cap) {
+    *out_imgs = NULL;
+    *out_n = 0;
+    encoded_img_t *list = NULL;
+    uint32_t count = 0;
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    float *pending_embds = NULL;
+    for (uint32_t i = 0; i < n_inputs; i++) {
+        const srv_image_input_t *in = &inputs[i];
+        float *embds = NULL;
+        uint32_t ntok = 0, dim = 0;
+        bool cached = srv_img_cache_lookup(srv, in->hash1, in->hash2,
+                                           in->src_len, &embds, &ntok, &dim);
+        pending_embds = embds;
+        if (!cached) {
+            raw = NULL;
+            raw_len = 0;
+            if (api == API_ANTHROPIC || srv->mock_engine) {
+                const char *b64 = in->data;
+                if (api == API_OPENAI) {
+                    if (strncasecmp(b64, "data:image/", 11) == 0) {
+                        const char *comma = strchr(b64, ',');
+                        if (!comma) { snprintf(err_msg, err_cap, "invalid image data URI"); goto fail; }
+                        b64 = comma + 1;
+                    } else {
+                        b64 = NULL; /* remote URLs are not fetched by the mock backend */
+                    }
+                }
+                if (b64 && chonk_vision_decode_base64(b64, strlen(b64), &raw, &raw_len) != 0) {
+                    snprintf(err_msg, err_cap, "invalid base64 image data");
+                    goto fail;
+                }
+            }
+            if (srv->mock_engine) {
+                ntok = 4;
+                dim = 16;
+                embds = (float *)calloc((size_t)ntok * dim, sizeof(float));
+                if (!embds) { snprintf(err_msg, err_cap, "oom"); goto fail; }
+            } else if (api == API_ANTHROPIC) {
+                if (chonk_vision_encode_bytes(srv->vision, raw, raw_len,
+                                              &embds, &ntok, &dim) != 0) {
+                    snprintf(err_msg, err_cap, "vision encoding failed (check --mmproj and image data)");
+                    goto fail;
+                }
+            } else if (chonk_vision_encode_uri(srv->vision, in->data,
+                                               &embds, &ntok, &dim) != 0) {
+                snprintf(err_msg, err_cap, "vision encoding failed (check --mmproj and image data)");
+                goto fail;
+            }
+            free(raw);
+            raw = NULL;
+            srv_img_cache_store(srv, in->hash1, in->hash2, in->src_len,
+                                embds, ntok, dim);
+        }
+        srv->last_vision_use_ns = monotonic_ns();
+        encoded_img_t *nl = (encoded_img_t *)realloc(
+            list, (size_t)(count + 1u) * sizeof(*nl));
+        if (!nl) { snprintf(err_msg, err_cap, "oom"); goto fail; }
+        list = nl;
+        list[count].embds = embds;
+        list[count].n_tokens = ntok;
+        list[count].dim = dim;
+        list[count].hash1 = in->hash1;
+        list[count].hash2 = in->hash2;
+        count++;
+        pending_embds = NULL;
+    }
+    if (!srv->mock_engine) srv_publish_vision_state(srv);
+    *out_imgs = list;
+    *out_n = count;
+    return 0;
+
+fail:
+    free(pending_embds);
+    free(raw);
+    for (uint32_t k = 0; k < count; k++) free(list[k].embds);
+    free(list);
+    return -1;
+}
+
+static json_object *srv_json_copy(json_object *obj) {
+    const char *s = json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
+    return s ? json_tokener_parse(s) : NULL;
+}
+
+static const char *srv_json_str(json_object *obj, const char *key) {
+    json_object *v = NULL;
+    if (!obj || !json_object_object_get_ex(obj, key, &v) ||
+        !json_object_is_type(v, json_type_string)) return NULL;
+    return json_object_get_string(v);
+}
+
+static void srv_mark_image_sentinels(json_object *req_obj, api_kind_t api,
+                                     srv_image_input_t *images, uint32_t n_images,
+                                     uint64_t generation) {
+    json_object *msgs = NULL;
+    if (!json_object_object_get_ex(req_obj, "messages", &msgs) ||
+        !json_object_is_type(msgs, json_type_array)) return;
+    uint32_t image_idx = 0;
+    size_t n_msg = json_object_array_length(msgs);
+    for (size_t i = 0; i < n_msg && image_idx < n_images; i++) {
+        json_object *m = json_object_array_get_idx(msgs, i);
+        const char *role = srv_json_str(m, "role");
+        json_object *content = NULL;
+        if (!srv_image_role(role) ||
+            !json_object_object_get_ex(m, "content", &content) ||
+            !json_object_is_type(content, json_type_array)) continue;
+        size_t n_parts = json_object_array_length(content);
+        for (size_t j = 0; j < n_parts && image_idx < n_images; j++) {
+            json_object *p = json_object_array_get_idx(content, j);
+            const char *type = srv_json_str(p, "type");
+            if (!srv_image_part_type(api, type)) continue;
+            char sentinel[96];
+            snprintf(sentinel, sizeof(sentinel),
+                     "\x1f" "CHONK_IMG_SLOT_%llu_%u" "\x1e",
+                     (unsigned long long)generation, image_idx);
+            free(images[image_idx].sentinel);
+            images[image_idx].sentinel = strdup(sentinel);
+            json_object_object_add(p, "type", json_object_new_string("media_marker"));
+            json_object_object_add(p, "text", json_object_new_string(sentinel));
+            image_idx++;
+        }
+    }
+}
+
+static size_t srv_count_occurrences(const char *haystack, const char *needle) {
+    size_t n = 0, len = strlen(needle);
+    if (!len) return 0;
+    const char *p = haystack;
+    while ((p = strstr(p, needle)) != NULL) {
+        n++;
+        p += len;
+    }
+    return n;
+}
+
+/* Normalize an Anthropic request for the sentinel renderer. This is the same
+ * conversion as chonk_chat_render_anthropic(), but preserves media_marker
+ * blocks so real images can carry unique, out-of-band sentinels. */
+static int srv_anthropic_render_sentinel(json_object *req_obj,
+                                         char **out_prompt, size_t *out_len,
+                                         bool *out_thinking_enabled,
+                                         uint32_t *out_thinking_budget) {
+    json_object *oai_msgs = json_object_new_array();
+    json_object *oai_tools = NULL;
+    sbuf_t think_sb = {0};
+    if (!oai_msgs) return -1;
+
+    json_object *sys = NULL;
+    if (json_object_object_get_ex(req_obj, "system", &sys) && sys &&
+        !json_object_is_type(sys, json_type_null)) {
+        json_object *sm = json_object_new_object();
+        if (json_object_is_type(sys, json_type_string)) {
+            json_object_object_add(sm, "role", json_object_new_string("system"));
+            json_object_object_add(sm, "content", json_object_get(sys));
+        } else if (json_object_is_type(sys, json_type_array)) {
+            sbuf_t sb = {0};
+            size_t n = json_object_array_length(sys);
+            for (size_t i = 0; i < n; i++) {
+                const char *tx = srv_json_str(json_object_array_get_idx(sys, i), "text");
+                if (tx && tx[0]) {
+                    if (sb.len > 0) sbuf_append_str(&sb, "\n\n");
+                    sbuf_append_str(&sb, tx);
+                }
+            }
+            json_object_object_add(sm, "role", json_object_new_string("system"));
+            json_object_object_add(sm, "content",
+                                   json_object_new_string(sb.data ? sb.data : ""));
+            free(sb.data);
+        }
+        json_object_array_add(oai_msgs, sm);
+    }
+
+    json_object *tools = NULL;
+    if (json_object_object_get_ex(req_obj, "tools", &tools) && tools &&
+        json_object_is_type(tools, json_type_array) && json_object_array_length(tools) > 0) {
+        oai_tools = json_object_new_array();
+        size_t n = json_object_array_length(tools);
+        for (size_t i = 0; i < n; i++) {
+            json_object *tool = json_object_array_get_idx(tools, i);
+            const char *name = srv_json_str(tool, "name");
+            const char *desc = srv_json_str(tool, "description");
+            json_object *schema = NULL;
+            (void)json_object_object_get_ex(tool, "input_schema", &schema);
+            json_object *fn = json_object_new_object();
+            json_object_object_add(fn, "name", json_object_new_string(name ? name : ""));
+            json_object_object_add(fn, "description", json_object_new_string(desc ? desc : ""));
+            json_object_object_add(fn, "parameters", schema ? json_object_get(schema) : json_object_new_object());
+            json_object *tc = json_object_new_object();
+            json_object_object_add(tc, "type", json_object_new_string("function"));
+            json_object_object_add(tc, "function", fn);
+            json_object_array_add(oai_tools, tc);
+        }
+    }
+
+    json_object *amsgs = NULL;
+    if (!json_object_object_get_ex(req_obj, "messages", &amsgs) ||
+        !json_object_is_type(amsgs, json_type_array)) goto fail;
+    size_t n_msg = json_object_array_length(amsgs);
+    for (size_t i = 0; i < n_msg; i++) {
+        json_object *am = json_object_array_get_idx(amsgs, i);
+        const char *role = srv_json_str(am, "role");
+        json_object *c = NULL;
+        (void)json_object_object_get_ex(am, "content", &c);
+        if (!role) continue;
+        if (!c || json_object_is_type(c, json_type_string)) {
+            json_object *om = json_object_new_object();
+            json_object_object_add(om, "role", json_object_new_string(role));
+            json_object_object_add(om, "content", c ? json_object_get(c) : json_object_new_string(""));
+            json_object_array_add(oai_msgs, om);
+            continue;
+        }
+        if (!json_object_is_type(c, json_type_array)) continue;
+
+        json_object *parts = json_object_new_array();
+        json_object *tcalls = NULL;
+        think_sb.len = 0;
+        if (think_sb.data) think_sb.data[0] = '\0';
+        size_t nb = json_object_array_length(c);
+        for (size_t bi = 0; bi < nb; bi++) {
+            json_object *blk = json_object_array_get_idx(c, bi);
+            const char *bt = srv_json_str(blk, "type");
+            if (!bt) continue;
+            if (strcmp(bt, "text") == 0) {
+                json_object_array_add(parts, json_object_get(blk));
+            } else if (strcmp(bt, "image") == 0 || strcmp(bt, "media_marker") == 0) {
+                if (strcmp(bt, "media_marker") == 0) {
+                    json_object_array_add(parts, json_object_get(blk));
+                } else {
+                    json_object *im = json_object_new_object();
+                    json_object_object_add(im, "type", json_object_new_string("image"));
+                    json_object_array_add(parts, im);
+                }
+            } else if (strcmp(bt, "thinking") == 0) {
+                const char *th = srv_json_str(blk, "thinking");
+                if (th && th[0]) sbuf_append_str(&think_sb, th);
+            } else if (strcmp(bt, "tool_use") == 0) {
+                if (!tcalls) tcalls = json_object_new_array();
+                json_object *tc = json_object_new_object();
+                const char *tid = srv_json_str(blk, "id");
+                const char *tname = srv_json_str(blk, "name");
+                json_object *input = NULL;
+                (void)json_object_object_get_ex(blk, "input", &input);
+                json_object_object_add(tc, "id", json_object_new_string(tid ? tid : ""));
+                json_object_object_add(tc, "type", json_object_new_string("function"));
+                json_object *fn = json_object_new_object();
+                json_object_object_add(fn, "name", json_object_new_string(tname ? tname : ""));
+                json_object_object_add(fn, "description", json_object_new_string(""));
+                json_object *parameters = input ? json_object_get(input) : json_object_new_object();
+                json_object_object_add(fn, "parameters", parameters);
+                const char *args = json_object_to_json_string_ext(parameters, JSON_C_TO_STRING_PLAIN);
+                json_object_object_add(fn, "arguments", json_object_new_string(args ? args : "{}"));
+                json_object_object_add(tc, "function", fn);
+                json_object_array_add(tcalls, tc);
+            } else if (strcmp(bt, "tool_result") == 0) {
+                json_object *tm = json_object_new_object();
+                const char *tuid = srv_json_str(blk, "tool_use_id");
+                json_object *trc = NULL;
+                (void)json_object_object_get_ex(blk, "content", &trc);
+                json_object_object_add(tm, "role", json_object_new_string("tool"));
+                json_object_object_add(tm, "tool_call_id", json_object_new_string(tuid ? tuid : ""));
+                if (trc && json_object_is_type(trc, json_type_string)) {
+                    json_object_object_add(tm, "content", json_object_get(trc));
+                } else if (trc && json_object_is_type(trc, json_type_array)) {
+                    sbuf_t rs = {0};
+                    size_t rn = json_object_array_length(trc);
+                    for (size_t ri = 0; ri < rn; ri++) {
+                        const char *tx = srv_json_str(json_object_array_get_idx(trc, ri), "text");
+                        if (tx) sbuf_append_str(&rs, tx);
+                    }
+                    json_object_object_add(tm, "content", json_object_new_string(rs.data ? rs.data : ""));
+                    free(rs.data);
+                } else {
+                    json_object_object_add(tm, "content", json_object_new_string(""));
+                }
+                json_object_array_add(oai_msgs, tm);
+            }
+        }
+        if (json_object_array_length(parts) > 0 || tcalls || think_sb.len > 0) {
+            json_object *om = json_object_new_object();
+            json_object_object_add(om, "role", json_object_new_string(role));
+            if (json_object_array_length(parts) > 0) {
+                json_object_object_add(om, "content", parts);
+            } else {
+                json_object_put(parts);
+                json_object_object_add(om, "content", NULL);
+            }
+            if (think_sb.len > 0) {
+                json_object_object_add(om, "reasoning_content", json_object_new_string(think_sb.data));
+            }
+            if (tcalls) json_object_object_add(om, "tool_calls", tcalls);
+            json_object_array_add(oai_msgs, om);
+        } else {
+            json_object_put(parts);
+        }
+        free(think_sb.data);
+        think_sb.data = NULL;
+        think_sb.len = think_sb.cap = 0;
+    }
+
+    bool think_on = true;
+    uint32_t budget = 0;
+    const char *effort = "high";
+    json_object *thinking = NULL;
+    if (json_object_object_get_ex(req_obj, "thinking", &thinking) && thinking &&
+        json_object_is_type(thinking, json_type_object)) {
+        const char *type = srv_json_str(thinking, "type");
+        json_object *bt = NULL;
+        if (json_object_object_get_ex(thinking, "budget_tokens", &bt)) {
+            int64_t bv = json_object_get_int64(bt);
+            if (bv > 0) budget = (uint32_t)bv;
+        }
+        if (type && strcmp(type, "disabled") == 0) {
+            think_on = false;
+            effort = "low";
+        } else if (type && strcmp(type, "enabled") == 0) {
+            think_on = true;
+            effort = (budget > 0 && budget <= 2048u) ? "low" :
+                     (budget >= 16384u) ? "max" : "high";
+        }
+    }
+    chonk_chat_render_opts_t ropts = {
+        .reasoning_effort = effort,
+        .json_schema = NULL,
+        .add_bos = false,
+    };
+    int rc = chonk_chat_render_openai(oai_msgs, oai_tools, &ropts,
+                                      out_prompt, out_len);
+    json_object_put(oai_msgs);
+    if (oai_tools) json_object_put(oai_tools);
+    free(think_sb.data);
+    if (out_thinking_enabled) *out_thinking_enabled = think_on;
+    if (out_thinking_budget) *out_thinking_budget = budget;
+    return rc;
+
+fail:
+    json_object_put(oai_msgs);
+    if (oai_tools) json_object_put(oai_tools);
+    free(think_sb.data);
+    return -1;
+}
+
+static int srv_render_with_sentinels(chonk_server_t *srv, api_kind_t api,
+                                     json_object *req_obj,
+                                     srv_image_input_t *images, uint32_t n_images,
+                                     const chonk_chat_render_opts_t *ro,
+                                     char **out_prompt, size_t *out_len,
+                                     bool *thinking_enabled, uint32_t *thinking_budget) {
+    *out_prompt = NULL;
+    *out_len = 0;
+    for (uint32_t attempt = 0; attempt < 8; attempt++) {
+        uint64_t generation = ++srv->next_sentinel;
+        json_object *copy = srv_json_copy(req_obj);
+        if (!copy) return -1;
+        srv_mark_image_sentinels(copy, api, images, n_images, generation);
+        int rc;
+        if (api == API_OPENAI) {
+            json_object *msgs = NULL, *tools = NULL;
+            if (!json_object_object_get_ex(copy, "messages", &msgs) ||
+                !json_object_is_type(msgs, json_type_array)) {
+                json_object_put(copy);
+                return -1;
+            }
+            (void)json_object_object_get_ex(copy, "tools", &tools);
+            rc = chonk_chat_render_openai(msgs, tools, ro, out_prompt, out_len);
+        } else {
+            rc = srv_anthropic_render_sentinel(copy, out_prompt, out_len,
+                                               thinking_enabled, thinking_budget);
+        }
+        json_object_put(copy);
+        if (rc != 0) { free(*out_prompt); *out_prompt = NULL; return -1; }
+        bool unique = true;
+        for (uint32_t i = 0; i < n_images; i++) {
+            if (!images[i].sentinel || srv_count_occurrences(*out_prompt, images[i].sentinel) != 1) {
+                unique = false;
+                break;
+            }
+        }
+        if (unique) return 0;
+        free(*out_prompt);
+        *out_prompt = NULL;
+        *out_len = 0;
+    }
+    return -1;
+}
+
+static int extract_and_encode_images_legacy(chonk_server_t *srv, api_kind_t api,
+                                     json_object *req_obj,
+                                     encoded_img_t **out_imgs, uint32_t *out_n,
+                                     char *err_msg, size_t err_cap) __attribute__((unused));
+
+static int extract_and_encode_images_legacy(chonk_server_t *srv, api_kind_t api,
                                      json_object *req_obj,
                                      encoded_img_t **out_imgs, uint32_t *out_n,
                                      char *err_msg, size_t err_cap) {
@@ -1245,7 +1789,7 @@ static int extract_and_encode_images(chonk_server_t *srv, api_kind_t api,
                             snprintf(err_msg, err_cap, "vision encoding failed (check --mmproj and image data)");
                             goto fail;
                         }
-                        srv->vision_last_used_sec = monotonic_sec();
+                        srv->last_vision_use_ns = monotonic_ns();
                     }
                     srv_img_cache_store(srv, h1, h2, ulen, embds, ntok, dim);
                 }
@@ -1281,7 +1825,7 @@ static int extract_and_encode_images(chonk_server_t *srv, api_kind_t api,
                             snprintf(err_msg, err_cap, "vision encoding failed (check --mmproj and image data)");
                             goto fail;
                         }
-                        srv->vision_last_used_sec = monotonic_sec();
+                        srv->last_vision_use_ns = monotonic_ns();
                     }
                     free(raw);
                     srv_img_cache_store(srv, h1, h2, blen, embds, ntok, dim);
@@ -1309,6 +1853,373 @@ fail:
     for (uint32_t k = 0; k < count; k++) free(list[k].embds);
     free(list);
     return -1;
+}
+
+typedef struct {
+    int32_t *ids;
+    size_t   n;
+    size_t   cap;
+} srv_token_vec_t;
+
+static bool srv_token_vec_reserve(srv_token_vec_t *v, size_t extra) {
+    if (extra > SIZE_MAX - v->n) return false;
+    size_t need = v->n + extra;
+    if (need <= v->cap) return true;
+    size_t cap = v->cap ? v->cap : 64u;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2u) { cap = need; break; }
+        cap *= 2u;
+    }
+    if (cap > SIZE_MAX / sizeof(*v->ids)) return false;
+    int32_t *ids = (int32_t *)realloc(v->ids, cap * sizeof(*ids));
+    if (!ids) return false;
+    v->ids = ids;
+    v->cap = cap;
+    return true;
+}
+
+static bool srv_token_vec_push(srv_token_vec_t *v, int32_t id) {
+    if (!srv_token_vec_reserve(v, 1u)) return false;
+    v->ids[v->n++] = id;
+    return true;
+}
+
+/* Tokenize a rendered text segment. Any image-start token produced from user
+ * text is re-encoded as literal bytes; structural non-image special tokens are
+ * left untouched. */
+static int srv_tokenize_text_segment(chonk_server_t *srv, const char *text, size_t len,
+                                     bool add_bos, srv_token_vec_t *out) {
+    if (len > (SIZE_MAX - 64u)) return -1;
+    size_t cap = len + 64u;
+    int32_t *tmp = NULL;
+    size_t n = 0;
+    for (;;) {
+        if (cap > SIZE_MAX / sizeof(*tmp)) return -1;
+        tmp = (int32_t *)malloc(cap * sizeof(*tmp));
+        if (!tmp) return -1;
+        n = 0;
+        int rc = chonk_tok_encode(srv->tok, text, len, add_bos, true,
+                                  tmp, cap, &n);
+        if (rc == 0) break;
+        free(tmp);
+        tmp = NULL;
+        if (n <= cap) return -1;
+        cap = n + 64u;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (srv->img_tok_id >= 0 && tmp[i] == srv->img_tok_id) {
+            /* parse_special=false is not sufficient by itself: a BPE vocabulary
+             * may still contain the marker as a piece. Encode each literal byte
+             * separately so no accidental image token can survive. */
+            const char *marker = CHONK_TOK_IMG;
+            size_t marker_len = strlen(marker);
+            for (size_t b = 0; b < marker_len; b++) {
+                int32_t literal[64];
+                size_t literal_n = 0;
+                char byte[2] = { marker[b], '\0' };
+                if (chonk_tok_encode(srv->tok, byte, 1, false, false,
+                                     literal, 64, &literal_n) != 0 || literal_n == 0) {
+                    free(tmp);
+                    return -1;
+                }
+                for (size_t j = 0; j < literal_n; j++) {
+                    if (literal[j] == srv->img_tok_id || !srv_token_vec_push(out, literal[j])) {
+                        free(tmp);
+                        return -1;
+                    }
+                }
+            }
+            continue;
+        }
+        if (!srv_token_vec_push(out, tmp[i])) { free(tmp); return -1; }
+    }
+    free(tmp);
+    return 0;
+}
+
+static int srv_tokenize_image_prompt(chonk_server_t *srv,
+                                     const srv_pending_vision_t *job,
+                                     const encoded_img_t *imgs,
+                                     int32_t **out_ids, uint32_t *out_n,
+                                     uint8_t **out_mask,
+                                     chonk_sched_image_span_t **out_spans,
+                                     uint32_t *out_n_spans) {
+    *out_ids = NULL;
+    *out_n = 0;
+    *out_mask = NULL;
+    *out_spans = NULL;
+    *out_n_spans = 0;
+    srv_token_vec_t vec = {0};
+    chonk_sched_image_span_t *spans = (chonk_sched_image_span_t *)calloc(
+        job->n_images ? job->n_images : 1u, sizeof(*spans));
+    bool *used = (bool *)calloc(job->n_images ? job->n_images : 1u, sizeof(*used));
+    if (!spans || !used) { free(spans); free(used); return -1; }
+
+    const char *cursor = job->prompt_str;
+    bool first_segment = true;
+    uint32_t emitted = 0;
+    while (emitted < job->n_images) {
+        const char *best = NULL;
+        uint32_t best_idx = 0;
+        for (uint32_t i = 0; i < job->n_images; i++) {
+            if (used[i] || !job->images[i].sentinel) continue;
+            const char *p = strstr(cursor, job->images[i].sentinel);
+            if (p && (!best || p < best)) { best = p; best_idx = i; }
+        }
+        if (!best) goto fail;
+        if (srv_tokenize_text_segment(srv, cursor, (size_t)(best - cursor),
+                                      first_segment, &vec) != 0) goto fail;
+        first_segment = false;
+        if (vec.n > UINT32_MAX) goto fail;
+        uint32_t pos = (uint32_t)vec.n;
+        const encoded_img_t *im = &imgs[best_idx];
+        spans[emitted].pos = pos;
+        spans[emitted].n_tokens = im->n_tokens;
+        spans[emitted].dim = im->dim;
+        spans[emitted].embds = im->embds;
+        emitted++;
+        for (uint32_t t = 0; t < im->n_tokens; t++) {
+            uint64_t mix = im->hash1 ^ (im->hash2 >> 17) ^
+                           ((uint64_t)t * 0x9E3779B97F4A7C15ULL);
+            int32_t synth_id = (int32_t)(0x80000000u | (uint32_t)(mix & 0x7FFFFFFFu));
+            if (synth_id == 0) synth_id = -1;
+            if (!srv_token_vec_push(&vec, synth_id)) goto fail;
+        }
+        if (srv->img_end_id >= 0 && !srv_token_vec_push(&vec, srv->img_end_id)) goto fail;
+        used[best_idx] = true;
+        cursor = best + strlen(job->images[best_idx].sentinel);
+    }
+    if (srv_tokenize_text_segment(srv, cursor, strlen(cursor), first_segment, &vec) != 0 ||
+        vec.n == 0 || vec.n > UINT32_MAX) goto fail;
+
+    uint8_t *mask = (uint8_t *)calloc(vec.n, 1);
+    if (!mask) goto fail;
+    for (uint32_t i = 0; i < emitted; i++) {
+        for (uint32_t t = 0; t < spans[i].n_tokens; t++) {
+            size_t at = (size_t)spans[i].pos + t;
+            if (at < vec.n) mask[at] = 1u;
+        }
+    }
+    free(used);
+    *out_ids = vec.ids;
+    *out_n = (uint32_t)vec.n;
+    *out_mask = mask;
+    *out_spans = spans;
+    *out_n_spans = emitted;
+    return 0;
+
+fail:
+    free(vec.ids);
+    free(spans);
+    free(used);
+    return -1;
+}
+
+static void srv_pending_vision_free(srv_pending_vision_t *job, bool free_rc) {
+    if (!job) return;
+    if (free_rc) req_ctx_free(job->rc);
+    free(job->prompt_str);
+    srv_image_inputs_free(job->images, job->n_images);
+    free(job);
+}
+
+static bool srv_pending_vision_live(chonk_server_t *srv, const srv_req_ctx_t *rc) {
+    pthread_mutex_lock(&srv->io_mu);
+    const srv_conn_t *c = &srv->conns[rc->conn_idx];
+    bool live = c->active && c->gen == rc->conn_gen && c->req_ctx == rc;
+    pthread_mutex_unlock(&srv->io_mu);
+    return live;
+}
+
+static void srv_pending_vision_clear_connection(chonk_server_t *srv,
+                                                const srv_req_ctx_t *rc) {
+    pthread_mutex_lock(&srv->io_mu);
+    srv_conn_t *c = &srv->conns[rc->conn_idx];
+    if (c->active && c->gen == rc->conn_gen && c->req_ctx == rc) {
+        c->req_ctx = NULL;
+        c->req_id = 0;
+        c->sse_headers_pending = false;
+        c->vision_pending = false;
+        c->is_sse = false;
+    }
+    pthread_mutex_unlock(&srv->io_mu);
+}
+
+static void srv_pending_vision_fail(srv_pending_vision_t *job, int status,
+                                    const char *reason, const char *type,
+                                    const char *code, const char *msg) {
+    chonk_server_t *srv = job->rc->srv;
+    int idx = job->rc->conn_idx;
+    uint64_t gen = job->rc->conn_gen;
+    api_kind_t api = job->rc->api;
+    srv_pending_vision_clear_connection(srv, job->rc);
+    send_api_error_gen(srv, idx, gen, api, status, reason, type, code, msg);
+    srv_pending_vision_free(job, true);
+}
+
+static void srv_pending_vision_context_fail(srv_pending_vision_t *job,
+                                             uint32_t n_final, uint32_t lane_max) {
+    chonk_server_t *srv = job->rc->srv;
+    int idx = job->rc->conn_idx;
+    uint64_t gen = job->rc->conn_gen;
+    api_kind_t api = job->rc->api;
+    char body[512];
+    size_t n = (api == API_ANTHROPIC)
+        ? chonk_contract_format_anthropic_ctx_error(body, sizeof(body), n_final, lane_max)
+        : chonk_contract_format_openai_ctx_error(body, sizeof(body), n_final, lane_max);
+    srv_pending_vision_clear_connection(srv, job->rc);
+    if (n > 0) send_http_json_gen(srv, idx, gen, 400, "Bad Request", body);
+    srv_pending_vision_free(job, true);
+}
+
+static void srv_abort_pending_visions(chonk_server_t *srv) {
+    for (;;) {
+        pthread_mutex_lock(&srv->vision_mu);
+        srv_pending_vision_t *job = srv->vision_head;
+        if (job) {
+            srv->vision_head = job->next;
+            if (!srv->vision_head) srv->vision_tail = NULL;
+        }
+        pthread_mutex_unlock(&srv->vision_mu);
+        if (!job) break;
+        srv_pending_vision_clear_connection(srv, job->rc);
+        srv_pending_vision_free(job, true);
+    }
+}
+
+static void srv_process_pending_visions(chonk_server_t *srv) {
+    for (;;) {
+        pthread_mutex_lock(&srv->vision_mu);
+        srv_pending_vision_t *job = srv->vision_head;
+        if (job) {
+            srv->vision_head = job->next;
+            if (!srv->vision_head) srv->vision_tail = NULL;
+        }
+        pthread_mutex_unlock(&srv->vision_mu);
+        if (!job) break;
+        if (!srv_pending_vision_live(srv, job->rc)) {
+            srv_pending_vision_free(job, true);
+            continue;
+        }
+
+        encoded_img_t *imgs = NULL;
+        uint32_t n_imgs = 0;
+        char err[256] = {0};
+        if (srv_encode_image_inputs(srv, job->rc->api, job->images, job->n_images,
+                                    &imgs, &n_imgs, err, sizeof(err)) != 0) {
+            int status = strcmp(err, "oom") == 0 ? 500 : 400;
+            srv_pending_vision_fail(job, status,
+                                    status == 500 ? "Internal Server Error" : "Bad Request",
+                                    status == 500 ? "server_error" : "invalid_request_error",
+                                    status == 500 ? "out_of_memory" : "invalid_request_error",
+                                    err);
+            continue;
+        }
+
+        int32_t *final_ids = NULL;
+        uint32_t n_final = 0;
+        uint8_t *img_mask = NULL;
+        chonk_sched_image_span_t *spans = NULL;
+        uint32_t n_spans = 0;
+        if (srv_tokenize_image_prompt(srv, job, imgs, &final_ids, &n_final,
+                                      &img_mask, &spans, &n_spans) != 0) {
+            for (uint32_t i = 0; i < n_imgs; i++) free(imgs[i].embds);
+            free(imgs);
+            srv_pending_vision_fail(job, 400, "Bad Request", "invalid_request_error",
+                                    "invalid_request_error", "could not tokenize image prompt");
+            continue;
+        }
+        if (n_final == 0 || n_final >= job->lane_max) {
+            free(final_ids);
+            free(img_mask);
+            free(spans);
+            for (uint32_t i = 0; i < n_imgs; i++) free(imgs[i].embds);
+            free(imgs);
+            srv_pending_vision_context_fail(job, n_final, job->lane_max);
+            continue;
+        }
+        if (!srv_pending_vision_live(srv, job->rc)) {
+            free(final_ids);
+            free(img_mask);
+            free(spans);
+            for (uint32_t i = 0; i < n_imgs; i++) free(imgs[i].embds);
+            free(imgs);
+            srv_pending_vision_free(job, true);
+            continue;
+        }
+
+        srv_req_ctx_t *rc = job->rc;
+        chonk_sched_req_t sreq = {
+            .req_id = rc->req_id,
+            .prompt_tokens = final_ids,
+            .n_prompt = n_final,
+            .has_image_mask = img_mask,
+            .image_spans = spans,
+            .n_image_spans = n_spans,
+            .max_tokens = job->max_tokens,
+            .lane = job->lane,
+            .sampler = job->sampler,
+            .stop_tokens = {0},
+            .n_stop_tokens = 0,
+            .mask_fn = (rc->grammar || (rc->thinking_enabled && rc->thinking_budget > 0))
+                           ? on_sched_mask : NULL,
+            .on_token = on_sched_token,
+            .user = rc,
+        };
+        memcpy(sreq.stop_tokens, job->stop_tokens, sizeof(sreq.stop_tokens));
+        sreq.n_stop_tokens = job->n_stop_tokens;
+
+        /* Keep the connection locked through submit so a disconnect either
+         * happens before submission (and is observed here) or cancels the
+         * newly queued request through conn_close(). */
+        pthread_mutex_lock(&srv->io_mu);
+        srv_conn_t *c = &srv->conns[rc->conn_idx];
+        bool live = c->active && c->gen == rc->conn_gen && c->req_ctx == rc;
+        int sub_rc = live ? chonk_sched_submit(srv->sched, &sreq, NULL) : CHONK_SCHED_EINVAL;
+        if (live && sub_rc == CHONK_SCHED_OK) c->vision_pending = false;
+        pthread_mutex_unlock(&srv->io_mu);
+        free(final_ids);
+        free(img_mask);
+        free(spans);
+        for (uint32_t i = 0; i < n_imgs; i++) free(imgs[i].embds);
+        free(imgs);
+        if (!live) {
+            srv_pending_vision_free(job, true);
+            continue;
+        }
+        if (sub_rc != CHONK_SCHED_OK) {
+            if (sub_rc == CHONK_SCHED_EBUSY) {
+                srv_pending_vision_fail(job, 429, "Too Many Requests", "rate_limit_error",
+                                        "rate_limit_error", "server queue saturated; retry shortly");
+            } else if (sub_rc == CHONK_SCHED_EINVAL) {
+                srv_pending_vision_fail(job, 400, "Bad Request", "invalid_request_error",
+                                        "invalid_request_error", "prompt rejected (exceeds context limit or empty)");
+            } else {
+                srv_pending_vision_fail(job, 500, "Internal Server Error", "server_error",
+                                        "out_of_memory", "out of memory");
+            }
+            continue;
+        }
+        /* The scheduler owns rc after a successful submit. */
+        srv_pending_vision_free(job, false);
+    }
+}
+
+static void srv_maybe_unload_vision(chonk_server_t *srv) {
+    if (!srv->vision) return;
+    pthread_mutex_lock(&srv->vision_mu);
+    bool empty = srv->vision_head == NULL;
+    bool loaded = srv->vision_loaded;
+    uint64_t last = srv->last_vision_use_ns;
+    pthread_mutex_unlock(&srv->vision_mu);
+    if (!empty || !loaded) return;
+    uint64_t now = monotonic_ns();
+    if (last && now >= last && now - last >= (uint64_t)SRV_VISION_IDLE_UNLOAD_SEC * 1000000000ULL) {
+        chonk_vision_unload(srv->vision);
+        srv_publish_vision_state(srv);
+        fprintf(stderr, "chonky-server: unloaded idle vision encoder (freed GPU RAM)\n");
+        fflush(stderr);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1359,9 +2270,13 @@ static void handle_health(chonk_server_t *srv, int idx) {
     json_object_object_add(root, "mtp_drafted", json_object_new_int64((int64_t)st.mtp_drafted));
     json_object_object_add(root, "mtp_accepted", json_object_new_int64((int64_t)st.mtp_accepted));
     json_object_object_add(root, "mtp_accept_ema", json_object_new_double(st.mtp_accept_ema));
-    json_object_object_add(root, "vision_loaded", json_object_new_boolean(chonk_vision_is_loaded(srv->vision)));
+    pthread_mutex_lock(&srv->vision_mu);
+    bool vision_loaded = srv->vision_loaded;
+    size_t vision_gpu_bytes = srv->vision_gpu_bytes;
+    pthread_mutex_unlock(&srv->vision_mu);
+    json_object_object_add(root, "vision_loaded", json_object_new_boolean(vision_loaded));
     json_object_object_add(root, "vision_gpu_mib",
-                           json_object_new_double((double)chonk_vision_gpu_bytes(srv->vision) / (1024.0 * 1024.0)));
+                           json_object_new_double((double)vision_gpu_bytes / (1024.0 * 1024.0)));
     json_object_object_add(root, "shelf_enabled", json_object_new_boolean(has_shelf));
     if (has_shelf) {
         json_object_object_add(root, "shelf_entries", json_object_new_int64((int64_t)sh.entry_count));
@@ -1425,6 +2340,332 @@ static void handle_models(chonk_server_t *srv, int idx) {
     json_object_put(root);
 }
 
+static void handle_inference_vision(chonk_server_t *srv, int idx, api_kind_t api,
+                                    chonk_lane_t lane, json_object *req_obj,
+                                    srv_image_input_t *images, uint32_t n_images) {
+    char *prompt_str = NULL;
+    size_t prompt_len = 0;
+    bool thinking_enabled = false;
+    uint32_t thinking_budget = 0;
+    chonk_grammar_t *grammar = NULL;
+
+    if (api == API_OPENAI) {
+        json_object *msgs = NULL, *tools = NULL, *rf = NULL, *re = NULL;
+        if (!json_object_object_get_ex(req_obj, "messages", &msgs) ||
+            !json_object_is_type(msgs, json_type_array)) goto bad_req;
+        (void)json_object_object_get_ex(req_obj, "tools", &tools);
+        chonk_chat_render_opts_t ro = {0};
+        if (json_object_object_get_ex(req_obj, "reasoning_effort", &re) &&
+            json_object_is_type(re, json_type_string)) {
+            ro.reasoning_effort = json_object_get_string(re);
+        } else {
+            json_object *ctk = NULL, *ro_obj = NULL;
+            if (json_object_object_get_ex(req_obj, "chat_template_kwargs", &ctk) &&
+                json_object_is_type(ctk, json_type_object) &&
+                json_object_object_get_ex(ctk, "reasoning_effort", &re) &&
+                json_object_is_type(re, json_type_string)) {
+                ro.reasoning_effort = json_object_get_string(re);
+            } else if (json_object_object_get_ex(req_obj, "reasoning", &ro_obj) &&
+                       json_object_is_type(ro_obj, json_type_object) &&
+                       json_object_object_get_ex(ro_obj, "effort", &re) &&
+                       json_object_is_type(re, json_type_string)) {
+                ro.reasoning_effort = json_object_get_string(re);
+            }
+        }
+        if (json_object_object_get_ex(req_obj, "response_format", &rf) &&
+            json_object_is_type(rf, json_type_object)) {
+            json_object *rft = NULL;
+            if (json_object_object_get_ex(rf, "type", &rft) &&
+                json_object_is_type(rft, json_type_string)) {
+                const char *ts = json_object_get_string(rft);
+                if (strcmp(ts, "json_schema") == 0) {
+                    json_object *wrap = NULL, *schema = NULL;
+                    if (json_object_object_get_ex(rf, "json_schema", &wrap) &&
+                        json_object_object_get_ex(wrap, "schema", &schema)) {
+                        ro.json_schema = schema;
+                        grammar = chonk_grammar_compile(schema);
+                    }
+                } else if (strcmp(ts, "json_object") == 0) {
+                    grammar = chonk_grammar_compile(NULL);
+                }
+            }
+        }
+        if (srv_render_with_sentinels(srv, api, req_obj, images, n_images, &ro,
+                                      &prompt_str, &prompt_len,
+                                      &thinking_enabled, &thinking_budget) != 0) goto bad_req;
+    } else if (srv_render_with_sentinels(srv, api, req_obj, images, n_images, NULL,
+                                         &prompt_str, &prompt_len,
+                                         &thinking_enabled, &thinking_budget) != 0) {
+        goto bad_req;
+    }
+
+    bool stream = false;
+    json_object *o = NULL;
+    if (json_object_object_get_ex(req_obj, "stream", &o)) stream = json_object_get_boolean(o);
+    uint32_t max_tokens = (api == API_ANTHROPIC) ? 1024u : 512u;
+    if (json_object_object_get_ex(req_obj, "max_completion_tokens", &o)) {
+        int v = json_object_get_int(o);
+        if (v > 0) max_tokens = (uint32_t)v;
+    } else if (json_object_object_get_ex(req_obj, "max_tokens", &o)) {
+        int v = json_object_get_int(o);
+        if (v > 0) max_tokens = (uint32_t)v;
+    }
+    chonk_sampler_params_t sp = chonk_sampler_params_default();
+    if (srv->mock_engine) sp.temp = 0.0f;
+    if (json_object_object_get_ex(req_obj, "temperature", &o)) sp.temp = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "top_p", &o)) sp.top_p = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "top_k", &o)) sp.top_k = json_object_get_int(o);
+    if (json_object_object_get_ex(req_obj, "min_p", &o)) sp.min_p = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "repeat_penalty", &o)) sp.repeat_penalty = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "seed", &o)) sp.seed = (uint64_t)json_object_get_int64(o);
+
+    srv_req_ctx_t *rc = (srv_req_ctx_t *)calloc(1, sizeof(*rc));
+    if (!rc) goto oom_req;
+    rc->srv = srv;
+    rc->conn_idx = idx;
+    pthread_mutex_lock(&srv->io_mu);
+    rc->conn_gen = srv->conns[idx].gen;
+    pthread_mutex_unlock(&srv->io_mu);
+    rc->api = api;
+    rc->stream = stream;
+    rc->created_ts = (int64_t)time(NULL);
+    rc->grammar = grammar;
+    grammar = NULL;
+    if (rc->grammar) chonk_grammar_init_state(rc->grammar, &rc->gram_state);
+    rc->thinking_enabled = thinking_enabled;
+    rc->thinking_budget = thinking_budget;
+    uint64_t seq = ++srv->next_resp_seq;
+    snprintf(rc->resp_id, sizeof(rc->resp_id), "%s%llu",
+             api == API_OPENAI ? "chatcmpl-" : "msg_", (unsigned long long)seq);
+    chonk_chat_stream_init(&rc->chat, on_chat_event, rc);
+    rc->req_id = chonk_sched_reserve_id(srv->sched);
+
+    srv_pending_vision_t *job = (srv_pending_vision_t *)calloc(1, sizeof(*job));
+    if (!job || rc->req_id == 0) {
+        free(job);
+        req_ctx_free(rc);
+        goto oom_req;
+    }
+    job->rc = rc;
+    job->prompt_str = prompt_str;
+    job->prompt_len = prompt_len;
+    job->images = images;
+    job->n_images = n_images;
+    job->lane = lane;
+    job->max_tokens = max_tokens;
+    job->lane_max = (lane == CHONK_LANE_UTILITY && srv->utility_max_ctx > 0)
+                        ? srv->utility_max_ctx
+                        : (srv->main_max_ctx ? srv->main_max_ctx : 409600u);
+    job->sampler = sp;
+    prompt_str = NULL;
+    images = NULL;
+    n_images = 0;
+
+    pthread_mutex_lock(&srv->io_mu);
+    srv_conn_t *c = &srv->conns[idx];
+    if (!c->active || c->gen != rc->conn_gen) {
+        pthread_mutex_unlock(&srv->io_mu);
+        srv_pending_vision_free(job, true);
+        json_object_put(req_obj);
+        return;
+    }
+    c->req_id = rc->req_id;
+    c->req_ctx = rc;
+    c->sse_headers_pending = stream;
+    c->vision_pending = true;
+    c->is_sse = false;
+    pthread_mutex_unlock(&srv->io_mu);
+
+    pthread_mutex_lock(&srv->vision_mu);
+    if (srv->vision_tail) srv->vision_tail->next = job;
+    else srv->vision_head = job;
+    srv->vision_tail = job;
+    pthread_mutex_unlock(&srv->vision_mu);
+    json_object_put(req_obj);
+    srv_wake_engine(srv);
+    return;
+
+bad_req:
+    free(prompt_str);
+    if (grammar) chonk_grammar_free(grammar);
+    srv_image_inputs_free(images, n_images);
+    json_object_put(req_obj);
+    send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
+                   "invalid_request_error", "malformed request");
+    return;
+
+oom_req:
+    free(prompt_str);
+    if (grammar) chonk_grammar_free(grammar);
+    srv_image_inputs_free(images, n_images);
+    json_object_put(req_obj);
+    send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error",
+                   "out_of_memory", "out of memory");
+}
+
+static void handle_vision_inference(chonk_server_t *srv, int idx, api_kind_t api,
+                                    json_object *req_obj, srv_image_input_t *images,
+                                    uint32_t n_images, chonk_lane_t lane) __attribute__((unused));
+
+static void handle_vision_inference(chonk_server_t *srv, int idx, api_kind_t api,
+                                    json_object *req_obj, srv_image_input_t *images,
+                                    uint32_t n_images, chonk_lane_t lane) {
+    srv_pending_vision_t *job = (srv_pending_vision_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        srv_image_inputs_free(images, n_images);
+        json_object_put(req_obj);
+        send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error",
+                       "out_of_memory", "out of memory");
+        return;
+    }
+    job->images = images;
+    job->n_images = n_images;
+    job->lane = lane;
+    job->lane_max = (lane == CHONK_LANE_UTILITY && srv->utility_max_ctx > 0u)
+                        ? srv->utility_max_ctx
+                        : (srv->main_max_ctx ? srv->main_max_ctx : 409600u);
+
+    char *prompt = NULL;
+    size_t prompt_len = 0;
+    bool thinking_enabled = false;
+    uint32_t thinking_budget = 0;
+    chonk_grammar_t *grammar = NULL;
+    chonk_chat_render_opts_t ro = {0};
+
+    if (api == API_OPENAI) {
+        json_object *msgs = NULL, *tools = NULL, *rf = NULL, *re = NULL;
+        if (!json_object_object_get_ex(req_obj, "messages", &msgs) ||
+            !json_object_is_type(msgs, json_type_array)) goto bad_req;
+        (void)json_object_object_get_ex(req_obj, "tools", &tools);
+        if (json_object_object_get_ex(req_obj, "reasoning_effort", &re) &&
+            json_object_is_type(re, json_type_string)) {
+            ro.reasoning_effort = json_object_get_string(re);
+        } else {
+            json_object *ctk = NULL, *ro_obj = NULL;
+            if (json_object_object_get_ex(req_obj, "chat_template_kwargs", &ctk) &&
+                json_object_is_type(ctk, json_type_object) &&
+                json_object_object_get_ex(ctk, "reasoning_effort", &re) &&
+                json_object_is_type(re, json_type_string)) {
+                ro.reasoning_effort = json_object_get_string(re);
+            } else if (json_object_object_get_ex(req_obj, "reasoning", &ro_obj) &&
+                       json_object_is_type(ro_obj, json_type_object) &&
+                       json_object_object_get_ex(ro_obj, "effort", &re) &&
+                       json_object_is_type(re, json_type_string)) {
+                ro.reasoning_effort = json_object_get_string(re);
+            }
+        }
+        if (json_object_object_get_ex(req_obj, "response_format", &rf) &&
+            json_object_is_type(rf, json_type_object)) {
+            json_object *rft = NULL;
+            if (json_object_object_get_ex(rf, "type", &rft) &&
+                json_object_is_type(rft, json_type_string)) {
+                const char *type = json_object_get_string(rft);
+                if (strcmp(type, "json_schema") == 0) {
+                    json_object *wrap = NULL, *schema = NULL;
+                    if (json_object_object_get_ex(rf, "json_schema", &wrap) &&
+                        json_object_object_get_ex(wrap, "schema", &schema)) {
+                        ro.json_schema = schema;
+                        grammar = chonk_grammar_compile(schema);
+                    }
+                } else if (strcmp(type, "json_object") == 0) {
+                    grammar = chonk_grammar_compile(NULL);
+                }
+            }
+        }
+    }
+
+    if (srv_render_with_sentinels(srv, api, req_obj, images, n_images, &ro,
+                                  &prompt, &prompt_len,
+                                  &thinking_enabled, &thinking_budget) != 0) {
+        goto bad_req;
+    }
+    job->prompt_str = prompt;
+    job->prompt_len = prompt_len;
+    prompt = NULL;
+
+    bool stream = false;
+    json_object *o = NULL;
+    if (json_object_object_get_ex(req_obj, "stream", &o)) stream = json_object_get_boolean(o);
+    job->max_tokens = (api == API_ANTHROPIC) ? 1024u : 512u;
+    if (json_object_object_get_ex(req_obj, "max_completion_tokens", &o)) {
+        int value = json_object_get_int(o);
+        if (value > 0) job->max_tokens = (uint32_t)value;
+    } else if (json_object_object_get_ex(req_obj, "max_tokens", &o)) {
+        int value = json_object_get_int(o);
+        if (value > 0) job->max_tokens = (uint32_t)value;
+    }
+    job->sampler = chonk_sampler_params_default();
+    if (srv->mock_engine) job->sampler.temp = 0.0f;
+    if (json_object_object_get_ex(req_obj, "temperature", &o)) job->sampler.temp = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "top_p", &o)) job->sampler.top_p = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "top_k", &o)) job->sampler.top_k = json_object_get_int(o);
+    if (json_object_object_get_ex(req_obj, "min_p", &o)) job->sampler.min_p = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "repeat_penalty", &o)) job->sampler.repeat_penalty = (float)json_object_get_double(o);
+    if (json_object_object_get_ex(req_obj, "seed", &o)) job->sampler.seed = (uint64_t)json_object_get_int64(o);
+
+    job->rc = (srv_req_ctx_t *)calloc(1, sizeof(*job->rc));
+    if (!job->rc) goto oom_req;
+    srv_req_ctx_t *rc = job->rc;
+    rc->srv = srv;
+    rc->conn_idx = idx;
+    rc->api = api;
+    rc->stream = stream;
+    rc->created_ts = (int64_t)time(NULL);
+    rc->grammar = grammar;
+    grammar = NULL;
+    if (rc->grammar) chonk_grammar_init_state(rc->grammar, &rc->gram_state);
+    rc->thinking_enabled = thinking_enabled;
+    rc->thinking_budget = thinking_budget;
+    uint64_t seq = ++srv->next_resp_seq;
+    snprintf(rc->resp_id, sizeof(rc->resp_id), "%s%llu",
+             api == API_OPENAI ? "chatcmpl-" : "msg_", (unsigned long long)seq);
+    chonk_chat_stream_init(&rc->chat, on_chat_event, rc);
+    rc->req_id = chonk_sched_reserve_id(srv->sched);
+
+    pthread_mutex_lock(&srv->io_mu);
+    srv_conn_t *c = &srv->conns[idx];
+    if (!c->active) {
+        pthread_mutex_unlock(&srv->io_mu);
+        srv_pending_vision_free(job, true);
+        json_object_put(req_obj);
+        return;
+    }
+    rc->conn_gen = c->gen;
+    c->req_id = rc->req_id;
+    c->req_ctx = rc;
+    c->sse_headers_pending = stream;
+    c->vision_pending = true;
+    c->is_sse = false;
+    c->last_write_sec = monotonic_sec();
+    pthread_mutex_unlock(&srv->io_mu);
+
+    pthread_mutex_lock(&srv->vision_mu);
+    if (srv->vision_tail) srv->vision_tail->next = job;
+    else srv->vision_head = job;
+    srv->vision_tail = job;
+    pthread_mutex_unlock(&srv->vision_mu);
+    srv_wake_engine(srv);
+    json_object_put(req_obj);
+    return;
+
+bad_req:
+    free(prompt);
+    if (grammar) chonk_grammar_free(grammar);
+    srv_pending_vision_free(job, true);
+    json_object_put(req_obj);
+    send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
+                   "invalid_request_error", "malformed request");
+    return;
+
+oom_req:
+    free(prompt);
+    if (grammar) chonk_grammar_free(grammar);
+    srv_pending_vision_free(job, true);
+    json_object_put(req_obj);
+    send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error",
+                   "out_of_memory", "out of memory");
+}
+
 static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
                              const char *hdrs, size_t hdr_len,
                              const char *body, size_t body_len) {
@@ -1445,15 +2686,25 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
         lane = CHONK_LANE_UTILITY;
     }
 
-    /* Extract and encode any multimodal images first (enforces URI policy!). */
-    encoded_img_t *imgs = NULL;
-    uint32_t n_imgs = 0;
+    /* Validate image policy on the I/O thread. Image requests are rendered
+     * with sentinels and queued; text-only requests retain the original path. */
+    srv_image_input_t *vision_inputs = NULL;
+    uint32_t n_vision_inputs = 0;
     char img_err[256] = {0};
-    if (extract_and_encode_images(srv, api, req_obj, &imgs, &n_imgs, img_err, sizeof(img_err)) != 0) {
+    if (srv_collect_image_inputs(srv, api, req_obj, &vision_inputs, &n_vision_inputs,
+                                 img_err, sizeof(img_err)) != 0) {
         json_object_put(req_obj);
-        send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error", "invalid_request_error", img_err);
+        send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
+                       "invalid_request_error", img_err);
         return;
     }
+    if (n_vision_inputs > 0) {
+        handle_inference_vision(srv, idx, api, lane, req_obj,
+                                vision_inputs, n_vision_inputs);
+        return;
+    }
+    encoded_img_t *imgs = NULL;
+    uint32_t n_imgs = 0;
 
     /* Render Tekken v15 prompt */
     char *prompt_str = NULL;
@@ -1805,6 +3056,7 @@ static void conn_close(chonk_server_t *srv, int idx) {
     c->req_id = 0;
     c->req_ctx = NULL;
     c->sse_headers_pending = false;
+    c->vision_pending = false;
     c->is_sse = false;
     c->want_write_ev = false;
     sbuf_free(&c->inbuf);
@@ -1951,6 +3203,7 @@ static void *engine_thread_main(void *arg) {
         pthread_mutex_lock(&srv->wake_mu);
         if (srv->engine_stop) {
             pthread_mutex_unlock(&srv->wake_mu);
+            srv_abort_pending_visions(srv);
             break;
         }
         bool woke_from_signal = srv->wake_signaled;
@@ -1973,6 +3226,11 @@ static void *engine_thread_main(void *arg) {
                 usleep(500u);
             }
         }
+
+        /* Vision encoding/unloading belongs to this sole engine thread. Drain
+         * queued image jobs even when text traffic keeps the scheduler busy. */
+        srv_process_pending_visions(srv);
+        srv_maybe_unload_vision(srv);
 
         int did = chonk_sched_step(srv->sched);
         if (did > 0) {
@@ -2062,6 +3320,132 @@ static uint64_t fnv1a_path_hash(const char *s) {
     return h;
 }
 
+/* Strict CLI unsigned parser: no signs, whitespace, empty values, trailing
+ * garbage, or overflow are accepted. */
+static bool parse_u64_arg(const char *arg, uint64_t min, uint64_t max, uint64_t *out) {
+    if (!arg || !arg[0] || arg[0] < '0' || arg[0] > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(arg, &end, 10);
+    if (errno == ERANGE || end == arg || !end || *end != '\0' ||
+        value < min || value > max) return false;
+    *out = (uint64_t)value;
+    return true;
+}
+
+static bool parse_u32_arg(const char *arg, uint32_t min, uint32_t max, uint32_t *out) {
+    uint64_t value = 0;
+    if (!parse_u64_arg(arg, min, max, &value)) return false;
+    *out = (uint32_t)value;
+    return true;
+}
+
+static uint64_t host_physical_ram(void) {
+    uint64_t mem = 0;
+    size_t sz = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &sz, NULL, 0) != 0) return 0;
+    return mem;
+}
+
+/* Return -1 when startup must be refused. The estimates are in MiB and are
+ * deliberately conservative; vision is lazy and is shown separately. */
+static int memory_plan_gate(size_t desk_mib, uint32_t n_main_slots,
+                            uint32_t utility_lane, uint32_t max_kv_slabs,
+                            bool has_mtp, bool has_vision, bool force) {
+    const uint64_t mib = 1024ULL * 1024ULL;
+    uint64_t host = host_physical_ram();
+    const uint64_t staff = 5222ULL;       /* ~5.1 GiB dense staff */
+    const uint64_t mtp = has_mtp ? 1946ULL : 0ULL; /* ~1.9 GiB */
+    const uint64_t scratch = 768ULL;      /* ~0.75 GiB */
+    const uint64_t vision = has_vision ? 3277ULL : 0ULL; /* ~3.2 GiB, lazy */
+
+    uint64_t context_tokens = (uint64_t)n_main_slots * 409600ULL +
+                              (utility_lane ? (uint64_t)utility_lane : 0ULL);
+    uint64_t needed_slabs = (context_tokens + 65535ULL) / 65536ULL;
+    if (needed_slabs > max_kv_slabs) needed_slabs = max_kv_slabs;
+    if (needed_slabs > CHONK_KV_DEFAULT_MAX_SLABS) needed_slabs = CHONK_KV_DEFAULT_MAX_SLABS;
+    uint64_t kv_peak = needed_slabs * 340ULL;
+    uint64_t static_mib = staff + (uint64_t)desk_mib + mtp + scratch;
+    uint64_t peak_mib = static_mib + kv_peak;
+    double host_gib = (double)host / (double)mib / 1024.0;
+    double static_gib = (double)static_mib / 1024.0;
+    double peak_gib = (double)peak_mib / 1024.0;
+    double idle_gib = host ? host_gib - peak_gib : 0.0;
+    double peak_pct = host ? 100.0 * (double)peak_mib * mib / (double)host : 0.0;
+    bool warn = host && peak_pct > 90.0;
+    bool refuse = host && (double)static_mib * mib > 0.95 * (double)host;
+    const char *status = refuse ? "REFUSED" : (warn ? "WARN" : "OK");
+
+    fprintf(stderr,
+            "[memplan] host RAM: %.1f GiB | static: staff=5.1G desk=%.1fG mtp=%.1fG scratch=0.8G (total %.1f GiB)\n",
+            host_gib, (double)desk_mib / 1024.0, (double)mtp / 1024.0, static_gib);
+    fprintf(stderr,
+            "[memplan] dynamic: kv_peak=%.1fG (%llu slabs) vision_lazy=%.1fG | peak_est=%.1f GiB (%.1f%% of RAM)\n",
+            (double)kv_peak / 1024.0, (unsigned long long)needed_slabs,
+            (double)vision / 1024.0, peak_gib, peak_pct);
+    fprintf(stderr,
+            "[memplan] idle_headroom=%.1f GiB | status=%s\n",
+            idle_gib, status);
+    if (warn) {
+        fprintf(stderr, "[memplan] WARNING: estimated peak uses %.1f%% of host RAM\n", peak_pct);
+    }
+    if (refuse) {
+        fprintf(stderr,
+                "[memplan] WARNING: static footprint exceeds 95%% of host RAM; refusing startup (use --desk-mib or --force)\n");
+        if (!force) return -1;
+        fprintf(stderr, "[memplan] continuing because --force was specified\n");
+    }
+    return 0;
+}
+
+static int open_listen_socket(chonk_server_t *srv) {
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)srv->port);
+    const char *host = srv->host;
+    if (strcasecmp(host, "localhost") == 0) host = "127.0.0.1";
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        fprintf(stderr, "chonky-server: invalid host '%s' (expected IPv4 address or localhost)\n", srv->host);
+        return -1;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) { perror("socket"); return -1; }
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0) {
+        perror("setsockopt(SO_REUSEADDR)");
+        close(fd);
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        perror("fcntl(O_NONBLOCK)");
+        close(fd);
+        return -1;
+    }
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("bind");
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 64) != 0) {
+        perror("listen");
+        close(fd);
+        return -1;
+    }
+    srv->listen_fd = fd;
+    return 0;
+}
+
+static int startup_listen_error(chonk_server_t *srv) {
+    if (srv->listen_fd >= 0) {
+        close(srv->listen_fd);
+        srv->listen_fd = -1;
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
@@ -2086,7 +3470,8 @@ static void usage(const char *prog) {
             "  --allow-remote-urls   Allow http(s):// image URLs (default: data:base64 only)\n"
             "  --max-body-mib <N>    Pre-parse HTTP body cap MiB (default: 32)\n"
             "  --mock-engine         Lightweight deterministic mock backend (Tier-1 tests)\n"
-            "  --mock-delay-ms <N>   Per-step mock delay ms\n",
+            "  --mock-delay-ms <N>   Per-step mock delay ms\n"
+            "  --force               Bypass the startup RAM refusal\n",
             prog);
 }
 
@@ -2112,33 +3497,59 @@ int main(int argc, char **argv) {
     bool        enable_utility = true;
     bool        enable_mtp = true;
     bool        allow_remote_urls = false;
+    bool        force = false;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
-        else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
-        else if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
-        else if (strcmp(argv[i], "--mirror") == 0 && i + 1 < argc) mirror_path = argv[++i];
-        else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) snprintf(srv.host, sizeof(srv.host), "%s", argv[++i]);
-        else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) srv.port = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) snprintf(srv.model_id, sizeof(srv.model_id), "%s", argv[++i]);
-        else if (strcmp(argv[i], "--shelf-dir") == 0 && i + 1 < argc) shelf_dir = argv[++i];
-        else if (strcmp(argv[i], "--shelf-gb") == 0 && i + 1 < argc) shelf_gb = (uint64_t)strtoull(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--no-shelf") == 0) no_shelf = true;
-        else if (strcmp(argv[i], "--desk-mib") == 0 && i + 1 < argc) desk_mib = (size_t)strtoull(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--utility-lane") == 0) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "--model") == 0 && i + 1 < argc) model_path = argv[++i];
+        else if (strcmp(arg, "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
+        else if (strcmp(arg, "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
+        else if (strcmp(arg, "--mirror") == 0 && i + 1 < argc) mirror_path = argv[++i];
+        else if (strcmp(arg, "--host") == 0 && i + 1 < argc) {
+            const char *host = argv[++i];
+            if (strlen(host) >= sizeof(srv.host)) {
+                fprintf(stderr, "chonky-server: host is too long\n");
+                return 2;
+            }
+            snprintf(srv.host, sizeof(srv.host), "%s", host);
+        }
+        else if (strcmp(arg, "--port") == 0 && i + 1 < argc) {
+            uint32_t value;
+            if (!parse_u32_arg(argv[++i], 1, 65535, &value)) {
+                fprintf(stderr, "chonky-server: invalid --port value '%s' (expected 1..65535)\n", argv[i]);
+                return 2;
+            }
+            srv.port = (int)value;
+        }
+        else if (strcmp(arg, "--model-id") == 0 && i + 1 < argc) snprintf(srv.model_id, sizeof(srv.model_id), "%s", argv[++i]);
+        else if (strcmp(arg, "--shelf-dir") == 0 && i + 1 < argc) shelf_dir = argv[++i];
+        else if (strcmp(arg, "--shelf-gb") == 0 && i + 1 < argc) {
+            if (!parse_u64_arg(argv[++i], 0, 1024, &shelf_gb)) {
+                fprintf(stderr, "chonky-server: invalid --shelf-gb value '%s' (expected 0..1024)\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strcmp(arg, "--no-shelf") == 0) no_shelf = true;
+        else if (strcmp(arg, "--desk-mib") == 0 && i + 1 < argc) {
+            uint64_t value;
+            if (!parse_u64_arg(argv[++i], 0, 1048576, &value)) {
+                fprintf(stderr, "chonky-server: invalid --desk-mib value '%s' (expected 0..1048576)\n", argv[i]);
+                return 2;
+            }
+            desk_mib = (size_t)value;
+        }
+        else if (strcmp(arg, "--utility-lane") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "chonky-server: --utility-lane requires a non-negative integer\n");
                 return 2;
             }
-            const char *arg = argv[++i];
-            char *endptr = NULL;
-            errno = 0;
-            unsigned long long parsed = strtoull(arg, &endptr, 10);
-            if (arg[0] == '-' || endptr == arg || *endptr != '\0' ||
-                errno == ERANGE || parsed > UINT32_MAX) {
-                fprintf(stderr, "chonky-server: invalid --utility-lane value '%s'\n", arg);
+            const char *value_arg = argv[++i];
+            uint64_t parsed;
+            if (!parse_u64_arg(value_arg, 0, UINT32_MAX, &parsed)) {
+                fprintf(stderr, "chonky-server: invalid --utility-lane value '%s'\n", value_arg);
                 return 2;
             }
+            /* Preserve the existing clamp behavior for oversized contexts. */
             if (parsed > 409600ULL) {
                 fprintf(stderr, "chonky-server: warning: --utility-lane clamped to 409600\n");
                 parsed = 409600ULL;
@@ -2147,19 +3558,46 @@ int main(int argc, char **argv) {
             enable_utility = (parsed > 0ULL);
             if (!enable_utility) utility_max_ctx = 0u;
         }
-        else if (strcmp(argv[i], "--no-utility-lane") == 0) enable_utility = false;
-        else if (strcmp(argv[i], "--no-mtp") == 0) enable_mtp = false;
-        else if (strcmp(argv[i], "--allow-remote-urls") == 0) allow_remote_urls = true;
-        else if (strcmp(argv[i], "--max-body-mib") == 0 && i + 1 < argc) srv.max_body_bytes = (size_t)strtoull(argv[++i], NULL, 10) * 1024u * 1024u;
-        else if (strcmp(argv[i], "--mock-engine") == 0) srv.mock_engine = true;
-        else if (strcmp(argv[i], "--mock-delay-ms") == 0 && i + 1 < argc) srv.mock_delay_ms = (uint32_t)atoi(argv[++i]);
-        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) { usage(argv[0]); return 0; }
-        else { fprintf(stderr, "chonky-server: unknown arg '%s'\n", argv[i]); usage(argv[0]); return 2; }
+        else if (strcmp(arg, "--no-utility-lane") == 0) enable_utility = false;
+        else if (strcmp(arg, "--no-mtp") == 0) enable_mtp = false;
+        else if (strcmp(arg, "--allow-remote-urls") == 0) allow_remote_urls = true;
+        else if (strcmp(arg, "--max-body-mib") == 0 && i + 1 < argc) {
+            uint32_t value;
+            if (!parse_u32_arg(argv[++i], 1, 1024, &value)) {
+                fprintf(stderr, "chonky-server: invalid --max-body-mib value '%s' (expected 1..1024)\n", argv[i]);
+                return 2;
+            }
+            srv.max_body_bytes = (size_t)value * 1024u * 1024u;
+        }
+        else if (strcmp(arg, "--mock-engine") == 0) srv.mock_engine = true;
+        else if (strcmp(arg, "--mock-delay-ms") == 0 && i + 1 < argc) {
+            if (!parse_u32_arg(argv[++i], 0, 60000, &srv.mock_delay_ms)) {
+                fprintf(stderr, "chonky-server: invalid --mock-delay-ms value '%s' (expected 0..60000)\n", argv[i]);
+                return 2;
+            }
+        }
+        else if (strcmp(arg, "--force") == 0) force = true;
+        else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) { usage(argv[0]); return 0; }
+        else { fprintf(stderr, "chonky-server: unknown arg '%s'\n", arg); usage(argv[0]); return 2; }
     }
 
     if (!srv.mock_engine && !model_path) {
         fprintf(stderr, "chonky-server: --model is required (or pass --mock-engine)\n");
         return 2;
+    }
+
+    /* Fail host/bind/listen errors before opening shelves or loading weights. */
+    if (open_listen_socket(&srv) != 0) return 1;
+    size_t resolved_desk_mib = desk_mib ? desk_mib : auto_desk_mib();
+    if (!srv.mock_engine &&
+        memory_plan_gate(resolved_desk_mib, 5u,
+                         enable_utility ? utility_max_ctx : 0u,
+                         CHONK_KV_DEFAULT_MAX_SLABS,
+                         enable_mtp && mtp_path != NULL, mmproj_path != NULL,
+                         force) != 0) {
+        close(srv.listen_fd);
+        srv.listen_fd = -1;
+        return 1;
     }
 
     signal(SIGPIPE, SIG_IGN);
@@ -2173,6 +3611,7 @@ int main(int argc, char **argv) {
     pthread_mutex_init(&srv.wake_mu, NULL);
     pthread_cond_init(&srv.wake_cv, NULL);
     pthread_mutex_init(&srv.io_mu, NULL);
+    pthread_mutex_init(&srv.vision_mu, NULL);
 
     /* Open L2 external-SSD cold session shelf if configured */
     if (!no_shelf && shelf_dir && shelf_dir[0]) {
@@ -2245,7 +3684,7 @@ int main(int argc, char **argv) {
         srv.sched = chonk_sched_create_with_backend(&be, &scfg);
     } else {
         srv.tok = chonk_tok_load_gguf(model_path);
-        if (!srv.tok) { fprintf(stderr, "chonky-server: tokenizer load failed\n"); return 1; }
+        if (!srv.tok) { fprintf(stderr, "chonky-server: tokenizer load failed\n"); return startup_listen_error(&srv); }
         chonk_model_cfg_t mcfg = {
             .model_path       = model_path,
             .mirror_path      = mirror_path,
@@ -2253,12 +3692,12 @@ int main(int argc, char **argv) {
             .n_slots          = n_slots,
             .max_seq_len      = 409600u,
             .max_batch_tokens = 2048u,
-            .desk_mib         = (uint32_t)(desk_mib ? desk_mib : auto_desk_mib()),
+            .desk_mib         = (uint32_t)resolved_desk_mib,
             .io_workers       = 8u,
             .verbose          = true,
         };
         srv.model = chonk_model_load(&mcfg);
-        if (!srv.model) { fprintf(stderr, "chonky-server: model load failed\n"); return 1; }
+        if (!srv.model) { fprintf(stderr, "chonky-server: model load failed\n"); return startup_listen_error(&srv); }
         srv.vocab_size = chonk_model_hparams(srv.model)->vocab_size;
         srv.eos_id = chonk_tok_eos_id(srv.tok);
         srv.sched = chonk_sched_create(srv.model, srv.eos_id, &scfg);
@@ -2266,51 +3705,27 @@ int main(int argc, char **argv) {
 
     if (!srv.sched || !build_piece_table(&srv)) {
         fprintf(stderr, "chonky-server: scheduler/piece-table init failed\n");
-        return 1;
+        return startup_listen_error(&srv);
     }
     srv.think_close_id = find_special_token_id(srv.tok, CHONK_TOK_THINK_CLOSE);
     srv.img_tok_id     = find_special_token_id(srv.tok, CHONK_TOK_IMG);
     srv.img_end_id     = find_special_token_id(srv.tok, CHONK_TOK_IMG_END);
 
-    /* Bind & listen TCP socket */
-    srv.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv.listen_fd < 0) { perror("socket"); return 1; }
-    int one = 1;
-    setsockopt(srv.listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    fcntl(srv.listen_fd, F_SETFL, O_NONBLOCK);
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)srv.port);
-    if (inet_pton(AF_INET, srv.host, &addr.sin_addr) != 1) {
-        fprintf(stderr, "chonky-server: invalid host '%s'\n", srv.host);
-        return 2;
-    }
-    if (bind(srv.listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        perror("bind");
-        return 1;
-    }
-    if (listen(srv.listen_fd, 64) != 0) {
-        perror("listen");
-        return 1;
-    }
-
     /* Set up kqueue: listen fd, user wakeup, 1s keepalive timer, SIGTERM/SIGINT */
     srv.kq = kqueue();
-    if (srv.kq < 0) { perror("kqueue"); return 1; }
+    if (srv.kq < 0) { perror("kqueue"); return startup_listen_error(&srv); }
     struct kevent init_evs[5];
     EV_SET(&init_evs[0], (uintptr_t)srv.listen_fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
     EV_SET(&init_evs[1], SRV_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_ENABLE | EV_CLEAR, 0, 0, NULL);
     EV_SET(&init_evs[2], SRV_TIMER_IDENT, EVFILT_TIMER, EV_ADD | EV_ENABLE, 0, 1000, NULL);
     EV_SET(&init_evs[3], SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, 0, 0, NULL);
     EV_SET(&init_evs[4], SIGINT,  EVFILT_SIGNAL, EV_ADD | EV_ENABLE, 0, 0, NULL);
-    if (kevent(srv.kq, init_evs, 5, NULL, 0, NULL) < 0) { perror("kevent init"); return 1; }
+    if (kevent(srv.kq, init_evs, 5, NULL, 0, NULL) < 0) { perror("kevent init"); return startup_listen_error(&srv); }
 
     /* Start engine thread */
     if (pthread_create(&srv.engine_tid, NULL, engine_thread_main, &srv) != 0) {
         perror("pthread_create");
-        return 1;
+        return startup_listen_error(&srv);
     }
     srv.engine_started = true;
 
@@ -2343,12 +3758,6 @@ int main(int argc, char **argv) {
             }
             if (e->filter == EVFILT_TIMER) {
                 uint64_t now = monotonic_sec();
-                if (srv.vision && chonk_vision_is_loaded(srv.vision) &&
-                    (now >= srv.vision_last_used_sec + SRV_VISION_IDLE_UNLOAD_SEC)) {
-                    chonk_vision_unload(srv.vision);
-                    fprintf(stderr, "chonky-server: unloaded idle vision encoder (freed GPU RAM)\n");
-                    fflush(stderr);
-                }
                 for (int c = 0; c < SRV_MAX_CONNS; c++) {
                     uint64_t cancel_id = 0u;
                     pthread_mutex_lock(&srv.io_mu);
@@ -2356,6 +3765,7 @@ int main(int argc, char **argv) {
                     /* Flush deferred SSE headers + keepalive after 2s of prefill/queueing
                      * so SDK clients never hit headersTimeout, then keepalive every 15s. */
                     bool ka_pending = cn->active && cn->sse_headers_pending &&
+                                      !cn->vision_pending &&
                                       (now >= cn->last_write_sec + 2u);
                     bool ka_sse     = cn->active && cn->is_sse &&
                                       (now >= cn->last_write_sec + SRV_KEEPALIVE_SEC);
@@ -2436,6 +3846,7 @@ int main(int argc, char **argv) {
         pthread_mutex_unlock(&srv.wake_mu);
         pthread_join(srv.engine_tid, NULL);
     }
+    srv_abort_pending_visions(&srv);
     if (srv.shelf && srv.sched) {
         uint32_t flushed = chonk_sched_flush_shelf(srv.sched);
         fprintf(stderr, "chonky-server: SIGTERM shelf flush saved %u session(s)\n", flushed);
@@ -2464,5 +3875,6 @@ int main(int argc, char **argv) {
     pthread_mutex_destroy(&srv.wake_mu);
     pthread_cond_destroy(&srv.wake_cv);
     pthread_mutex_destroy(&srv.io_mu);
+    pthread_mutex_destroy(&srv.vision_mu);
     return 0;
 }

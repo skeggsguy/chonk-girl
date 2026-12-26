@@ -125,6 +125,44 @@ static void flip_last_byte(const char *path) {
 #define TEST_RECR_BYTES 257u
 #define TEST_KV_BYTES   1031u
 #define TEST_MTP_BYTES  517u
+#define STREAM_KV_BYTES (9u * 1024u * 1024u + 123u)
+
+typedef struct {
+    const uint8_t *data;
+    uint64_t bytes;
+} stream_mem_read_t;
+
+typedef struct {
+    uint8_t *data;
+    uint64_t bytes;
+    int fail;
+} stream_mem_write_t;
+
+static int stream_mem_read(void *opaque, uint64_t off, void *dst, size_t len) {
+    stream_mem_read_t *c = opaque;
+    if (off > c->bytes || (uint64_t)len > c->bytes - off)
+        return -1;
+    memcpy(dst, c->data + off, len);
+    return 0;
+}
+
+static int stream_mem_write(void *opaque, uint64_t off, const void *src, size_t len) {
+    stream_mem_write_t *c = opaque;
+    if (c->fail || off > c->bytes || (uint64_t)len > c->bytes - off)
+        return -1;
+    memcpy(c->data + off, src, len);
+    return 0;
+}
+
+static uint64_t checkpoint_crc(const char *path) {
+    uint64_t crc = 0;
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(lseek(fd, 48, SEEK_SET) == 48);
+    CHECK(read(fd, &crc, sizeof crc) == (ssize_t)sizeof crc);
+    CHECK(close(fd) == 0);
+    return crc;
+}
 
 typedef struct {
     chonk_shelf *s;
@@ -387,6 +425,103 @@ int main(void) {
         chonk_shelf_close(s);
     }
 
-    printf("test_shelf: all 9 scenarios passed\n");
+    /* 10. Streaming put/get, legacy interoperability, CRC equivalence, and
+     * corruption/callback-error behavior across multiple 8 MiB chunks. */
+    {
+        const char *dir = fresh_dir();
+        chonk_shelf *s = chonk_shelf_open(dir, 32u * 1024u * 1024u, MODEL_SHA, KV);
+        CHECK(s != NULL);
+        static uint8_t r[257], sk[1031], sm[517], lk[STREAM_KV_BYTES];
+        static uint8_t ro[257], ko[1031], mo[517], lko[STREAM_KV_BYTES];
+        static uint8_t lko_stream[STREAM_KV_BYTES];
+        const int32_t tok_small[3] = { 101, 102, 103 };
+        const int32_t tok_large[3] = { 111, 112, 113 };
+        const int32_t tok_cross[3] = { 121, 122, 123 };
+        fill(r, sizeof r, 21); fill(sk, sizeof sk, 22); fill(sm, sizeof sm, 23);
+        fill(lk, sizeof lk, 24);
+        stream_mem_read_t skr = { sk, sizeof sk }, smr = { sm, sizeof sm };
+        stream_mem_read_t lkr = { lk, sizeof lk };
+        CHECK(chonk_shelf_put_stream(s, tok_small, 3, r, sizeof r,
+                                     sizeof sk, stream_mem_read, &skr,
+                                     sizeof sm, stream_mem_read, &smr) == CHONK_SHELF_OK);
+        char small_path[4096], large_path[4096];
+        CHECK(find_checkpoint(dir, NULL, small_path, sizeof small_path));
+        CHECK(chonk_shelf_put_stream(s, tok_large, 3, r, sizeof r,
+                                     sizeof lk, stream_mem_read, &lkr,
+                                     sizeof sm, stream_mem_read, &smr) == CHONK_SHELF_OK);
+        CHECK(find_checkpoint(dir, small_path, large_path, sizeof large_path));
+
+        CHECK(chonk_shelf_get(s, tok_small, 3, ro, sizeof ro, ko, sizeof ko,
+                              mo, sizeof mo, &nm) == CHONK_SHELF_OK);
+        CHECK(nm == 3 && !memcmp(ro, r, sizeof r) && !memcmp(ko, sk, sizeof sk) &&
+              !memcmp(mo, sm, sizeof sm));
+        stream_mem_write_t ko_out = { ko, sizeof ko, 0 }, mo_out = { mo, sizeof mo, 0 };
+        CHECK(chonk_shelf_get_stream(s, tok_small, 3, ro, sizeof ro,
+                                     sizeof ko, stream_mem_write, &ko_out,
+                                     sizeof mo, stream_mem_write, &mo_out, &nm) == CHONK_SHELF_OK);
+        CHECK(nm == 3 && !memcmp(ko, sk, sizeof sk) && !memcmp(mo, sm, sizeof sm));
+
+        CHECK(chonk_shelf_get(s, tok_large, 3, ro, sizeof ro, lko, sizeof lko,
+                              mo, sizeof mo, &nm) == CHONK_SHELF_OK);
+        CHECK(nm == 3 && !memcmp(lko, lk, sizeof lk) && !memcmp(mo, sm, sizeof sm));
+        stream_mem_write_t lko_out = { lko_stream, sizeof lko_stream, 0 };
+        mo_out.data = mo; mo_out.bytes = sizeof mo; mo_out.fail = 0;
+        CHECK(chonk_shelf_get_stream(s, tok_large, 3, ro, sizeof ro,
+                                     sizeof lko_stream, stream_mem_write, &lko_out,
+                                     sizeof mo, stream_mem_write, &mo_out, &nm) == CHONK_SHELF_OK);
+        CHECK(nm == 3 && !memcmp(lko_stream, lk, sizeof lk) && !memcmp(mo, sm, sizeof sm));
+
+        uint64_t stream_crc = checkpoint_crc(large_path);
+        CHECK(chonk_shelf_put(s, tok_large, 3, r, sizeof r,
+                              lk, sizeof lk, sm, sizeof sm) == CHONK_SHELF_OK);
+        CHECK(checkpoint_crc(large_path) == stream_crc);
+        lko_out.data = lko_stream; lko_out.bytes = sizeof lko_stream; lko_out.fail = 0;
+        mo_out.data = mo; mo_out.bytes = sizeof mo; mo_out.fail = 0;
+        CHECK(chonk_shelf_get_stream(s, tok_large, 3, ro, sizeof ro,
+                                     sizeof lko_stream, stream_mem_write, &lko_out,
+                                     sizeof mo, stream_mem_write, &mo_out, &nm) == CHONK_SHELF_OK);
+        CHECK(!memcmp(lko_stream, lk, sizeof lk) && !memcmp(mo, sm, sizeof sm));
+
+        CHECK(chonk_shelf_put(s, tok_cross, 3, r, sizeof r,
+                              sk, sizeof sk, sm, sizeof sm) == CHONK_SHELF_OK);
+        ko_out.data = ko; ko_out.bytes = sizeof ko; ko_out.fail = 0;
+        mo_out.data = mo; mo_out.bytes = sizeof mo; mo_out.fail = 0;
+        CHECK(chonk_shelf_get_stream(s, tok_cross, 3, ro, sizeof ro,
+                                     sizeof ko, stream_mem_write, &ko_out,
+                                     sizeof mo, stream_mem_write, &mo_out, &nm) == CHONK_SHELF_OK);
+        CHECK(!memcmp(ko, sk, sizeof sk) && !memcmp(mo, sm, sizeof sm));
+        chonk_shelf_close(s);
+    }
+    {
+        const char *dir = fresh_dir();
+        chonk_shelf *s = chonk_shelf_open(dir, MAX_BYTES, MODEL_SHA, KV);
+        CHECK(s != NULL);
+        static uint8_t r[257], k[1031], m[517], ro[257], ko[1031], mo[517];
+        const int32_t tok[2] = { 131, 132 };
+        fill(r, sizeof r, 25); fill(k, sizeof k, 26); fill(m, sizeof m, 27);
+        stream_mem_read_t kr = { k, sizeof k }, mr = { m, sizeof m };
+        CHECK(chonk_shelf_put_stream(s, tok, 2, r, sizeof r,
+                                     sizeof k, stream_mem_read, &kr,
+                                     sizeof m, stream_mem_read, &mr) == CHONK_SHELF_OK);
+        char path[4096];
+        CHECK(find_checkpoint(dir, NULL, path, sizeof path));
+        stream_mem_write_t bad_out = { ko, sizeof ko, 1 }, good_out = { ko, sizeof ko, 0 };
+        stream_mem_write_t bad_mtp = { mo, sizeof mo, 1 }, good_mtp = { mo, sizeof mo, 0 };
+        CHECK(chonk_shelf_get_stream(s, tok, 2, ro, sizeof ro,
+                                     sizeof ko, stream_mem_write, &bad_out,
+                                     sizeof mo, stream_mem_write, &bad_mtp, &nm) == CHONK_SHELF_EIO);
+        CHECK(chonk_shelf_stats(s, &st) == CHONK_SHELF_OK);
+        CHECK(st.entry_count == 1 && st.corrupt_purged == 0);
+        flip_last_byte(path);
+        CHECK(chonk_shelf_get_stream(s, tok, 2, ro, sizeof ro,
+                                     sizeof ko, stream_mem_write, &good_out,
+                                     sizeof mo, stream_mem_write, &good_mtp, &nm) == CHONK_SHELF_MISS);
+        CHECK(chonk_shelf_stats(s, &st) == CHONK_SHELF_OK);
+        CHECK(st.entry_count == 0 && st.corrupt_purged == 1);
+        CHECK(count_sfx(dir, ".chks") == 0);
+        chonk_shelf_close(s);
+    }
+
+    printf("test_shelf: all 10 scenarios passed\n");
     return 0;
 }

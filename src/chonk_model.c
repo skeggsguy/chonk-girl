@@ -5050,81 +5050,45 @@ int chonk_model_export_mtp_kv_pages(const chonk_model_t *m,
     return 0;
 }
 
-int chonk_model_slot_import_mtp_ckpt(chonk_model_t *m, uint32_t slot,
-                                     uint32_t n_pages, const void *kv_buf,
-                                     const float *pending_h) {
-    if (!m || !m->mtp.enabled || slot >= m->n_slots || n_pages > m->kv_max_pages ||
-        !pending_h || (n_pages > 0 && !kv_buf)) {
+int chonk_model_slot_alloc_kv(chonk_model_t *m, uint32_t slot, uint32_t n_pages) {
+    if (!m || slot >= m->n_slots || n_pages > m->kv_max_pages ||
+        !m->kv_pool || !m->kv_page_table_buf)
         return -1;
-    }
-    /* Release any prior Layer-40 MTP pages on this slot first. */
-    if (m->mtp.kv_pages_alloc[slot] > 0) {
-        const uint32_t *old = (const uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
-                              (size_t)slot * m->kv_max_pages;
-        for (uint32_t p = 0; p < m->mtp.kv_pages_alloc[slot]; p++) {
-            chonk_kv_pool_release(m->mtp.kv_pool, old[p]);
-        }
-        m->mtp.kv_pages_alloc[slot] = 0;
-    }
-    if (n_pages > 0) {
-        uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
-                         (size_t)slot * m->kv_max_pages;
-        if (chonk_kv_pool_alloc_pages(m->mtp.kv_pool, n_pages, ptab) != CHONK_KV_OK) {
-            return -1;
-        }
-        m->mtp.kv_pages_alloc[slot] = n_pages;
-
-        const size_t k_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_k_row_bytes;
-        const size_t v_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_v_row_bytes;
-        const size_t idx_pg = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_idx_row_bytes;
-        const uint8_t *src = (const uint8_t *)kv_buf;
-
-        for (uint32_t p = 0; p < n_pages; p++) {
-            uint32_t ppage = ptab[p];
-            uint32_t slab  = ppage >> 10;
-            uint32_t local = ppage & 1023u;
-            if (slab >= CHONK_KV_MAX_SLABS || !m->mtp.kv_slabs[slab]) {
-                for (uint32_t q = 0; q < n_pages; q++) {
-                    chonk_kv_pool_release(m->mtp.kv_pool, ptab[q]);
-                }
-                m->mtp.kv_pages_alloc[slot] = 0;
-                return -1;
-            }
-            uint8_t *lbase = (uint8_t *)chonk_buf_ptr(m->mtp.kv_slabs[slab]);
-            memcpy(lbase + (size_t)local * k_pg, src, k_pg);
-            src += k_pg;
-            memcpy(lbase + (size_t)m->kv_k_bytes_per_layer + (size_t)local * v_pg, src, v_pg);
-            src += v_pg;
-            memcpy(lbase + (size_t)(m->kv_k_bytes_per_layer + m->kv_v_bytes_per_layer) +
-                   (size_t)local * idx_pg, src, idx_pg);
-            src += idx_pg;
-        }
-    }
-    memcpy(m->mtp.pending_h + (size_t)slot * m->hp.n_embd, pending_h,
-           (size_t)m->hp.n_embd * sizeof(float));
+    chonk_model_slot_reset(m, slot);
+    if (n_pages == 0)
+        return 0;
+    uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->kv_page_table_buf) +
+                     (size_t)slot * m->kv_max_pages;
+    if (chonk_kv_pool_alloc_pages(m->kv_pool, n_pages, ptab) != CHONK_KV_OK)
+        return -1;
+    m->slot_pages_alloc[slot] = n_pages;
+    m->slot_seq_pos[slot] = n_pages * CHONK_KV_PAGE_TOKENS;
     return 0;
 }
 
-int chonk_model_slot_import_kv(chonk_model_t *m, uint32_t slot,
-                               uint32_t n_pages, const void *kv_buf) {
-    if (!m || slot >= m->n_slots || n_pages > m->kv_max_pages ||
-        (n_pages > 0 && !kv_buf)) return -1;
-    chonk_model_slot_reset(m, slot);
-    if (n_pages == 0) return 0;
-
-    uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->kv_page_table_buf) +
-                     (size_t)slot * m->kv_max_pages;
-    if (chonk_kv_pool_alloc_pages(m->kv_pool, n_pages, ptab) != CHONK_KV_OK) {
+int chonk_model_slot_write_kv_pages(chonk_model_t *m, uint32_t slot,
+                                    uint32_t start_page, uint32_t n_pages,
+                                    const void *kv_buf) {
+    if (!m || slot >= m->n_slots || start_page > m->slot_pages_alloc[slot] ||
+        n_pages > m->slot_pages_alloc[slot] - start_page ||
+        (n_pages > 0 && !kv_buf))
         return -1;
-    }
-    m->slot_pages_alloc[slot] = n_pages;
-
+    if (n_pages == 0)
+        return 0;
+    const size_t page_bytes = (size_t)CHONK_KV_PAGE_TOKENS *
+                              (size_t)(m->kv_k_row_bytes + m->kv_v_row_bytes +
+                                       m->kv_idx_row_bytes) * m->n_mqa_layers;
+    if (page_bytes == 0)
+        return -1;
     const size_t k_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_k_row_bytes;
     const size_t v_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_v_row_bytes;
     const size_t idx_pg = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_idx_row_bytes;
-    const uint8_t *src = (const uint8_t *)kv_buf;
+    uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->kv_page_table_buf) +
+                     (size_t)slot * m->kv_max_pages;
 
-    for (uint32_t p = 0; p < n_pages; p++) {
+    for (uint32_t p = start_page; p < start_page + n_pages; p++) {
+        const uint8_t *src = (const uint8_t *)kv_buf +
+                             (size_t)(p - start_page) * page_bytes;
         uint32_t ppage = ptab[p];
         uint32_t slab  = ppage >> 10;
         uint32_t local = ppage & 1023u;
@@ -5144,8 +5108,105 @@ int chonk_model_slot_import_kv(chonk_model_t *m, uint32_t slot,
             src += idx_pg;
         }
     }
-    m->slot_seq_pos[slot] = n_pages * CHONK_KV_PAGE_TOKENS;
     return 0;
+}
+
+int chonk_model_slot_alloc_mtp_kv(chonk_model_t *m, uint32_t slot, uint32_t n_pages) {
+    if (!m || !m->mtp.enabled || slot >= m->n_slots || n_pages > m->kv_max_pages ||
+        !m->mtp.kv_pool || !m->mtp.kv_page_table_buf)
+        return -1;
+    if (m->mtp.kv_pages_alloc[slot] > 0) {
+        const uint32_t *old = (const uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
+                              (size_t)slot * m->kv_max_pages;
+        for (uint32_t p = 0; p < m->mtp.kv_pages_alloc[slot]; p++)
+            chonk_kv_pool_release(m->mtp.kv_pool, old[p]);
+        m->mtp.kv_pages_alloc[slot] = 0;
+    }
+    if (n_pages == 0)
+        return 0;
+    uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
+                     (size_t)slot * m->kv_max_pages;
+    if (chonk_kv_pool_alloc_pages(m->mtp.kv_pool, n_pages, ptab) != CHONK_KV_OK)
+        return -1;
+    m->mtp.kv_pages_alloc[slot] = n_pages;
+    return 0;
+}
+
+int chonk_model_slot_write_mtp_kv_pages(chonk_model_t *m, uint32_t slot,
+                                        uint32_t start_page, uint32_t n_pages,
+                                        const void *kv_buf) {
+    if (!m || !m->mtp.enabled || slot >= m->n_slots ||
+        start_page > m->mtp.kv_pages_alloc[slot] ||
+        n_pages > m->mtp.kv_pages_alloc[slot] - start_page ||
+        (n_pages > 0 && !kv_buf))
+        return -1;
+    if (n_pages == 0)
+        return 0;
+    const size_t page_bytes = (size_t)CHONK_KV_PAGE_TOKENS *
+                              (size_t)(m->kv_k_row_bytes + m->kv_v_row_bytes +
+                                       m->kv_idx_row_bytes);
+    if (page_bytes == 0)
+        return -1;
+    const size_t k_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_k_row_bytes;
+    const size_t v_pg   = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_v_row_bytes;
+    const size_t idx_pg = (size_t)CHONK_KV_PAGE_TOKENS * (size_t)m->kv_idx_row_bytes;
+    uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
+                     (size_t)slot * m->kv_max_pages;
+
+    for (uint32_t p = start_page; p < start_page + n_pages; p++) {
+        const uint8_t *src = (const uint8_t *)kv_buf +
+                             (size_t)(p - start_page) * page_bytes;
+        uint32_t ppage = ptab[p];
+        uint32_t slab  = ppage >> 10;
+        uint32_t local = ppage & 1023u;
+        if (slab >= CHONK_KV_MAX_SLABS || !m->mtp.kv_slabs[slab]) {
+            for (uint32_t q = 0; q < m->mtp.kv_pages_alloc[slot]; q++)
+                chonk_kv_pool_release(m->mtp.kv_pool, ptab[q]);
+            m->mtp.kv_pages_alloc[slot] = 0;
+            return -1;
+        }
+        uint8_t *lbase = (uint8_t *)chonk_buf_ptr(m->mtp.kv_slabs[slab]);
+        memcpy(lbase + (size_t)local * k_pg, src, k_pg);
+        src += k_pg;
+        memcpy(lbase + (size_t)m->kv_k_bytes_per_layer + (size_t)local * v_pg, src, v_pg);
+        src += v_pg;
+        memcpy(lbase + (size_t)(m->kv_k_bytes_per_layer + m->kv_v_bytes_per_layer) +
+               (size_t)local * idx_pg, src, idx_pg);
+        src += idx_pg;
+    }
+    return 0;
+}
+
+int chonk_model_slot_set_mtp_pending_h(chonk_model_t *m, uint32_t slot,
+                                       const float *pending_h) {
+    if (!m || !m->mtp.enabled || slot >= m->n_slots || !pending_h || !m->mtp.pending_h)
+        return -1;
+    memcpy(m->mtp.pending_h + (size_t)slot * m->hp.n_embd, pending_h,
+           (size_t)m->hp.n_embd * sizeof(float));
+    return 0;
+}
+
+int chonk_model_slot_import_mtp_ckpt(chonk_model_t *m, uint32_t slot,
+                                     uint32_t n_pages, const void *kv_buf,
+                                     const float *pending_h) {
+    if (!m || !m->mtp.enabled || slot >= m->n_slots || n_pages > m->kv_max_pages ||
+        !pending_h || (n_pages > 0 && !kv_buf))
+        return -1;
+    if (chonk_model_slot_alloc_mtp_kv(m, slot, n_pages) != 0)
+        return -1;
+    if (chonk_model_slot_write_mtp_kv_pages(m, slot, 0, n_pages, kv_buf) != 0)
+        return -1;
+    return chonk_model_slot_set_mtp_pending_h(m, slot, pending_h);
+}
+
+int chonk_model_slot_import_kv(chonk_model_t *m, uint32_t slot,
+                               uint32_t n_pages, const void *kv_buf) {
+    if (!m || slot >= m->n_slots || n_pages > m->kv_max_pages ||
+        (n_pages > 0 && !kv_buf))
+        return -1;
+    if (chonk_model_slot_alloc_kv(m, slot, n_pages) != 0)
+        return -1;
+    return chonk_model_slot_write_kv_pages(m, slot, 0, n_pages, kv_buf);
 }
 
 const chonk_hparams_t *chonk_model_hparams(const chonk_model_t *m) {
