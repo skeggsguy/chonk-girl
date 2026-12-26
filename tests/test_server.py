@@ -256,7 +256,32 @@ def main():
         st, h3 = req_json(port3, "GET", "/health")
         assert st == 200 and h3["slots_active"] == 0, f"slot leaked after disconnect: {h3}"
 
-        print("test_server.py: ALL 10 CONTRACT SCENARIOS PASSED")
+        # 11. --utility-lane <N> sets the utility slot context limit.
+        srv.send_signal(signal.SIGTERM)
+        assert srv.wait(timeout=5) == 0
+        srv = None
+        port4 = free_port()
+        srv = start_server(port4, shelf_dir, extra=["--utility-lane", "100000"])
+        st, sl = req_json(port4, "GET", "/slots")
+        assert st == 200 and len(sl) == 5
+        assert sl[4]["lane"] == "utility" and sl[4]["max_ctx"] == 100000
+        srv.send_signal(signal.SIGTERM)
+        assert srv.wait(timeout=5) == 0
+        srv = None
+
+        # 12. --utility-lane 0 disables the lane; utility requests fall back to MAIN.
+        port5 = free_port()
+        srv = start_server(port5, shelf_dir, extra=["--utility-lane", "0"])
+        st, sl = req_json(port5, "GET", "/slots")
+        assert st == 200 and len(sl) == 4
+        assert all(x["lane"] == "main" for x in sl)
+        st, fallback = req_json(port5, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 32,
+        }, headers={"X-Lane": "utility"})
+        assert st == 200 and fallback["stop_reason"] == "end_turn"
+
+        print("test_server.py: ALL 12 CONTRACT SCENARIOS PASSED")
     finally:
         if srv is not None and srv.poll() is None:
             srv.send_signal(signal.SIGTERM)

@@ -128,6 +128,8 @@ struct chonk_sched {
     uint32_t               prefill_rr;
     uint32_t               mtp_rr;
     double                 pf_debt_ms;
+    uint32_t               util_pf_wait;  /* main-active steps elapsed while utility waiting to prefill */
+    uint32_t               util_dec_wait; /* main-active steps elapsed while utility waiting to decode  */
     int32_t                pf_active_slot;  /* -1 if none, else primary slot (or >=0 when pf_active_n > 0) */
     uint32_t               pf_active_n;     /* 0 = none, 1 = solo, 2..5 = ragged multi-slot batch */
     uint32_t               pf_active_slots[CHONK_MAX_SLOTS];
@@ -922,10 +924,13 @@ chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *back
     if (s->cfg.n_main_slots == 0) s->cfg.n_main_slots = 4u;
     if (s->cfg.main_max_ctx == 0) s->cfg.main_max_ctx = 409600u;
     if (s->cfg.utility_max_ctx == 0) s->cfg.utility_max_ctx = 61440u;
+    if (s->cfg.utility_max_ctx > s->cfg.main_max_ctx) s->cfg.utility_max_ctx = s->cfg.main_max_ctx;
     if (s->cfg.max_queue_main == 0) s->cfg.max_queue_main = 16u;
-    if (s->cfg.max_queue_utility == 0) s->cfg.max_queue_utility = 8u;
+    if (s->cfg.max_queue_utility == 0) s->cfg.max_queue_utility = 32u;
     if (s->cfg.max_queue_main > CHONK_SCHED_MAX_QUEUE) s->cfg.max_queue_main = CHONK_SCHED_MAX_QUEUE;
     if (s->cfg.max_queue_utility > CHONK_SCHED_MAX_QUEUE) s->cfg.max_queue_utility = CHONK_SCHED_MAX_QUEUE;
+    if (s->cfg.utility_prefill_stride == 0) s->cfg.utility_prefill_stride = 8u;
+    if (s->cfg.utility_decode_stride == 0) s->cfg.utility_decode_stride = 4u;
     if (s->cfg.prefill_chunk_active == 0) s->cfg.prefill_chunk_active = 256u;
     if (s->cfg.prefill_chunk_idle == 0) s->cfg.prefill_chunk_idle = 512u;
     if (s->cfg.max_ram_ckpts == 0) s->cfg.max_ram_ckpts = 4u;
@@ -1284,7 +1289,7 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
     }
 
     /* 2) Try L2 External-SSD Cold Shelf on L1 miss (zero-alloc peek first!). */
-    if (!restored && s->cfg.shelf && !r->has_image_mask &&
+    if (!restored && sl->lane != CHONK_LANE_UTILITY && s->cfg.shelf && !r->has_image_mask &&
         r->n_prompt > CHONK_KV_PAGE_TOKENS && s->tmp_gdp) {
         if (has_inflight_spills(s)) {
             drain_async_spills(s);
@@ -1552,34 +1557,63 @@ int chonk_sched_step(chonk_sched_t *s) {
     reap_completed_spills(s);
     drain_cancellations_and_admit(s);
 
-    /* Collect ready-to-decode slots and prefilling slots. */
+    /* Collect MAIN ready-to-decode/prefill slots separately from the utility lane. */
     uint32_t dec_slots[CHONK_MAX_SLOTS];
     uint32_t n_dec = 0;
     uint32_t pf_slots[CHONK_MAX_SLOTS];
     uint32_t n_pf = 0;
+    int32_t util_dec_slot = -1;
+    int32_t util_pf_slot = -1;
 
     for (uint32_t i = 0; i < s->n_slots; i++) {
         sched_req_item_t *r = s->slots[i].req;
         if (!r) continue;
-        if (r->prefill_done < r->n_prompt) {
+        bool prefilling = (r->prefill_done < r->n_prompt);
+        if (s->slots[i].lane == CHONK_LANE_UTILITY) {
+            if (prefilling) util_pf_slot = (int32_t)i;
+            else if (r->has_next_tok) util_dec_slot = (int32_t)i;
+        } else if (prefilling) {
             pf_slots[n_pf++] = i;
         } else if (r->has_next_tok) {
             dec_slots[n_dec++] = i;
         }
     }
 
-    if (n_dec == 0 && n_pf == 0) {
+    const bool any_main_dec = (n_dec > 0);
+    const bool any_main_pf  = (n_pf > 0);
+
+    if (!any_main_dec && !any_main_pf && util_dec_slot < 0 && util_pf_slot < 0) {
         s->pf_debt_ms = 0.0;
+        s->util_pf_wait = 0u;
+        s->util_dec_wait = 0u;
         return 0; /* completely idle */
     }
-    if (n_dec == 0) {
+    if (!any_main_dec) {
         s->pf_debt_ms = 0.0;
+    }
+    if (util_dec_slot < 0) {
+        s->util_dec_wait = 0u;
+    }
+    if (util_pf_slot < 0) {
+        s->util_pf_wait = 0u;
     }
     s->stats.steps++;
 
     const bool use_preempt = (s->be.slot_prefill_slice != NULL);
 
     /* 1) Decode step FIRST (decode-priority + time-sliced bursts protect p99 ITL!). */
+    if (util_dec_slot >= 0) {
+        if (!any_main_dec && !any_main_pf) {
+            dec_slots[n_dec++] = (uint32_t)util_dec_slot;
+            s->util_dec_wait = 0u;
+        } else {
+            s->util_dec_wait++;
+            if (s->util_dec_wait >= s->cfg.utility_decode_stride) {
+                dec_slots[n_dec++] = (uint32_t)util_dec_slot;
+                s->util_dec_wait = 0u;
+            }
+        }
+    }
     if (n_dec > 0) {
         double t_dec0 = sched_now_ms();
         /* Batch-adaptive MTP: active when B == 1 on ANY main slot (all slots 0..3
@@ -1931,9 +1965,14 @@ int chonk_sched_step(chonk_sched_t *s) {
                 }
             }
         }
+        /* A utility prefill waiting behind active MAIN decoding accrues one
+         * main-active step here, before any decode-debt early return. */
+        if (any_main_dec && util_pf_slot >= 0 && !any_main_pf) {
+            s->util_pf_wait++;
+        }
         /* After a prefill slice, pay back decode debt before resuming prefill
          * so active decoding sessions stream smoothly instead of crawling! */
-        if (use_preempt && n_pf > 0 && s->pf_debt_ms > 0.0) {
+        if (use_preempt && any_main_dec && (n_pf > 0 || util_pf_slot >= 0) && s->pf_debt_ms > 0.0) {
             double dt_dec = sched_now_ms() - t_dec0;
             if (dt_dec < 1.0) dt_dec = 1.0;
             s->pf_debt_ms -= dt_dec;
@@ -1944,37 +1983,49 @@ int chonk_sched_step(chonk_sched_t *s) {
     }
 
     /* 2) Run ONE chunked (or layer-preempted, or ragged multi-slot) prefill slice. */
-    if (n_pf > 0) {
-        bool utility_fast_bypass = false;
-        uint32_t pick_idx = pf_slots[s->prefill_rr % n_pf];
-        bool resuming_pf = false;
+    bool resuming_util = (s->pf_active_n == 1u &&
+                          s->slots[s->pf_active_slots[0]].lane == CHONK_LANE_UTILITY);
+    bool run_prefill = false;
+    bool run_util_pf = false;
+    bool resuming_pf = false;
+    uint32_t pick_idx = 0;
 
-        /* Fast bypass: if a utility slot has a tiny prompt (<= 64 tok) while a
-         * main slot has a paused layer-preempted prefill, run the tiny utility
-         * prompt on sc.streams without disturbing pf_streams_buf! */
-        if (s->pf_active_n > 0u) {
-            for (uint32_t i = 0; i < n_pf; i++) {
-                sched_slot_t *cand = &s->slots[pf_slots[i]];
-                if (cand->lane == CHONK_LANE_UTILITY && cand->req &&
-                    cand->req->n_image_spans == 0 &&
-                    (cand->req->n_prompt - cand->req->prefill_done) <= 64u) {
-                    bool already_in_pf = false;
-                    for (uint32_t k = 0; k < s->pf_active_n; k++) {
-                        if (s->pf_active_slots[k] == pf_slots[i]) { already_in_pf = true; break; }
-                    }
-                    if (!already_in_pf) {
-                        pick_idx = pf_slots[i];
-                        utility_fast_bypass = true;
-                        break;
-                    }
-                }
-            }
-            if (!utility_fast_bypass) {
-                pick_idx = s->pf_active_slots[0];
-                resuming_pf = true;
-            }
+    if (resuming_util) {
+        if (any_main_pf || !any_main_dec) {
+            run_prefill = true;
+            run_util_pf = true;
+            s->util_pf_wait = 0u;
+        } else if (s->util_pf_wait >= s->cfg.utility_prefill_stride) {
+            run_prefill = true;
+            run_util_pf = true;
+            s->util_pf_wait = 0u;
         }
+    } else if (n_pf > 0) {
+        run_prefill = true;
+        if (s->pf_active_n > 0u) {
+            pick_idx = s->pf_active_slots[0];
+            resuming_pf = true;
+        } else {
+            pick_idx = pf_slots[s->prefill_rr % n_pf];
+        }
+    } else if (util_pf_slot >= 0) {
+        if (!any_main_dec) {
+            run_prefill = true;
+            run_util_pf = true;
+            s->util_pf_wait = 0u;
+        } else if (s->util_pf_wait >= s->cfg.utility_prefill_stride) {
+            run_prefill = true;
+            run_util_pf = true;
+            s->util_pf_wait = 0u;
+        }
+    }
 
+    if (run_util_pf) {
+        pick_idx = (uint32_t)util_pf_slot;
+        resuming_pf = resuming_util;
+    }
+
+    if (run_prefill) {
         /* R3-6: Ragged multi-slot concurrent prefill batching!
          * Packs 2..5 text-only prefilling slots into ONE U <= prefill_chunk_idle
          * forward pass so SSD routed experts & dense weights are read ONCE across
@@ -1996,7 +2047,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 bat_last[b]   = s->pf_active_last[b];
                 bat_mtp[b]    = s->pf_active_mtp[b];
             }
-        } else if (!resuming_pf && !utility_fast_bypass && n_pf >= 2u &&
+        } else if (!resuming_pf && !run_util_pf && n_pf >= 2u &&
                    s->be.prefill_batch_slice != NULL) {
             uint32_t cands[CHONK_MAX_SLOTS];
             uint32_t cmax[CHONK_MAX_SLOTS];
@@ -2111,7 +2162,7 @@ int chonk_sched_step(chonk_sched_t *s) {
             }
 
             double t_pf0 = sched_now_ms();
-            double budget_ms = (n_dec > 0) ? 40.0 : 0.0;
+            double budget_ms = any_main_dec ? 40.0 : 0.0;
             int prc = s->be.prefill_batch_slice(s->be.ctx, bat_slots, s->pf_tok_buf,
                                                 bat_chunks, bat_n, bat_last, bat_mtp,
                                                 budget_ms, s->logits_buf);
@@ -2125,7 +2176,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                     s->pf_active_last[b]   = bat_last[b];
                     s->pf_active_mtp[b]    = bat_mtp[b];
                 }
-                if (n_dec > 0) {
+                if (any_main_dec) {
                     double debt = dt_pf * 1.25;
                     if (debt > 200.0) debt = 200.0;
                     s->pf_debt_ms = debt;
@@ -2140,7 +2191,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 }
                 return 1;
             }
-            if (n_dec > 0) {
+            if (any_main_dec) {
                 double debt = dt_pf * 1.25;
                 if (debt > 200.0) debt = 200.0;
                 s->pf_debt_ms = debt;
@@ -2170,21 +2221,15 @@ int chonk_sched_step(chonk_sched_t *s) {
             return 1;
         }
 
-        if (!resuming_pf && !utility_fast_bypass) {
+        if (!resuming_pf && !run_util_pf) {
             s->prefill_rr++;
-            for (uint32_t i = 0; i < n_pf; i++) {
-                if (s->slots[pf_slots[i]].lane == CHONK_LANE_UTILITY) {
-                    pick_idx = pf_slots[i];
-                    break;
-                }
-            }
         }
 
         sched_slot_t *sl = &s->slots[pick_idx];
         sched_req_item_t *r = sl->req;
         uint32_t rem = r->n_prompt - r->prefill_done;
         bool has_rem_imgs = req_has_remaining_images(r);
-        bool can_preempt = (use_preempt && !utility_fast_bypass && !has_rem_imgs);
+        bool can_preempt = (use_preempt && !has_rem_imgs);
         uint32_t chunk = 0;
         bool is_last = false;
         bool use_mtp_pf = false;
@@ -2194,8 +2239,13 @@ int chonk_sched_step(chonk_sched_t *s) {
             is_last    = s->pf_active_last[0] != 0;
             use_mtp_pf = s->pf_active_mtp[0] != 0;
         } else {
-            uint32_t cap = (can_preempt || n_dec == 0) ? s->cfg.prefill_chunk_idle
-                                                       : s->cfg.prefill_chunk_active;
+            uint32_t cap;
+            if (run_util_pf) {
+                cap = any_main_dec ? s->cfg.prefill_chunk_active : s->cfg.prefill_chunk_idle;
+            } else {
+                cap = (can_preempt || !any_main_dec) ? s->cfg.prefill_chunk_idle
+                                                     : s->cfg.prefill_chunk_active;
+            }
             chunk = rem < cap ? rem : cap;
 
             /* Respect prefix-tree checkpoint alignment boundary (or prompt's last
@@ -2228,7 +2278,7 @@ int chonk_sched_step(chonk_sched_t *s) {
         int prc = 0;
         double t_pf0 = sched_now_ms();
         if (can_preempt) {
-            double budget_ms = (n_dec > 0) ? 40.0 : 0.0;
+            double budget_ms = any_main_dec ? 40.0 : 0.0;
             prc = s->be.slot_prefill_slice(s->be.ctx, sl->slot_id,
                                            r->tokens + r->prefill_done, chunk,
                                            is_last, use_mtp_pf, budget_ms,
@@ -2242,9 +2292,8 @@ int chonk_sched_step(chonk_sched_t *s) {
                 s->pf_active_chunks[0] = chunk;
                 s->pf_active_last[0]   = is_last ? 1u : 0u;
                 s->pf_active_mtp[0]    = use_mtp_pf ? 1u : 0u;
-                if (n_dec > 0) {
-                    double mult = (sl->lane == CHONK_LANE_UTILITY && chunk <= 128u) ? 0.6 : 1.25;
-                    double debt = dt_pf * mult;
+                if (any_main_dec) {
+                    double debt = dt_pf * 1.25;
                     if (debt > 200.0) debt = 200.0;
                     s->pf_debt_ms = debt;
                 }
@@ -2254,9 +2303,8 @@ int chonk_sched_step(chonk_sched_t *s) {
             s->pf_active_slot = -1;
             if (prc == 0) {
                 if (use_mtp_pf) r->mtp_synced = true;
-                if (n_dec > 0) {
-                    double mult = (sl->lane == CHONK_LANE_UTILITY && chunk <= 128u) ? 0.6 : 1.25;
-                    double debt = dt_pf * mult;
+                if (any_main_dec) {
+                    double debt = dt_pf * 1.25;
                     if (debt > 200.0) debt = 200.0;
                     s->pf_debt_ms = debt;
                 }

@@ -184,7 +184,9 @@ typedef struct chonk_sched_cfg {
     uint32_t main_max_ctx;         /* default: 409600 (400K)                  */
     uint32_t utility_max_ctx;      /* default: 61440  (60K)                   */
     uint32_t max_queue_main;       /* default: 16 (overload => EBUSY / 429)   */
-    uint32_t max_queue_utility;    /* default: 8                              */
+    uint32_t max_queue_utility;    /* default: 32                              */
+    uint32_t utility_prefill_stride; /* default: 8 (1 utility prefill slice per N main decode steps when main active; 1 = unthrottled) */
+    uint32_t utility_decode_stride;  /* default: 4 (1 utility decode step per N main decode steps when main active; 1 = unthrottled) */
     uint32_t prefill_chunk_active; /* default: 256 (while decoders active)    */
     uint32_t prefill_chunk_idle;   /* default: 512 (no decoders active)       */
     uint32_t max_ram_ckpts;        /* default: 4 (~126 MiB FP32 GDP L1 cache, 1 per main session) */

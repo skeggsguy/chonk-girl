@@ -1940,6 +1940,7 @@ static void usage(const char *prog) {
             "  --no-shelf            Disable L2 SSD session shelf\n"
             "  --desk-mib <N>        Expert desk RAM budget MiB (default: auto)\n"
             "  --no-utility-lane     Disable dedicated 60K utility slot\n"
+            "  --utility-lane <N>    Utility slot context tokens (default: 61440; 0 disables)\n"
             "  --no-mtp              Disable native MTP speculation\n"
             "  --allow-remote-urls   Allow http(s):// image URLs (default: data:base64 only)\n"
             "  --max-body-mib <N>    Pre-parse HTTP body cap MiB (default: 32)\n"
@@ -1966,6 +1967,7 @@ int main(int argc, char **argv) {
     uint64_t    shelf_gb = 20u;
     bool        no_shelf = false;
     size_t      desk_mib = 0;
+    uint32_t    utility_max_ctx = 61440u;
     bool        enable_utility = true;
     bool        enable_mtp = true;
     bool        allow_remote_urls = false;
@@ -1982,6 +1984,28 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--shelf-gb") == 0 && i + 1 < argc) shelf_gb = (uint64_t)strtoull(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--no-shelf") == 0) no_shelf = true;
         else if (strcmp(argv[i], "--desk-mib") == 0 && i + 1 < argc) desk_mib = (size_t)strtoull(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--utility-lane") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "chonky-server: --utility-lane requires a non-negative integer\n");
+                return 2;
+            }
+            const char *arg = argv[++i];
+            char *endptr = NULL;
+            errno = 0;
+            unsigned long long parsed = strtoull(arg, &endptr, 10);
+            if (arg[0] == '-' || endptr == arg || *endptr != '\0' ||
+                errno == ERANGE || parsed > UINT32_MAX) {
+                fprintf(stderr, "chonky-server: invalid --utility-lane value '%s'\n", arg);
+                return 2;
+            }
+            if (parsed > 409600ULL) {
+                fprintf(stderr, "chonky-server: warning: --utility-lane clamped to 409600\n");
+                parsed = 409600ULL;
+            }
+            utility_max_ctx = (uint32_t)parsed;
+            enable_utility = (parsed > 0ULL);
+            if (!enable_utility) utility_max_ctx = 0u;
+        }
         else if (strcmp(argv[i], "--no-utility-lane") == 0) enable_utility = false;
         else if (strcmp(argv[i], "--no-mtp") == 0) enable_mtp = false;
         else if (strcmp(argv[i], "--allow-remote-urls") == 0) allow_remote_urls = true;
@@ -2030,9 +2054,11 @@ int main(int argc, char **argv) {
         .n_main_slots        = 4u,
         .enable_utility_lane = enable_utility,
         .main_max_ctx        = 409600u,
-        .utility_max_ctx     = 61440u,
+        .utility_max_ctx     = utility_max_ctx,
         .max_queue_main      = srv.mock_engine ? 2u : 16u,
-        .max_queue_utility   = srv.mock_engine ? 2u : 8u,
+        .max_queue_utility   = srv.mock_engine ? 2u : 32u,
+        .utility_prefill_stride = 8u,
+        .utility_decode_stride = 4u,
         .prefill_chunk_active = 256u,
         .prefill_chunk_idle  = 2048u,
         .max_ram_ckpts       = 4u,

@@ -32,6 +32,9 @@ typedef struct {
     uint32_t         mtp_b_hashes[CHONK_MAX_SLOTS][CHONK_MTP_MAX_K + 1u];
     bool             mtp_corrupt_draft; /* force partial rejection to test rollback! */
     uint32_t         max_batch_seen;
+    uint32_t         prefill_calls[CHONK_MAX_SLOTS];
+    uint32_t         prefill_tokens[CHONK_MAX_SLOTS];
+    uint32_t         decode_calls[CHONK_MAX_SLOTS];
 } mock_be_t;
 
 static int mock_slab_alloc(uint32_t slab_idx, void *ctx) {
@@ -80,6 +83,8 @@ static int mb_ensure_pages(mock_be_t *m, uint32_t s, uint32_t n_kv) {
 static int mb_prefill(void *ctx, uint32_t s, const int32_t *toks, uint32_t n,
                       bool compute_logits, float *out_lg) {
     mock_be_t *m = (mock_be_t *)ctx;
+    m->prefill_calls[s]++;
+    m->prefill_tokens[s] += n;
     if (mb_ensure_pages(m, s, m->seq_pos[s] + n) != 0) return -1;
     for (uint32_t i = 0; i < n; i++) {
         m->gdp_hash[s] = hash_step(m->gdp_hash[s], toks[i]);
@@ -97,6 +102,7 @@ static int mb_decode_batch(void *ctx, const uint32_t *sids, const int32_t *toks,
     if (B > m->max_batch_seen) m->max_batch_seen = B;
     for (uint32_t b = 0; b < B; b++) {
         uint32_t s = sids[b];
+        m->decode_calls[s]++;
         if (mb_ensure_pages(m, s, m->seq_pos[s] + 1u) != 0) return -1;
         m->gdp_hash[s] = hash_step(m->gdp_hash[s], toks[b]);
         uint32_t p = m->seq_pos[s] / CHONK_KV_PAGE_TOKENS;
@@ -444,6 +450,7 @@ int main(void) {
             .n_main_slots = 4u, .enable_utility_lane = true,
             .prefill_chunk_active = 128u, .prefill_chunk_idle = 256u,
             .max_queue_main = 8u, .max_queue_utility = 4u, .max_ram_ckpts = 4u,
+            .utility_prefill_stride = 1u, .utility_decode_stride = 1u,
         };
         chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
         assert(sc != NULL);
@@ -690,7 +697,10 @@ int main(void) {
         /* Reference run without MTP */
         mock_be_t mb_ref; chonk_sched_backend_t be_ref;
         init_mock(&mb_ref, &be_ref, 5u, false);
-        chonk_sched_cfg_t cfg_ref = { .n_main_slots = 4u, .enable_utility_lane = true, .enable_mtp = false };
+        chonk_sched_cfg_t cfg_ref = {
+            .n_main_slots = 4u, .enable_utility_lane = true, .enable_mtp = false,
+            .utility_prefill_stride = 1u, .utility_decode_stride = 1u,
+        };
         chonk_sched_t *sc_ref = chonk_sched_create_with_backend(&be_ref, &cfg_ref);
         assert(sc_ref != NULL);
         for (uint32_t s = 0; s < 4u; s++) {
@@ -725,6 +735,7 @@ int main(void) {
         chonk_sched_cfg_t cfg_m = {
             .n_main_slots = 4u, .enable_utility_lane = true,
             .enable_mtp = true, .mtp_k = 2u, .mtp_p_min = 0.4f,
+            .utility_prefill_stride = 1u, .utility_decode_stride = 1u,
         };
         chonk_sched_t *sc_m = chonk_sched_create_with_backend(&be_m, &cfg_m);
         assert(sc_m != NULL);
@@ -1381,6 +1392,241 @@ int main(void) {
         chonk_kv_pool_destroy(mb.kv_pool);
         chonk_shelf_close(sh);
         (void)system(rmcmd);
+
+        /* S15 Option B: MAIN prefill completes before utility prefill starts. */
+        {
+            enum { MAIN_PROMPT = 200u, UTIL_PROMPT = 32u };
+            int32_t main_prompt[MAIN_PROMPT], util_prompt[UTIL_PROMPT];
+            for (uint32_t i = 0; i < MAIN_PROMPT; i++) main_prompt[i] = 100 + (int32_t)i;
+            for (uint32_t i = 0; i < UTIL_PROMPT; i++) util_prompt[i] = 500 + (int32_t)i;
+
+            mock_be_t mb;
+            chonk_sched_backend_t be;
+            init_mock(&mb, &be, 5u, false);
+            chonk_sched_cfg_t cfg = {
+                .n_main_slots = 4u, .enable_utility_lane = true,
+                .prefill_chunk_active = 64u, .prefill_chunk_idle = 64u,
+            };
+            chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+            assert(sc != NULL);
+            rec_t rm = {0}, ru = {0};
+            chonk_sched_req_t rmq = {
+                .prompt_tokens = main_prompt, .n_prompt = MAIN_PROMPT, .max_tokens = 1u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &rm,
+            };
+            rmq.sampler.temp = 0.0f;
+            chonk_sched_req_t ruq = {
+                .prompt_tokens = util_prompt, .n_prompt = UTIL_PROMPT, .max_tokens = 1u,
+                .lane = CHONK_LANE_UTILITY, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &ru,
+            };
+            ruq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &rmq, NULL) == CHONK_SCHED_OK);
+            assert(chonk_sched_submit(sc, &ruq, NULL) == CHONK_SCHED_OK);
+            g_step_counter = 0u;
+            while (chonk_sched_step(sc) > 0) {
+                g_step_counter++;
+                if (mb.prefill_calls[4] > 0u) {
+                    assert(mb.prefill_tokens[0] >= MAIN_PROMPT);
+                }
+            }
+            assert(rm.done && rm.n_toks == 1u && ru.done && ru.n_toks == 1u);
+            assert(mb.prefill_calls[0] >= 2u && mb.prefill_calls[4] == 1u);
+            assert(rm.done_step < ru.done_step);
+            chonk_sched_destroy(sc);
+            chonk_kv_pool_destroy(mb.kv_pool);
+            printf("  [PASS] S15 Option B: people-first multi-chunk MAIN prefill priority\n");
+        }
+
+        /* S15 Option B: default 8/4 strides throttle utility while MAIN decodes. */
+        {
+            int32_t p[32];
+            for (uint32_t i = 0; i < 32u; i++) p[i] = 1000 + (int32_t)i;
+            mock_be_t mb;
+            chonk_sched_backend_t be;
+            init_mock(&mb, &be, 5u, false);
+            chonk_sched_cfg_t cfg = {
+                .n_main_slots = 4u, .enable_utility_lane = true,
+            };
+            chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+            assert(sc != NULL);
+            rec_t rm = {0}, ru = {0};
+            chonk_sched_req_t rmq = {
+                .prompt_tokens = p, .n_prompt = 32u, .max_tokens = 40u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &rm,
+            };
+            rmq.sampler.temp = 0.0f;
+            chonk_sched_req_t ruq = {
+                .prompt_tokens = p, .n_prompt = 32u, .max_tokens = 8u,
+                .lane = CHONK_LANE_UTILITY, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &ru,
+            };
+            ruq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &rmq, NULL) == CHONK_SCHED_OK);
+            assert(chonk_sched_submit(sc, &ruq, NULL) == CHONK_SCHED_OK);
+            g_step_counter = 0u;
+            uint32_t step_no = 0u, main_at_util_first = 0u;
+            uint32_t prev_u_dec = 0u, first_u_dec_step = 0u, last_u_dec_step = 0u;
+            while (chonk_sched_step(sc) > 0) {
+                step_no++;
+                g_step_counter++;
+                if (ru.n_toks > 0u && main_at_util_first == 0u) {
+                    main_at_util_first = rm.n_toks;
+                }
+                if (mb.decode_calls[4] > prev_u_dec) {
+                    if (first_u_dec_step == 0u) first_u_dec_step = step_no;
+                    last_u_dec_step = step_no;
+                    prev_u_dec = mb.decode_calls[4];
+                }
+            }
+            assert(rm.done && rm.n_toks == 40u);
+            assert(ru.done && ru.n_toks == 8u);
+            assert(main_at_util_first >= 8u);
+            assert(mb.decode_calls[4] == 7u);
+            assert(first_u_dec_step > 0u && last_u_dec_step - first_u_dec_step >= 24u);
+            chonk_sched_destroy(sc);
+            chonk_kv_pool_destroy(mb.kv_pool);
+            printf("  [PASS] S15 Option B: dual-stride throttling (MAIN tokens before utility first=%u)\n",
+                   main_at_util_first);
+        }
+
+        /* S15 Option B: utility runs at full 1:1 speed when no MAIN slot is active. */
+        {
+            int32_t p[32];
+            for (uint32_t i = 0; i < 32u; i++) p[i] = 2000 + (int32_t)i;
+            mock_be_t mb;
+            chonk_sched_backend_t be;
+            init_mock(&mb, &be, 5u, false);
+            chonk_sched_cfg_t cfg = {
+                .n_main_slots = 4u, .enable_utility_lane = true,
+            };
+            chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+            assert(sc != NULL);
+            rec_t ru = {0};
+            chonk_sched_req_t ruq = {
+                .prompt_tokens = p, .n_prompt = 32u, .max_tokens = 6u,
+                .lane = CHONK_LANE_UTILITY, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &ru,
+            };
+            ruq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &ruq, NULL) == CHONK_SCHED_OK);
+            g_step_counter = 0u;
+            uint32_t steps = 0u;
+            while (chonk_sched_step(sc) > 0) {
+                steps++;
+                g_step_counter++;
+            }
+            assert(ru.done && ru.n_toks == 6u && steps <= 7u);
+            chonk_sched_destroy(sc);
+            chonk_kv_pool_destroy(mb.kv_pool);
+            printf("  [PASS] S15 Option B: idle utility full speed (%u steps)\n", steps);
+        }
+
+        /* S15 Option B: utility never restores a matching prompt from L2 SSD. */
+        {
+            char sdir[] = "/tmp/chonk_test_s15b_shelf_XXXXXX";
+            assert(mkdtemp(sdir) != NULL);
+            chonk_shelf *sh = chonk_shelf_open(sdir, 16u * 1024u * 1024u,
+                                               0x5150B001ULL, CHONK_SHELF_KV_Q8_0);
+            assert(sh != NULL);
+            mock_be_t mb;
+            chonk_sched_backend_t be;
+            init_mock(&mb, &be, 5u, false);
+            chonk_sched_cfg_t cfg = {
+                .n_main_slots = 4u, .enable_utility_lane = true,
+                .max_ram_ckpts = 4u, .shelf = sh,
+            };
+            chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+            assert(sc != NULL);
+            rec_t rm = {0};
+            chonk_sched_req_t rmq = {
+                .prompt_tokens = prompt_a, .n_prompt = 192u, .max_tokens = 4u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &rm,
+            };
+            rmq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &rmq, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(sc) > 0) {}
+            assert(rm.done && chonk_sched_flush_shelf(sc) >= 1u);
+            chonk_sched_destroy(sc);
+            chonk_kv_pool_destroy(mb.kv_pool);
+
+            mock_be_t mb2;
+            chonk_sched_backend_t be2;
+            init_mock(&mb2, &be2, 5u, false);
+            sc = chonk_sched_create_with_backend(&be2, &cfg);
+            assert(sc != NULL);
+            rec_t ru = {0};
+            chonk_sched_req_t ruq = {
+                .prompt_tokens = prompt_a, .n_prompt = 192u, .max_tokens = 2u,
+                .lane = CHONK_LANE_UTILITY, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &ru,
+            };
+            ruq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &ruq, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(sc) > 0) {}
+            chonk_sched_stats_t st;
+            chonk_sched_get_stats(sc, &st);
+            assert(ru.done && ru.cache_src == CHONK_CACHE_MISS && ru.cache_read == 0u);
+            assert(st.l2_shelf_hits == 0u);
+            chonk_sched_destroy(sc);
+            chonk_kv_pool_destroy(mb2.kv_pool);
+            chonk_shelf_close(sh);
+            char rmcmd[256];
+            snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", sdir);
+            (void)system(rmcmd);
+            printf("  [PASS] S15 Option B: utility L2 shelf lookup skipped (cache=MISS)\n");
+        }
+
+        /* S15 Option B: default utility queue is 32 and custom context cap is enforced. */
+        {
+            mock_be_t mb;
+            chonk_sched_backend_t be;
+            init_mock(&mb, &be, 5u, false);
+            chonk_sched_cfg_t cfg = {
+                .n_main_slots = 4u, .enable_utility_lane = true,
+                .utility_max_ctx = 128u,
+            };
+            chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+            assert(sc != NULL);
+            int32_t p128[128], p100[100];
+            for (uint32_t i = 0; i < 128u; i++) p128[i] = 3000 + (int32_t)i;
+            for (uint32_t i = 0; i < 100u; i++) p100[i] = 4000 + (int32_t)i;
+            rec_t bad = {0};
+            chonk_sched_req_t q = {
+                .prompt_tokens = p100, .n_prompt = 100u, .max_tokens = 1u,
+                .lane = CHONK_LANE_UTILITY, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = NULL,
+            };
+            q.sampler.temp = 0.0f;
+            chonk_sched_req_t badq = q;
+            badq.prompt_tokens = p128;
+            badq.n_prompt = 128u;
+            badq.user = &bad;
+            assert(chonk_sched_submit(sc, &badq, NULL) == CHONK_SCHED_EINVAL);
+
+            rec_t qrec[21] = {{0}};
+            uint64_t ids[21] = {0};
+            q.user = &qrec[0];
+            assert(chonk_sched_submit(sc, &q, &ids[0]) == CHONK_SCHED_OK);
+            for (uint32_t i = 1; i < 21u; i++) {
+                q.user = &qrec[i];
+                assert(chonk_sched_submit(sc, &q, &ids[i]) == CHONK_SCHED_OK);
+            }
+            for (uint32_t i = 0; i < 21u; i++) {
+                assert(chonk_sched_cancel(sc, ids[i]) == CHONK_SCHED_OK);
+            }
+            while (chonk_sched_step(sc) > 0) {}
+            for (uint32_t i = 0; i < 21u; i++) {
+                assert(qrec[i].done && qrec[i].reason == CHONK_FINISH_CANCELLED);
+            }
+            chonk_sched_destroy(sc);
+            chonk_kv_pool_destroy(mb.kv_pool);
+            printf("  [PASS] S15 Option B: utility_max_ctx=128 + 20-request queue beyond old cap\n");
+        }
+
         printf("  [PASS] S15: 4-conv RAM cache (12 turns = 0 SSD spills, 100%% L1) + 5th spills LRU A -> L2+MTP hit (%u tok)\n",
                ra_back.cache_read);
     }
