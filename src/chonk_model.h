@@ -327,6 +327,15 @@ int chonk_model_slot_forward_prefill_embd(chonk_model_t         *m,
                                           float                 *out_logits_last,
                                           chonk_model_profile_t *prof);
 
+/* Multimodal prefill with Layer-40 MTP KV sync so multimodal sessions keep
+ * Native MTP speculative decoding active across Turn 1 and all follow-ups. */
+int chonk_model_slot_mtp_prefill_embd(chonk_model_t         *m,
+                                      uint32_t               slot,
+                                      const float           *embds,
+                                      uint32_t               n_tokens,
+                                      float                 *out_logits_last,
+                                      chonk_model_profile_t *prof);
+
 /* Ragged batched decode: 1 token per active slot in slot_ids[0..B-1]
  * (1 <= B <= n_slots, distinct slots). Writes [B, vocab_size] FP32 logits into
  * out_logits_flat and advances each slot's seq_pos by 1.

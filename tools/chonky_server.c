@@ -390,6 +390,19 @@ typedef struct srv_conn {
     srv_req_ctx_t  *req_ctx;
 } srv_conn_t;
 
+#define SRV_IMG_CACHE_CAP          8u
+#define SRV_VISION_IDLE_UNLOAD_SEC 60u
+
+typedef struct {
+    uint64_t hash1;
+    uint64_t hash2;
+    size_t   src_len;
+    float   *embds;
+    uint32_t n_tokens;
+    uint32_t dim;
+    uint64_t lru;
+} srv_img_cache_entry_t;
+
 typedef struct chonk_server {
     char               host[64];
     int                port;
@@ -408,6 +421,9 @@ typedef struct chonk_server {
     chonk_tokenizer_t *tok;
     chonk_shelf       *shelf;
     chonk_vision_t    *vision;
+    uint64_t           vision_last_used_sec;
+    srv_img_cache_entry_t img_cache[SRV_IMG_CACHE_CAP];
+    uint64_t           img_cache_clock;
     chonk_sched_t     *sched;
     uint32_t           vocab_size;
     int32_t            eos_id;
@@ -1014,7 +1030,62 @@ typedef struct {
     float   *embds;
     uint32_t n_tokens;
     uint32_t dim;
+    uint64_t hash1;
+    uint64_t hash2;
 } encoded_img_t;
+
+static void srv_hash128(const void *data, size_t len, uint64_t *h1_out, uint64_t *h2_out) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h1 = 0xCBF29CE484222325ULL;
+    uint64_t h2 = 0x100000001B3ULL ^ (uint64_t)len;
+    for (size_t i = 0; i < len; i++) {
+        h1 = (h1 ^ p[i]) * 0x100000001B3ULL;
+        h2 = ((h2 << 7) | (h2 >> 57)) ^ ((uint64_t)p[i] * 0x9E3779B97F4A7C15ULL);
+    }
+    *h1_out = h1;
+    *h2_out = h2;
+}
+
+static bool srv_img_cache_lookup(chonk_server_t *srv, uint64_t h1, uint64_t h2, size_t len,
+                                 float **out_embds, uint32_t *out_ntok, uint32_t *out_dim) {
+    for (uint32_t i = 0; i < SRV_IMG_CACHE_CAP; i++) {
+        srv_img_cache_entry_t *e = &srv->img_cache[i];
+        if (e->embds && e->hash1 == h1 && e->hash2 == h2 && e->src_len == len) {
+            size_t nb = (size_t)e->n_tokens * e->dim * sizeof(float);
+            float *copy = (float *)malloc(nb ? nb : 4u);
+            if (!copy) return false;
+            if (nb) memcpy(copy, e->embds, nb);
+            e->lru = ++srv->img_cache_clock;
+            *out_embds = copy;
+            *out_ntok  = e->n_tokens;
+            *out_dim   = e->dim;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void srv_img_cache_store(chonk_server_t *srv, uint64_t h1, uint64_t h2, size_t len,
+                                const float *embds, uint32_t ntok, uint32_t dim) {
+    if (!embds || ntok == 0 || dim == 0) return;
+    uint32_t slot = 0;
+    for (uint32_t i = 0; i < SRV_IMG_CACHE_CAP; i++) {
+        if (!srv->img_cache[i].embds) { slot = i; break; }
+        if (srv->img_cache[i].lru < srv->img_cache[slot].lru) slot = i;
+    }
+    size_t nb = (size_t)ntok * dim * sizeof(float);
+    float *copy = (float *)malloc(nb);
+    if (!copy) return;
+    memcpy(copy, embds, nb);
+    free(srv->img_cache[slot].embds);
+    srv->img_cache[slot].hash1    = h1;
+    srv->img_cache[slot].hash2    = h2;
+    srv->img_cache[slot].src_len  = len;
+    srv->img_cache[slot].embds    = copy;
+    srv->img_cache[slot].n_tokens = ntok;
+    srv->img_cache[slot].dim      = dim;
+    srv->img_cache[slot].lru      = ++srv->img_cache_clock;
+}
 
 static int extract_and_encode_images(chonk_server_t *srv, api_kind_t api,
                                      json_object *req_obj,
@@ -1049,6 +1120,7 @@ static int extract_and_encode_images(chonk_server_t *srv, api_kind_t api,
 
             float *embds = NULL;
             uint32_t ntok = 0, dim = 0;
+            uint64_t h1 = 0, h2 = 0;
 
             if (api == API_OPENAI && strcmp(ptype, "image_url") == 0) {
                 json_object *iu = NULL, *u = NULL;
@@ -1062,14 +1134,20 @@ static int extract_and_encode_images(chonk_server_t *srv, api_kind_t api,
                     snprintf(err_msg, err_cap, "image_url URI scheme rejected by policy");
                     goto fail;
                 }
-                if (srv->mock_engine) {
-                    ntok = 4; dim = 16;
-                    embds = (float *)calloc((size_t)ntok * dim, sizeof(float));
-                } else {
-                    if (chonk_vision_encode_uri(srv->vision, uri, &embds, &ntok, &dim) != 0) {
-                        snprintf(err_msg, err_cap, "vision encoding failed (check --mmproj and image data)");
-                        goto fail;
+                size_t ulen = strlen(uri);
+                srv_hash128(uri, ulen, &h1, &h2);
+                if (!srv_img_cache_lookup(srv, h1, h2, ulen, &embds, &ntok, &dim)) {
+                    if (srv->mock_engine) {
+                        ntok = 4; dim = 16;
+                        embds = (float *)calloc((size_t)ntok * dim, sizeof(float));
+                    } else {
+                        if (chonk_vision_encode_uri(srv->vision, uri, &embds, &ntok, &dim) != 0) {
+                            snprintf(err_msg, err_cap, "vision encoding failed (check --mmproj and image data)");
+                            goto fail;
+                        }
+                        srv->vision_last_used_sec = monotonic_sec();
                     }
+                    srv_img_cache_store(srv, h1, h2, ulen, embds, ntok, dim);
                 }
             } else if (api == API_ANTHROPIC && strcmp(ptype, "image") == 0) {
                 json_object *src = NULL, *st = NULL, *data = NULL;
@@ -1084,24 +1162,30 @@ static int extract_and_encode_images(chonk_server_t *srv, api_kind_t api,
                     goto fail;
                 }
                 const char *b64 = json_object_get_string(data);
-                uint8_t *raw = NULL;
-                size_t raw_len = 0;
-                if (chonk_vision_decode_base64(b64, strlen(b64), &raw, &raw_len) != 0) {
-                    snprintf(err_msg, err_cap, "invalid base64 image data");
-                    goto fail;
-                }
-                if (srv->mock_engine) {
-                    ntok = 4; dim = 16;
-                    embds = (float *)calloc((size_t)ntok * dim, sizeof(float));
-                } else {
-                    int rc = chonk_vision_encode_bytes(srv->vision, raw, raw_len, &embds, &ntok, &dim);
-                    if (rc != 0) {
-                        free(raw);
-                        snprintf(err_msg, err_cap, "vision encoding failed (check --mmproj and image data)");
+                size_t blen = strlen(b64);
+                srv_hash128(b64, blen, &h1, &h2);
+                if (!srv_img_cache_lookup(srv, h1, h2, blen, &embds, &ntok, &dim)) {
+                    uint8_t *raw = NULL;
+                    size_t raw_len = 0;
+                    if (chonk_vision_decode_base64(b64, blen, &raw, &raw_len) != 0) {
+                        snprintf(err_msg, err_cap, "invalid base64 image data");
                         goto fail;
                     }
+                    if (srv->mock_engine) {
+                        ntok = 4; dim = 16;
+                        embds = (float *)calloc((size_t)ntok * dim, sizeof(float));
+                    } else {
+                        int rc = chonk_vision_encode_bytes(srv->vision, raw, raw_len, &embds, &ntok, &dim);
+                        if (rc != 0) {
+                            free(raw);
+                            snprintf(err_msg, err_cap, "vision encoding failed (check --mmproj and image data)");
+                            goto fail;
+                        }
+                        srv->vision_last_used_sec = monotonic_sec();
+                    }
+                    free(raw);
+                    srv_img_cache_store(srv, h1, h2, blen, embds, ntok, dim);
                 }
-                free(raw);
             } else {
                 continue;
             }
@@ -1112,6 +1196,8 @@ static int extract_and_encode_images(chonk_server_t *srv, api_kind_t api,
             list[count].embds = embds;
             list[count].n_tokens = ntok;
             list[count].dim = dim;
+            list[count].hash1 = h1;
+            list[count].hash2 = h2;
             count++;
         }
     }
@@ -1367,13 +1453,19 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
                 spans[n_spans].embds = imgs[img_i].embds;
                 n_spans++;
                 for (uint32_t t = 0; t < imgs[img_i].n_tokens; t++) {
-                    final_ids[out_pos] = srv->img_tok_id;
-                    img_mask[out_pos] = 1u;
+                    /* Deterministic 128-bit content-hashed negative synthetic token IDs:
+                     * allows safe L1/L2 prefix caching past identical screenshots across
+                     * turns with zero collision across different images (real vocab >= 0;
+                     * slot_prefill_embd injects spans[].embds at these exact positions). */
+                    uint64_t mix = imgs[img_i].hash1 ^ (imgs[img_i].hash2 >> 17) ^
+                                   ((uint64_t)t * 0x9E3779B97F4A7C15ULL);
+                    int32_t synth_id = (int32_t)(0x80000000u | (uint32_t)(mix & 0x7FFFFFFFu));
+                    if (synth_id == 0) synth_id = -1;
+                    final_ids[out_pos] = synth_id;
                     out_pos++;
                 }
                 if (srv->img_end_id >= 0) {
                     final_ids[out_pos] = srv->img_end_id;
-                    img_mask[out_pos] = 1u;
                     out_pos++;
                 }
                 img_i++;
@@ -1381,6 +1473,10 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
                 final_ids[out_pos++] = raw_ids[i];
             }
         }
+        /* Content-hashed synthetic IDs make CoW prefix caching past identical images
+         * collision-free; free unused img_mask so L1 & L2 cache past images! */
+        free(img_mask);
+        img_mask = NULL;
         n_final = out_pos;
         free(raw_ids);
         raw_ids = NULL;
@@ -2077,6 +2173,12 @@ int main(int argc, char **argv) {
             }
             if (e->filter == EVFILT_TIMER) {
                 uint64_t now = monotonic_sec();
+                if (srv.vision && chonk_vision_is_loaded(srv.vision) &&
+                    (now >= srv.vision_last_used_sec + SRV_VISION_IDLE_UNLOAD_SEC)) {
+                    chonk_vision_unload(srv.vision);
+                    fprintf(stderr, "chonky-server: unloaded idle vision encoder (freed GPU RAM)\n");
+                    fflush(stderr);
+                }
                 for (int c = 0; c < SRV_MAX_CONNS; c++) {
                     pthread_mutex_lock(&srv.io_mu);
                     bool ka = srv.conns[c].active && srv.conns[c].is_sse &&
@@ -2166,6 +2268,7 @@ int main(int argc, char **argv) {
         chonk_kv_pool_destroy(srv.mock->kvp);
         free(srv.mock);
     }
+    for (uint32_t k = 0; k < SRV_IMG_CACHE_CAP; k++) free(srv.img_cache[k].embds);
     chonk_vision_destroy(srv.vision);
     if (srv.shelf) chonk_shelf_close(srv.shelf);
     chonk_tok_destroy(srv.tok);

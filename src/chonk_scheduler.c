@@ -201,6 +201,11 @@ static int mbe_slot_prefill_embd(void *ctx, uint32_t slot, const float *embds,
                                                  n_tokens, compute_logits,
                                                  out_logits_last, NULL);
 }
+static int mbe_slot_mtp_prefill_embd(void *ctx, uint32_t slot, const float *embds,
+                                     uint32_t n_tokens, float *out_logits_last) {
+    return chonk_model_slot_mtp_prefill_embd((chonk_model_t *)ctx, slot, embds,
+                                             n_tokens, out_logits_last, NULL);
+}
 static int mbe_decode_batch(void *ctx, const uint32_t *slot_ids,
                             const int32_t *tokens, uint32_t B,
                             float *out_logits_flat) {
@@ -994,7 +999,8 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .slot_prefill        = mbe_slot_prefill,
         .slot_prefill_slice  = mbe_slot_prefill_slice,
         .prefill_batch_slice = mbe_prefill_batch_slice,
-        .slot_prefill_embd   = mbe_slot_prefill_embd,
+        .slot_prefill_embd     = mbe_slot_prefill_embd,
+        .slot_mtp_prefill_embd = mbe_slot_mtp_prefill_embd,
         .decode_batch    = mbe_decode_batch,
         .export_gdp      = mbe_export_gdp,
         .import_gdp      = mbe_import_gdp,
@@ -1467,6 +1473,16 @@ static bool emit_sampled_token(chonk_sched_t *s, sched_slot_t *sl, int32_t tok) 
         r->on_token = NULL;
         finish_slot(s, sl, CHONK_FINISH_LENGTH);
         return true;
+    }
+    return false;
+}
+
+static inline bool req_has_remaining_images(const sched_req_item_t *r) {
+    if (!r || r->n_image_spans == 0u) return false;
+    for (uint32_t i = 0; i < r->n_image_spans; i++) {
+        if (r->image_spans[i].pos + r->image_spans[i].n_tokens > r->prefill_done) {
+            return true;
+        }
     }
     return false;
 }
@@ -1956,7 +1972,7 @@ int chonk_sched_step(chonk_sched_t *s) {
             for (uint32_t i = 0; i < n_pf; i++) {
                 uint32_t sid = pf_slots[i];
                 sched_req_item_t *ri = s->slots[sid].req;
-                if (!ri || ri->n_image_spans > 0) continue;
+                if (!ri || req_has_remaining_images(ri)) continue;
                 uint32_t rem_i = ri->n_prompt - ri->prefill_done;
                 uint32_t cm = rem_i < cap_tot ? rem_i : cap_tot;
                 uint32_t full_end = (s->slots[sid].lane == CHONK_LANE_MAIN)
@@ -2034,7 +2050,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                         bat_mtp[b]  = (sb->lane == CHONK_LANE_MAIN &&
                                        s->cfg.enable_mtp && s->be.has_mtp && s->be.mtp_prefill &&
                                        (rb->prefill_done == 0 || rb->mtp_synced) &&
-                                       rb->n_image_spans == 0) ? 1u : 0u;
+                                       !req_has_remaining_images(rb)) ? 1u : 0u;
                         need_p += (bat_chunks[b] + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
                     }
                     ensure_kv_free_pages(s, need_p);
@@ -2132,7 +2148,8 @@ int chonk_sched_step(chonk_sched_t *s) {
         sched_slot_t *sl = &s->slots[pick_idx];
         sched_req_item_t *r = sl->req;
         uint32_t rem = r->n_prompt - r->prefill_done;
-        bool can_preempt = (use_preempt && !utility_fast_bypass && r->n_image_spans == 0);
+        bool has_rem_imgs = req_has_remaining_images(r);
+        bool can_preempt = (use_preempt && !utility_fast_bypass && !has_rem_imgs);
         uint32_t chunk = 0;
         bool is_last = false;
         bool use_mtp_pf = false;
@@ -2166,11 +2183,11 @@ int chonk_sched_step(chonk_sched_t *s) {
             ensure_kv_free_pages(s, need_p);
 
             /* Keep Layer 40 KV synced incrementally across ALL main slots & prefill chunks
-             * (including L1 prefix cache hits where r->mtp_synced was restored!). */
+             * (including L1/L2 prefix cache hits & post-image follow-up turns!). */
             use_mtp_pf = (sl->lane == CHONK_LANE_MAIN &&
                           s->cfg.enable_mtp && s->be.has_mtp && s->be.mtp_prefill &&
                           (r->prefill_done == 0 || r->mtp_synced) &&
-                          r->n_image_spans == 0);
+                          !has_rem_imgs);
         }
 
         int prc = 0;
@@ -2213,12 +2230,17 @@ int chonk_sched_step(chonk_sched_t *s) {
             prc = s->be.mtp_prefill(s->be.ctx, sl->slot_id, r->tokens + r->prefill_done, chunk,
                                     is_last ? s->logits_buf : NULL);
             if (prc == 0) r->mtp_synced = true;
-        } else if (r->n_image_spans == 0 || !s->be.slot_prefill_embd) {
+        } else if (!has_rem_imgs || !s->be.slot_prefill_embd) {
             prc = s->be.slot_prefill(s->be.ctx, sl->slot_id,
                                      r->tokens + r->prefill_done, chunk,
                                      is_last, is_last ? s->logits_buf : NULL);
         } else {
-            /* Split chunk across text runs and multimodal vision embedding spans. */
+            /* Split chunk across text runs and multimodal vision embedding spans,
+             * keeping Layer-40 MTP KV synced so multimodal sessions run full-speed MTP! */
+            bool use_mtp_mm = (sl->lane == CHONK_LANE_MAIN &&
+                               s->cfg.enable_mtp && s->be.has_mtp &&
+                               s->be.mtp_prefill && s->be.slot_mtp_prefill_embd &&
+                               (r->prefill_done == 0 || r->mtp_synced));
             uint32_t cur = r->prefill_done;
             uint32_t end = r->prefill_done + chunk;
             while (cur < end && prc == 0) {
@@ -2234,20 +2256,33 @@ int chonk_sched_step(chonk_sched_t *s) {
                     uint32_t s1 = hit->pos + hit->n_tokens;
                     uint32_t seg = (s1 < end ? s1 : end) - cur;
                     bool seg_last = is_last && (cur + seg == end);
-                    prc = s->be.slot_prefill_embd(
-                        s->be.ctx, sl->slot_id,
-                        hit->embds + (size_t)(cur - hit->pos) * hit->dim,
-                        seg, seg_last, seg_last ? s->logits_buf : NULL);
+                    const float *e_ptr = hit->embds + (size_t)(cur - hit->pos) * hit->dim;
+                    if (use_mtp_mm) {
+                        prc = s->be.slot_mtp_prefill_embd(
+                            s->be.ctx, sl->slot_id, e_ptr, seg,
+                            seg_last ? s->logits_buf : NULL);
+                    } else {
+                        prc = s->be.slot_prefill_embd(
+                            s->be.ctx, sl->slot_id, e_ptr, seg,
+                            seg_last, seg_last ? s->logits_buf : NULL);
+                    }
                     cur += seg;
                 } else {
                     uint32_t seg = next_span_start - cur;
                     bool seg_last = is_last && (cur + seg == end);
-                    prc = s->be.slot_prefill(
-                        s->be.ctx, sl->slot_id, r->tokens + cur, seg,
-                        seg_last, seg_last ? s->logits_buf : NULL);
+                    if (use_mtp_mm) {
+                        prc = s->be.mtp_prefill(
+                            s->be.ctx, sl->slot_id, r->tokens + cur, seg,
+                            seg_last ? s->logits_buf : NULL);
+                    } else {
+                        prc = s->be.slot_prefill(
+                            s->be.ctx, sl->slot_id, r->tokens + cur, seg,
+                            seg_last, seg_last ? s->logits_buf : NULL);
+                    }
                     cur += seg;
                 }
             }
+            if (prc == 0 && use_mtp_mm) r->mtp_synced = true;
         }
         if (prc != 0) {
             finish_slot(s, sl, CHONK_FINISH_ERROR);

@@ -108,6 +108,8 @@ typedef struct chonk_sched_backend {
     int  (*slot_prefill_embd)(void *ctx, uint32_t slot, const float *embds,
                               uint32_t n_tokens, bool compute_logits,
                               float *out_logits_last);
+    int  (*slot_mtp_prefill_embd)(void *ctx, uint32_t slot, const float *embds,
+                                  uint32_t n_tokens, float *out_logits_last);
     int  (*decode_batch)(void *ctx, const uint32_t *slot_ids,
                          const int32_t *tokens, uint32_t B,
                          float *out_logits_flat);

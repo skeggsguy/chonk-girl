@@ -214,6 +214,20 @@ static int mb_import_mtp_ckpt(void *ctx, uint32_t s, uint32_t np, const void *kv
 static int mb_mtp_prefill(void *ctx, uint32_t slot, const int32_t *toks, uint32_t n, float *out_lg) {
     return mb_prefill(ctx, slot, toks, n, true, out_lg);
 }
+static uint32_t g_mm_mtp_embd_calls = 0;
+static int mb_prefill_embd(void *ctx, uint32_t slot, const float *embds, uint32_t n,
+                           bool comp_lg, float *out_lg) {
+    (void)embds;
+    int32_t *tmp = (int32_t *)calloc(n, sizeof(int32_t));
+    int rc = mb_prefill(ctx, slot, tmp, n, comp_lg, out_lg);
+    free(tmp);
+    return rc;
+}
+static int mb_mtp_prefill_embd(void *ctx, uint32_t slot, const float *embds, uint32_t n,
+                               float *out_lg) {
+    g_mm_mtp_embd_calls++;
+    return mb_prefill_embd(ctx, slot, embds, n, out_lg != NULL, out_lg);
+}
 
 static uint32_t g_slice_progress = 0;
 static uint32_t g_slice_yields   = 0;
@@ -1174,6 +1188,81 @@ int main(void) {
                (unsigned long long)st_end.shelf_spills);
     }
 
-    printf("test_scheduler: ALL 13 SCENARIOS PASSED\n");
+    /* ---- S14: Multimodal MTP prefill_embd + content-hashed prefix cache past image ---- */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 5u, true);
+        be.mtp_h_dim             = 1u;
+        be.mtp_kv_pool           = mb_kv_pool;
+        be.get_mtp_ckpt          = mb_get_mtp_ckpt;
+        be.attach_mtp_ckpt       = mb_attach_mtp_ckpt;
+        be.slot_prefill_embd     = mb_prefill_embd;
+        be.slot_mtp_prefill_embd = mb_mtp_prefill_embd;
+        g_mm_mtp_embd_calls      = 0u;
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u, .enable_utility_lane = true,
+            .prefill_chunk_active = 256u, .prefill_chunk_idle = 256u,
+            .max_ram_ckpts = 4u, .enable_mtp = true, .mtp_k = 2u,
+        };
+        /* Test content-hashed negative synthetic image token IDs:
+         * Image A at [40..79] (40 tokens) with unique negative IDs -1000..-1039;
+         * Image B at [40..79] with different negative IDs -2000..-2039.
+         * Turn 1 (Image A, 160 tok): saves L1 ckpt at 128 -> Turn 2 (same Image A, 180 tok)
+         * hits 128 in L1 (past image!) with MTP active; Turn 3 (Image B, 180 tok) MUST NOT collide! */
+        int32_t mm_a[180], mm_b[180];
+        for (int i = 0; i < 180; i++) { mm_a[i] = 3000 + i; mm_b[i] = 3000 + i; }
+        for (int t = 0; t < 40; t++) { mm_a[40 + t] = -1000 - t; mm_b[40 + t] = -2000 - t; }
+
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+        float dummy_embd[40 * 4] = {0};
+        chonk_sched_image_span_t sp_a = { .pos = 40u, .n_tokens = 40u, .dim = 4u, .embds = dummy_embd };
+        rec_t r1 = {0}, r2 = {0}, r3 = {0};
+        chonk_sched_req_t q1 = {
+            .prompt_tokens = mm_a, .n_prompt = 160u, .max_tokens = 8u,
+            .image_spans = &sp_a, .n_image_spans = 1u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r1,
+        };
+        q1.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &q1, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r1.done);
+
+        /* Turn 2 (same Image A): MUST hit L1 past the image (128 tok) + MTP active! */
+        chonk_sched_stats_t st0, st1;
+        chonk_sched_get_stats(sc, &st0);
+        chonk_sched_req_t q2 = {
+            .prompt_tokens = mm_a, .n_prompt = 180u, .max_tokens = 8u,
+            .image_spans = &sp_a, .n_image_spans = 1u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r2,
+        };
+        q2.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &q2, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        chonk_sched_get_stats(sc, &st1);
+        assert(r2.done && r2.cache_src == CHONK_CACHE_L1_RAM && r2.cache_read == 128u);
+        assert(g_mm_mtp_embd_calls == 1u); /* Turn 1 ran MTP embd; Turn 2 skipped image completely! */
+        assert(st1.mtp_rounds > st0.mtp_rounds && st1.mtp_accepted > st0.mtp_accepted);
+
+        /* Turn 3 (different Image B): MUST NOT collide with Image A's cached pages! */
+        chonk_sched_req_t q3 = {
+            .prompt_tokens = mm_b, .n_prompt = 180u, .max_tokens = 4u,
+            .image_spans = &sp_a, .n_image_spans = 1u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r3,
+        };
+        q3.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &q3, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r3.done && r3.cache_read == 0u); /* page 0 [0..63] contains image B -> zero false hit! */
+
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+        printf("  [PASS] S14: content-hashed image prefix cache past image A (128/180 L1) + zero collision on image B (0/180)\n");
+    }
+
+    printf("test_scheduler: ALL 14 SCENARIOS PASSED\n");
     return 0;
 }

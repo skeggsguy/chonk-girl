@@ -3319,16 +3319,17 @@ int chonk_model_forward(chonk_model_t         *m,
 /* Native MTP Layer 40 forward pass & speculative decoding API         */
 /* ------------------------------------------------------------------ */
 
-static int mtp_forward_chunk(chonk_model_t         *m,
-                             uint32_t               slot,
-                             const int32_t         *tokens,
-                             const float           *h_in, /* [T, D] */
-                             uint32_t               pos0,
-                             uint32_t               T,
-                             bool                   compute_logits,
-                             float                 *out_h_last,      /* [D] or NULL */
-                             float                 *out_logits_last, /* [V] or NULL */
-                             chonk_model_profile_t *prof) {
+static int mtp_forward_chunk_ex(chonk_model_t         *m,
+                                uint32_t               slot,
+                                const int32_t         *tokens,
+                                const float           *embds, /* optional [T, D] when tokens==NULL */
+                                const float           *h_in,  /* [T, D] */
+                                uint32_t               pos0,
+                                uint32_t               T,
+                                bool                   compute_logits,
+                                float                 *out_h_last,      /* [D] or NULL */
+                                float                 *out_logits_last, /* [V] or NULL */
+                                chonk_model_profile_t *prof) {
     if (slot >= m->n_slots) return -1;
     const chonk_hparams_t *hp = &m->hp;
     const chonk_layer_w_t *l  = &m->mtp.layer;
@@ -3361,7 +3362,11 @@ static int mtp_forward_chunk(chonk_model_t         *m,
         m->mtp.kv_pages_alloc[slot] = need_pages;
     }
 
-    memcpy(arg_host_ptr(m->sc.tok_ids), tokens, (size_t)T * sizeof(int32_t));
+    if (embds) {
+        memcpy(arg_host_ptr(m->sc.cur), embds, (size_t)T * D * sizeof(float));
+    } else {
+        memcpy(arg_host_ptr(m->sc.tok_ids), tokens, (size_t)T * sizeof(int32_t));
+    }
     memcpy(arg_host_ptr(m->mtp.sc_h_in), h_in, (size_t)T * D * sizeof(float));
 
     chonk_metal_buf_arg_t slab_ptrs_arg = { m->mtp.kv_slab_ptrs_buf, 0 };
@@ -3376,7 +3381,9 @@ static int mtp_forward_chunk(chonk_model_t         *m,
     if (!cmd) return -1;
 
     /* 1) eh_proj(concat(rmsnorm(embed(tok), enorm), rmsnorm(h_in, hnorm))) -> x */
-    if (!chonk_ops_embed_q8_0(m->ops, cmd, m->sc.tok_ids, m->token_embd.arg, m->sc.cur, T, D)) goto fail;
+    if (!embds) {
+        if (!chonk_ops_embed_q8_0(m->ops, cmd, m->sc.tok_ids, m->token_embd.arg, m->sc.cur, T, D)) goto fail;
+    }
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_h_in, m->mtp.hnorm.arg, m->mtp.sc_h_in, T, D, hp->rms_eps)) goto fail;
     chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->sc.cur, m->mtp.enorm.arg, m->sc.cur, T, D, hp->rms_eps)) goto fail;
@@ -3581,6 +3588,20 @@ bool chonk_model_has_mtp(const chonk_model_t *m) {
     return m && m->mtp.enabled;
 }
 
+static int mtp_forward_chunk(chonk_model_t         *m,
+                             uint32_t               slot,
+                             const int32_t         *tokens,
+                             const float           *h_in,
+                             uint32_t               pos0,
+                             uint32_t               T,
+                             bool                   compute_logits,
+                             float                 *out_h_last,
+                             float                 *out_logits_last,
+                             chonk_model_profile_t *prof) {
+    return mtp_forward_chunk_ex(m, slot, tokens, NULL, h_in, pos0, T,
+                                compute_logits, out_h_last, out_logits_last, prof);
+}
+
 chonk_kv_pool_t *chonk_model_mtp_kv_pool(chonk_model_t *m) {
     return (m && m->mtp.enabled) ? m->mtp.kv_pool : NULL;
 }
@@ -3621,6 +3642,53 @@ int chonk_model_slot_mtp_prefill(chonk_model_t         *m,
         }
         if (mtp_forward_chunk(m, slot, tokens + off, h_shift, pos0, chunk,
                               false, NULL, NULL, prof) != 0) {
+            free(h_chunk); free(h_shift);
+            return -1;
+        }
+        memcpy(slot_ph, h_chunk + (size_t)(chunk - 1u) * D, (size_t)D * sizeof(float));
+        off += chunk;
+    }
+
+    free(h_chunk);
+    free(h_shift);
+    return 0;
+}
+
+int chonk_model_slot_mtp_prefill_embd(chonk_model_t         *m,
+                                      uint32_t               slot,
+                                      const float           *embds,
+                                      uint32_t               n_tokens,
+                                      float                 *out_logits_last,
+                                      chonk_model_profile_t *prof) {
+    if (!m || !m->mtp.enabled || slot >= m->n_slots || !embds || n_tokens == 0) return -1;
+    const uint32_t D = m->hp.n_embd;
+    float *h_chunk = (float *)malloc((size_t)m->max_batch_tokens * D * sizeof(float));
+    float *h_shift = (float *)malloc((size_t)m->max_batch_tokens * D * sizeof(float));
+    if (!h_chunk || !h_shift) { free(h_chunk); free(h_shift); return -1; }
+    float *slot_ph = m->mtp.pending_h + (size_t)slot * D;
+
+    uint32_t off = 0;
+    while (off < n_tokens) {
+        uint32_t chunk = n_tokens - off;
+        if (chunk > m->max_batch_tokens) chunk = m->max_batch_tokens;
+        bool is_last = (off + chunk == n_tokens);
+        bool need_logits = is_last && (out_logits_last != NULL);
+        uint32_t pos0 = m->slot_seq_pos[slot];
+        const float *e_ptr = embds + (size_t)off * D;
+
+        if (forward_chunk(m, slot, NULL, NULL, e_ptr, chunk, need_logits,
+                          true /* all_rows_hidden */, false, false,
+                          need_logits ? out_logits_last : NULL, h_chunk,
+                          NULL, NULL, prof) != 0) {
+            free(h_chunk); free(h_shift);
+            return -1;
+        }
+        memcpy(h_shift, slot_ph, (size_t)D * sizeof(float));
+        if (chunk > 1u) {
+            memcpy(h_shift + D, h_chunk, (size_t)(chunk - 1u) * D * sizeof(float));
+        }
+        if (mtp_forward_chunk_ex(m, slot, NULL, e_ptr, h_shift, pos0, chunk,
+                                 false, NULL, NULL, prof) != 0) {
             free(h_chunk); free(h_shift);
             return -1;
         }
