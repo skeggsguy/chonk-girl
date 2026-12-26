@@ -564,8 +564,8 @@ static int alloc_kv_and_state(chonk_model_t *m) {
     };
     m->kv_pool = chonk_kv_pool_create(&cbs, CHONK_KV_MIN_WARM_SLABS);
     if (!m->kv_pool) return -1;
-    /* Cap at 19 slabs = 1,245,184 tokens (1.2M unified pool). */
-    chonk_kv_pool_set_max_slabs(m->kv_pool, 19u);
+    /* Cap at 22 slabs = 1,441,792 tokens (1.4M unified pool). */
+    chonk_kv_pool_set_max_slabs(m->kv_pool, CHONK_KV_DEFAULT_MAX_SLABS);
 
     /* Slot-major GDP recurrent state buffer (30.2 MiB/slot x n_slots). */
     const size_t H = hp->ssm_group_count;
@@ -599,7 +599,7 @@ static int alloc_kv_and_state(chonk_model_t *m) {
 
 /* Aliased scratch arena: persistent core + disjoint per-sublayer overlays
  * (GDP / MQA / Dense FFN / MoE). Keeps ubatch=1024 under 300 MiB even at
- * 1.2M context (idx_scores capped at 16 MiB with sub-chunked indexer). */
+ * 1.4M context (idx_scores capped at 16 MiB with sub-chunked indexer). */
 static int alloc_scratch(chonk_model_t *m) {
     const chonk_hparams_t *hp = &m->hp;
     const size_t T = m->max_batch_tokens;
@@ -965,7 +965,8 @@ static int load_mtp_layer(chonk_model_t *m, const char *mtp_path) {
     };
     m->mtp.kv_pool = chonk_kv_pool_create(&mtp_cbs, 0u);
     if (!m->mtp.kv_pool) goto fail;
-    chonk_kv_pool_set_max_slabs(m->mtp.kv_pool, 19u);
+    /* Cap at 22 slabs = 1,441,792 tokens (1.4M unified pool). */
+    chonk_kv_pool_set_max_slabs(m->mtp.kv_pool, CHONK_KV_DEFAULT_MAX_SLABS);
 
     /* Zero-replay GDP snapshots (CHONK_MTP_MAX_K * 30.2 MiB = 121 MiB). */
     const size_t H = m->hp.ssm_group_count;
@@ -1804,6 +1805,27 @@ static int prepare_moe_desk_plan(chonk_model_t         *m,
     return 0;
 }
 
+/* Roll back pages successfully allocated by earlier slots in a multi-slot
+ * batch. The failing allocation has already rolled itself back, so only the
+ * preceding slots need their allocation counts restored. */
+static void rollback_batch_kv_pages(chonk_model_t *m, const uint32_t *slot_ids,
+                                    const uint32_t *prev_alloc, uint32_t n,
+                                    bool mtp) {
+    chonk_kv_pool_t *pool = mtp ? m->mtp.kv_pool : m->kv_pool;
+    uint32_t *alloc = mtp ? m->mtp.kv_pages_alloc : m->slot_pages_alloc;
+    uint32_t *ptab = (uint32_t *)chonk_buf_ptr(mtp ? m->mtp.kv_page_table_buf
+                                                   : m->kv_page_table_buf);
+    for (uint32_t j = 0; j < n; j++) {
+        uint32_t s = slot_ids[j];
+        if (s >= m->n_slots) continue;
+        uint32_t *slot_ptab = ptab + (size_t)s * m->kv_max_pages;
+        for (uint32_t p = prev_alloc[j]; p < alloc[s]; p++) {
+            chonk_kv_pool_release(pool, slot_ptab[p]);
+        }
+        alloc[s] = prev_alloc[j];
+    }
+}
+
 static int forward_chunk_ex(chonk_model_t               *m,
                             uint32_t                     slot,
                             const uint32_t              *ragged_slot_ids, /* NULL => single-slot T; non-NULL => ragged */
@@ -1855,16 +1877,22 @@ static int forward_chunk_ex(chonk_model_t               *m,
             ragged_n_slots > CHONK_MAX_SLOTS || T == 0 || T > m->max_batch_tokens) {
             return -1;
         }
+        uint32_t prev_alloc[CHONK_MAX_SLOTS] = {0};
         uint32_t r_acc = 0;
         for (uint32_t b = 0; b < ragged_n_slots; b++) {
             uint32_t s   = ragged_slot_ids[b];
             uint32_t cnt = ragged_row_cnt[b];
-            if (s >= m->n_slots || cnt == 0 || r_acc + cnt > T) return -1;
+            if (s >= m->n_slots || cnt == 0 || r_acc + cnt > T) {
+                if (start_layer == 0u) rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, b, false);
+                return -1;
+            }
+            prev_alloc[b] = m->slot_pages_alloc[s];
             uint32_t p  = m->slot_seq_pos[s];
             uint32_t nk = p + cnt;
             if (nk > m->max_seq_len) {
                 fprintf(stderr, "chonk_model_prefill_batch: slot %u pos %u > max_seq_len %u\n",
                         s, nk, m->max_seq_len);
+                if (start_layer == 0u) rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, b, false);
                 return -1;
             }
             if (start_layer == 0u) {
@@ -1875,6 +1903,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                                      (size_t)s * m->kv_max_pages;
                     if (chonk_kv_pool_alloc_pages(m->kv_pool, add, ptab + m->slot_pages_alloc[s]) != CHONK_KV_OK) {
                         fprintf(stderr, "chonk_model_prefill_batch: KV pool exhausted on slot %u\n", s);
+                        rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, b, false);
                         return -1;
                     }
                     m->slot_pages_alloc[s] = need_pages;
@@ -1885,7 +1914,10 @@ static int forward_chunk_ex(chonk_model_t               *m,
             r_acc += cnt;
             if (nk > max_n_kv) max_n_kv = nk;
         }
-        if (r_acc != T) return -1;
+        if (r_acc != T) {
+            if (start_layer == 0u) rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, ragged_n_slots, false);
+            return -1;
+        }
     } else if (is_ragged) {
         uint32_t *sid_dst = (uint32_t *)arg_host_ptr(m->sc.slot_ids);
         uint32_t *pos_dst = (uint32_t *)arg_host_ptr(m->sc.slot_pos);
@@ -1898,16 +1930,22 @@ static int forward_chunk_ex(chonk_model_t               *m,
             uint32_t *g_roff = (uint32_t *)arg_host_ptr(m->sc.gdp_row_off);
             uint32_t *g_rcnt = (uint32_t *)arg_host_ptr(m->sc.gdp_row_cnt);
             uint32_t *g_soff = (uint32_t *)arg_host_ptr(m->sc.gdp_snap_off);
+            uint32_t prev_alloc[CHONK_MAX_SLOTS] = {0};
             uint32_t r_acc = 0, s_acc = 0;
             for (uint32_t b = 0; b < ragged_n_slots; b++) {
                 uint32_t s   = ragged_slot_ids[b];
                 uint32_t cnt = ragged_row_cnt[b];
-                if (s >= m->n_slots || cnt == 0 || r_acc + cnt > T) return -1;
+                if (s >= m->n_slots || cnt == 0 || r_acc + cnt > T) {
+                    rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, b, false);
+                    return -1;
+                }
+                prev_alloc[b] = m->slot_pages_alloc[s];
                 uint32_t p  = m->slot_seq_pos[s];
                 uint32_t nk = p + cnt;
                 if (nk > m->max_seq_len) {
                     fprintf(stderr, "chonk_model_mtp_verify_batch: slot %u pos %u > max_seq_len %u\n",
                             s, nk, m->max_seq_len);
+                    rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, b, false);
                     return -1;
                 }
                 const uint32_t need_pages = (nk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS;
@@ -1917,6 +1955,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                                      (size_t)s * m->kv_max_pages;
                     if (chonk_kv_pool_alloc_pages(m->kv_pool, add, ptab + m->slot_pages_alloc[s]) != CHONK_KV_OK) {
                         fprintf(stderr, "chonk_model_mtp_verify_batch: KV pool exhausted on slot %u\n", s);
+                        rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, b, false);
                         return -1;
                     }
                     m->slot_pages_alloc[s] = need_pages;
@@ -1933,18 +1972,27 @@ static int forward_chunk_ex(chonk_model_t               *m,
                 s_acc += (cnt - 1u);
                 if (nk > max_n_kv) max_n_kv = nk;
             }
-            if (r_acc != T || s_acc > CHONK_MTP_MAX_K) return -1;
+            if (r_acc != T || s_acc > CHONK_MTP_MAX_K) {
+                rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, ragged_n_slots, false);
+                return -1;
+            }
             ragged_total_snaps = s_acc;
         } else {
             if (T == 0 || T > m->n_slots || T > CHONK_MAX_SLOTS) return -1;
+            uint32_t prev_alloc[CHONK_MAX_SLOTS] = {0};
             for (uint32_t b = 0; b < T; b++) {
                 uint32_t s = ragged_slot_ids[b];
-                if (s >= m->n_slots) return -1;
+                if (s >= m->n_slots) {
+                    rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, b, false);
+                    return -1;
+                }
+                prev_alloc[b] = m->slot_pages_alloc[s];
                 uint32_t p = m->slot_seq_pos[s];
                 uint32_t nk = p + 1u;
                 if (nk > m->max_seq_len) {
                     fprintf(stderr, "chonk_model_decode_batch: slot %u pos %u > max_seq_len %u\n",
                             s, nk, m->max_seq_len);
+                    rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, b, false);
                     return -1;
                 }
                 const uint32_t need_pages = (nk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS;
@@ -1954,6 +2002,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                                      (size_t)s * m->kv_max_pages;
                     if (chonk_kv_pool_alloc_pages(m->kv_pool, add, ptab + m->slot_pages_alloc[s]) != CHONK_KV_OK) {
                         fprintf(stderr, "chonk_model_decode_batch: KV pool exhausted on slot %u\n", s);
+                        rollback_batch_kv_pages(m, ragged_slot_ids, prev_alloc, b, false);
                         return -1;
                     }
                     m->slot_pages_alloc[s] = need_pages;
@@ -2527,7 +2576,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
 
                 const uint32_t use_topk = need_topk ? 1u : 0u;
                 if (use_topk) {
-                    /* Sub-chunk indexer to keep idx_scores <= 16 MiB even at 1.2M ctx. */
+                    /* Sub-chunk indexer to keep idx_scores <= 16 MiB even at 1.4M ctx. */
                     uint32_t t_step = CHONK_IDX_SCORES_CAP_FLOATS / n_kv;
                     if (t_step == 0) t_step = 1;
                     if (t_step > T) t_step = T;
@@ -4204,7 +4253,8 @@ int chonk_model_mtp_sync_after_batch(chonk_model_t  *m,
     const uint32_t D_idx = hp->indexer_head_size;
 
     uint32_t n_sync = 0;
-    uint32_t sync_b[CHONK_MAX_SLOTS];
+    uint32_t sync_slots[CHONK_MAX_SLOTS];
+    uint32_t sync_prev_alloc[CHONK_MAX_SLOTS];
     uint32_t *sid_dst = (uint32_t *)arg_host_ptr(m->sc.slot_ids);
     uint32_t *pos_dst = (uint32_t *)arg_host_ptr(m->sc.slot_pos);
     int32_t  *tok_dst = (int32_t *)arg_host_ptr(m->sc.tok_ids);
@@ -4214,21 +4264,27 @@ int chonk_model_mtp_sync_after_batch(chonk_model_t  *m,
     for (uint32_t b = 0; b < B; b++) {
         if (!sync_mask[b]) continue;
         uint32_t s = slot_ids[b];
-        if (s >= m->n_slots || m->slot_seq_pos[s] == 0) return -1;
+        if (s >= m->n_slots || m->slot_seq_pos[s] == 0) {
+            rollback_batch_kv_pages(m, sync_slots, sync_prev_alloc, n_sync, true);
+            return -1;
+        }
         uint32_t pos = m->slot_seq_pos[s] - 1u; /* position just processed by decode_batch */
         uint32_t n_kv = pos + 1u;
         const uint32_t need_pages = (n_kv + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS;
-        if (need_pages > m->mtp.kv_pages_alloc[s]) {
-            uint32_t add = need_pages - m->mtp.kv_pages_alloc[s];
+        uint32_t prev_p = m->mtp.kv_pages_alloc[s];
+        if (need_pages > prev_p) {
+            uint32_t add = need_pages - prev_p;
             uint32_t *ptab = (uint32_t *)chonk_buf_ptr(m->mtp.kv_page_table_buf) +
                              (size_t)s * m->kv_max_pages;
             if (chonk_kv_pool_alloc_pages(m->mtp.kv_pool, add,
-                                          ptab + m->mtp.kv_pages_alloc[s]) != CHONK_KV_OK) {
+                                          ptab + prev_p) != CHONK_KV_OK) {
+                rollback_batch_kv_pages(m, sync_slots, sync_prev_alloc, n_sync, true);
                 return -1;
             }
             m->mtp.kv_pages_alloc[s] = need_pages;
         }
-        sync_b[n_sync]  = b;
+        sync_slots[n_sync]      = s;
+        sync_prev_alloc[n_sync] = prev_p;
         sid_dst[n_sync] = s;
         pos_dst[n_sync] = pos;
         tok_dst[n_sync] = tokens[b];
@@ -4239,7 +4295,6 @@ int chonk_model_mtp_sync_after_batch(chonk_model_t  *m,
                (size_t)D * sizeof(float));
         n_sync++;
     }
-    (void)sync_b;
     if (n_sync == 0u) return 0;
 
     chonk_metal_buf_arg_t slab_ptrs_arg = { m->mtp.kv_slab_ptrs_buf, 0 };
@@ -4308,13 +4363,18 @@ static int mtp_forward_slots(chonk_model_t         *m,
     const uint32_t d_ff_exp = m->mtp.d_ff_exp;
 
     uint32_t max_n_kv = 0;
+    uint32_t prev_alloc[CHONK_MTP_BATCH_MAX_T] = {0};
     uint32_t *sid_dst = (uint32_t *)arg_host_ptr(m->sc.slot_ids);
     uint32_t *pos_dst = (uint32_t *)arg_host_ptr(m->sc.slot_pos);
     for (uint32_t t = 0; t < T; t++) {
         uint32_t s = slot_ids[t];
         uint32_t p = pos[t];
         uint32_t nk = p + 1u;
-        if (s >= m->n_slots || nk > m->max_seq_len) return -1;
+        if (s >= m->n_slots || nk > m->max_seq_len) {
+            rollback_batch_kv_pages(m, slot_ids, prev_alloc, t, true);
+            return -1;
+        }
+        prev_alloc[t] = m->mtp.kv_pages_alloc[s];
         const uint32_t need_pages = (nk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS;
         if (need_pages > m->mtp.kv_pages_alloc[s]) {
             uint32_t add = need_pages - m->mtp.kv_pages_alloc[s];
@@ -4324,6 +4384,7 @@ static int mtp_forward_slots(chonk_model_t         *m,
                                           ptab + m->mtp.kv_pages_alloc[s]) != CHONK_KV_OK) {
                 fprintf(stderr, "chonk_model_mtp: KV pool exhausted on slot %u at %u pages\n",
                         s, need_pages);
+                rollback_batch_kv_pages(m, slot_ids, prev_alloc, t, true);
                 return -1;
             }
             m->mtp.kv_pages_alloc[s] = need_pages;

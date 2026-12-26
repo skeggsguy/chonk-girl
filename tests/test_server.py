@@ -88,8 +88,10 @@ def main():
         assert h["vision_gpu_mib"] == 0.0 and h["shelf_enabled"] is True
 
         st, sl = req_json(port, "GET", "/slots")
-        assert st == 200 and len(sl) == 5
-        assert [x["lane"] for x in sl] == ["main", "main", "main", "main", "utility"]
+        assert st == 200 and len(sl) == 6
+        assert [x["lane"] for x in sl] == ["main", "main", "main", "main", "main", "utility"]
+        assert all(x["max_ctx"] == 409600 for x in sl[:5])
+        assert sl[5]["max_ctx"] == 61440
 
         st, ms = req_json(port, "GET", "/v1/models")
         assert st == 200 and len(ms["data"]) == 1
@@ -263,8 +265,8 @@ def main():
         port4 = free_port()
         srv = start_server(port4, shelf_dir, extra=["--utility-lane", "100000"])
         st, sl = req_json(port4, "GET", "/slots")
-        assert st == 200 and len(sl) == 5
-        assert sl[4]["lane"] == "utility" and sl[4]["max_ctx"] == 100000
+        assert st == 200 and len(sl) == 6
+        assert sl[5]["lane"] == "utility" and sl[5]["max_ctx"] == 100000
         srv.send_signal(signal.SIGTERM)
         assert srv.wait(timeout=5) == 0
         srv = None
@@ -273,7 +275,7 @@ def main():
         port5 = free_port()
         srv = start_server(port5, shelf_dir, extra=["--utility-lane", "0"])
         st, sl = req_json(port5, "GET", "/slots")
-        assert st == 200 and len(sl) == 4
+        assert st == 200 and len(sl) == 5
         assert all(x["lane"] == "main" for x in sl)
         st, fallback = req_json(port5, "POST", "/v1/messages", {
             "messages": [{"role": "user", "content": "Hello"}],

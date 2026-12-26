@@ -24,6 +24,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -64,6 +65,7 @@ typedef struct chonk_job {
 struct chonk_desk {
     /* caller-provided backing store */
     uint8_t *pool_base;
+    size_t   pool_bytes;
     size_t   slot_stride_bytes;
 
     /* geometry */
@@ -498,6 +500,7 @@ chonk_desk_t *chonk_desk_init(uint8_t *pool_base,
         return NULL;
     }
     desk->pool_base = pool_base;
+    desk->pool_bytes = (size_t)max_slots * slot_stride_bytes;
     desk->slot_stride_bytes = slot_stride_bytes;
     desk->max_slots = max_slots;
     desk->active_slots = max_slots;
@@ -623,6 +626,7 @@ int chonk_desk_set_active_slots(chonk_desk_t *desk, uint32_t new_active) {
     }
     pthread_mutex_lock(&desk->mtx);
     if (new_active < desk->active_slots) {
+        const uint32_t old_active = desk->active_slots;
         /* Evict unpinned LRU slots with index >= new_active so idle KV slabs
          * can lend / reclaim desk memory cleanly. */
         for (int32_t idx = desk->lru_tail; idx != CHONK_DESK_LRU_NONE;) {
@@ -633,6 +637,44 @@ int chonk_desk_set_active_slots(chonk_desk_t *desk, uint32_t new_active) {
                 slot_release(desk, idx, 1);
             }
             idx = next;
+        }
+
+        /* Only a completely idle suffix is safe to advise.  A pinned or
+         * loading slot stops the scan: never discard pages belonging to an
+         * active slot, even when an earlier tail slot is clean. */
+        uint32_t first_clean_tail = old_active;
+        while (first_clean_tail > new_active) {
+            chonk_slot_t *s = &desk->slots[first_clean_tail - 1];
+            if (s->pin_count != 0 || s->state == CHONK_SLOT_LOADING) {
+                break;
+            }
+            first_clean_tail--;
+        }
+        if (desk->pool_base != NULL && first_clean_tail < old_active) {
+            long page_size = sysconf(_SC_PAGESIZE);
+            if (page_size > 0) {
+                const size_t page = (size_t)page_size;
+                const size_t start_off = (size_t)first_clean_tail * desk->slot_stride_bytes;
+                const size_t end_off = (size_t)old_active * desk->slot_stride_bytes;
+                if (end_off <= desk->pool_bytes) {
+                    const uintptr_t start = (uintptr_t)desk->pool_base + start_off;
+                    const uintptr_t end = (uintptr_t)desk->pool_base + end_off;
+                    const uintptr_t aligned_start = (start + page - 1) & ~((uintptr_t)page - 1);
+                    const uintptr_t aligned_end = end & ~((uintptr_t)page - 1);
+                    if (aligned_start < aligned_end) {
+#if defined(MADV_FREE)
+                        const int advice = MADV_FREE;
+#elif defined(MADV_DONTNEED)
+                        const int advice = MADV_DONTNEED;
+#else
+                        const int advice = 0;
+#endif
+                        if (advice != 0) {
+                            (void)madvise((void *)aligned_start, aligned_end - aligned_start, advice);
+                        }
+                    }
+                }
+            }
         }
     }
     desk->active_slots = new_active;

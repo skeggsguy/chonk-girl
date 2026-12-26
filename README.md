@@ -4,7 +4,7 @@
 
 <h1 align="center">Chonk Girl</h1>
 
-Hi, I'm **Chonk Girl** — a custom C11 + Metal 4 inference engine built to run **NemoChonk-Nano-95B-A7B-Preview** smoothly on a **Mac mini M5 Pro (64 GB)** with **4 × 400K** sessions, a **60K** utility lane, **1.2M** unified Q8 KV cache, lazy Pixtral vision, and a **20 GB** external-SSD session shelf. I keep hot MoE experts cozy in unified memory, stream the rest straight out of my SSD backpack, and leave **≥ 16 GB RAM free** with **0 MB swap**.
+Hi, I'm **Chonk Girl** — a custom C11 + Metal 4 inference engine built to run **NemoChonk-Nano-95B-A7B-Preview** smoothly on a **Mac mini M5 Pro (64 GB)** with **5 × 400K** sessions, a **60K** utility lane, **1.4M** unified Q8 KV cache, lazy Pixtral vision, and a **20 GB** external-SSD session shelf. I keep hot MoE experts cozy in unified memory, stream the rest straight out of my SSD backpack, and leave **≥ 16 GB RAM free** with **0 MB swap**.
 
 ---
 
@@ -25,6 +25,13 @@ make all && make test
 ```
 
 Serves OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `X-Lane: utility`, `/v1/models`, `/slots`, and `/health` on `http://127.0.0.1:8080`.
+
+---
+
+## Features
+
+- **Utility Lane (`X-Lane: utility`):** Pass the `X-Lane: utility` HTTP header to run lightweight background tasks like title renames, memory saves, and summaries in a dedicated 60K slow background lane that stays out of the way of your main sessions.
+- **SSD Session Shelf (Opt-in via `--shelf-dir`):** Opt in by passing `--shelf-dir <dir>` so that when a conversation rolls out of the 5 active in-RAM context sessions, its state is saved to SSD (using up to 20 GB by default) and can resume later without re-prefilling from scratch—and because writes only happen on session eviction or shutdown, SSD wear is extremely low and would take 25+ years to wear out a typical NVMe drive.
 
 ---
 

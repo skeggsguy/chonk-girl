@@ -109,7 +109,7 @@ Start `chonk-girl` on `127.0.0.1:8080` (must be run from a directory containing 
 | `--shelf-dir <dir>` | off | L2 external-SSD cold session cache (saves on RAM eviction & `SIGTERM`) |
 | `--shelf-gb <N>` | `20` | Hard LRU quota (GiB) for L2 SSD session shelf |
 | `--desk-mib <N>` | auto (`28672` on 64 GiB) | Expert RAM desk budget (auto-sized to keep ≥ 16 GiB RAM free) |
-| `--no-utility-lane` | enabled | Disables the dedicated 5th slot (`60K` `X-Lane: utility`) |
+| `--no-utility-lane` | enabled | Disables the dedicated 6th slot (`60K` `X-Lane: utility`) |
 | `--model-id <name>` | `NemoChonk-Nano-95B-A7B-Preview` | Model ID advertised by `/v1/models` and responses |
 
 ---
@@ -117,7 +117,7 @@ Start `chonk-girl` on `127.0.0.1:8080` (must be run from a directory containing 
 ## 6. Smoke-Test the Running Server
 
 ```bash
-# 1. Health & slots (4 x 400K main + 1 x 60K utility)
+# 1. Health & slots (5 x 400K main + 1 x 60K utility)
 curl -s http://127.0.0.1:8080/health | jq .
 curl -s http://127.0.0.1:8080/slots | jq .
 
@@ -149,7 +149,7 @@ curl -s http://127.0.0.1:8080/v1/messages \
 ### OpenAI-compatible client (e.g. OpenCode)
 - **Base URL:** `http://127.0.0.1:8080/v1`
 - **Model ID:** `chonk-girl` (context: `409600`, output: `32000`, `reasoning_effort`: `low` / `high` / `max`)
-- **Utility lane (titles, triage, fast helpers):** send header `X-Lane: utility` (routes to the isolated 60K slot 4 without waiting behind long main-slot sessions).
+- **Utility lane (titles, triage, fast helpers):** send header `X-Lane: utility` (routes to the isolated 60K slot 5 without waiting behind long main-slot sessions).
 
 ### Anthropic-compatible client
 - **Base URL:** `http://127.0.0.1:8080` (endpoint `/v1/messages`)

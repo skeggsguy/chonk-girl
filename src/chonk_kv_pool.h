@@ -50,9 +50,11 @@ extern "C" {
 #define CHONK_KV_PAGE_TOKENS   64u
 /* Pages per slab: 1024 pages = 65,536 tokens per slab. */
 #define CHONK_KV_SLAB_PAGES    1024u
-/* Hard ceiling: 32 slabs = 2M tokens (NemoChonk's 1.2M unified pool needs
- * only 19 slabs = 1,245,184 tokens). */
-#define CHONK_KV_MAX_SLABS     32u
+/* Hard ceiling: 32 slabs = 2M tokens (NemoChonk's 1.4M unified pool needs
+ * 22 slabs = 1,441,792 tokens). */
+#define CHONK_KV_MAX_SLABS         32u
+/* Default unified KV pool cap: 22 slabs = 1,441,792 tokens (~1.4M). */
+#define CHONK_KV_DEFAULT_MAX_SLABS 22u
 /* Default warm floor kept by chonk_kv_pool_shrink_idle_slabs(). */
 #define CHONK_KV_MIN_WARM_SLABS 1u
 
@@ -229,6 +231,10 @@ int chonk_prefix_insert(chonk_prefix_tree_t *tree, const int32_t *tokens,
  * in-place with its longer end-of-decode checkpoint). */
 void chonk_prefix_clear_ckpt(chonk_prefix_tree_t *tree, const int32_t *tokens,
                              uint32_t n_pages, uint64_t ckpt_id);
+
+/* Prune all leaf nodes (and newly exposed un-checkpointed parent leaves)
+ * that have !has_ckpt and refcount == 1. Returns number of pages released. */
+uint32_t chonk_prefix_prune_dead_leaves(chonk_prefix_tree_t *tree);
 
 /*
  * Evict toward `target_free` freed pages: refcount-1 LRU leaves FIRST (a leaf

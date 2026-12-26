@@ -2,8 +2,8 @@
  * chonk_scheduler.h — Continuous-batching multi-session scheduler for chonky-girl.
  *
  * Manages:
- *   - 4 x 400K main slots (0..3) + optional 1 x 60K utility slot (4, X-Lane: utility)
- *     sharing the unified 1.2M lazy-slab Q8_0 KV pool (chonk_kv_pool_t).
+ *   - 5 x 400K main slots (0..4) + optional 1 x 60K utility slot (5, X-Lane: utility)
+ *     sharing the unified 1.4M lazy-slab Q8_0 KV pool (chonk_kv_pool_t).
  *   - L1 RAM CoW prefix sharing (chonk_prefix_tree_t + bounded FP32 GDP checkpoint pool).
  *   - L2 External-SSD cold session shelf (chonk_shelf, 20 GiB hard LRU cap, F_NOCACHE):
  *     spills on RAM eviction/release AND clean SIGTERM flush (chonk_sched_flush_shelf).
@@ -179,8 +179,8 @@ typedef struct chonk_sched_backend {
 } chonk_sched_backend_t;
 
 typedef struct chonk_sched_cfg {
-    uint32_t n_main_slots;         /* default: 4 (slots 0..3)                 */
-    bool     enable_utility_lane;  /* default: true (slot 4, 60K cap)         */
+    uint32_t n_main_slots;         /* default: 5 (slots 0..4)                 */
+    bool     enable_utility_lane;  /* default: true (slot 5, 60K cap)         */
     uint32_t main_max_ctx;         /* default: 409600 (400K)                  */
     uint32_t utility_max_ctx;      /* default: 61440  (60K)                   */
     uint32_t max_queue_main;       /* default: 16 (overload => EBUSY / 429)   */
@@ -189,7 +189,7 @@ typedef struct chonk_sched_cfg {
     uint32_t utility_decode_stride;  /* default: 4 (1 utility decode step per N main decode steps when main active; 1 = unthrottled) */
     uint32_t prefill_chunk_active; /* default: 256 (while decoders active)    */
     uint32_t prefill_chunk_idle;   /* default: 512 (no decoders active)       */
-    uint32_t max_ram_ckpts;        /* default: 4 (~126 MiB FP32 GDP L1 cache, 1 per main session) */
+    uint32_t max_ram_ckpts;        /* default: 5 (~151 MiB FP32 GDP L1 cache, 1 per main session) */
     bool     enable_mtp;           /* default: true if backend has_mtp        */
     uint32_t mtp_k;                /* default: 2 (1..4)                       */
     float    mtp_p_min;            /* default: 0.4f                           */

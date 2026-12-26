@@ -14,7 +14,7 @@
 #define MOCK_EOS       2
 #define MOCK_GDP_BYTES 128u
 #define MOCK_KV_BYTES  64u
-#define MOCK_MAX_PAGES 64u
+#define MOCK_MAX_PAGES 256u
 
 typedef struct {
     chonk_kv_pool_t *kv_pool;
@@ -1278,7 +1278,7 @@ int main(void) {
         printf("  [PASS] S14: content-hashed image prefix cache past image A (128/180 L1) + zero collision on image B (0/180)\n");
     }
 
-    /* ---- S15: 4-conversation L1 RAM cache (0 SSD spills across turns) + 5th spills LRU ---- */
+    /* ---- S15: 5-conversation L1 RAM cache (0 SSD spills across turns) + 6th spills LRU ---- */
     {
         char s15_dir[128];
         snprintf(s15_dir, sizeof(s15_dir), "/tmp/chonk_test_s15_%d", (int)getpid());
@@ -1289,7 +1289,7 @@ int main(void) {
         assert(sh != NULL);
 
         mock_be_t mb; chonk_sched_backend_t be;
-        init_mock(&mb, &be, 5u, true);
+        init_mock(&mb, &be, 6u, true);
         be.mtp_h_dim           = 1u;
         be.mtp_kv_page_bytes   = 16u;
         be.mtp_kv_pool         = mb_kv_pool;
@@ -1300,24 +1300,35 @@ int main(void) {
         be.import_mtp_ckpt     = mb_import_mtp_ckpt;
 
         chonk_sched_cfg_t cfg = {
-            .n_main_slots = 4u, .enable_utility_lane = true,
+            .n_main_slots = 0u, /* exercise default = 5 main slots! */
+            .enable_utility_lane = true,
             .prefill_chunk_active = 256u, .prefill_chunk_idle = 256u,
-            .max_ram_ckpts = 0u, /* exercise default = 4 conversations! */
+            .max_ram_ckpts = 0u, /* exercise default = 5 conversations! */
             .enable_mtp = true, .mtp_k = 2u,
             .shelf = sh,
         };
         chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
         assert(sc != NULL);
 
-        /* 4 distinct conversations A, B, C, D — each grows across 3 multi-turn rounds (12 reqs). */
-        int32_t conv_toks[4][512];
-        uint32_t conv_len[4] = {0};
-        for (int c = 0; c < 4; c++) {
+        /* Verify default slot geometry: 5 x 400K main + 1 x 60K utility, 22-slab 1.4M pool. */
+        chonk_sched_slot_info_t sinfo[CHONK_MAX_SLOTS];
+        assert(chonk_sched_get_slots(sc, sinfo, CHONK_MAX_SLOTS) == 6u);
+        for (uint32_t i = 0; i < 5u; i++) {
+            assert(sinfo[i].lane == CHONK_LANE_MAIN && sinfo[i].max_ctx == 409600u);
+        }
+        assert(sinfo[5].lane == CHONK_LANE_UTILITY && sinfo[5].max_ctx == 61440u);
+        assert(CHONK_KV_DEFAULT_MAX_SLABS == 22u);
+        assert((uint64_t)CHONK_KV_DEFAULT_MAX_SLABS * CHONK_KV_SLAB_PAGES * CHONK_KV_PAGE_TOKENS == 1441792ULL);
+
+        /* 5 distinct conversations A, B, C, D, E — each grows across 3 multi-turn rounds (15 reqs). */
+        int32_t conv_toks[5][512];
+        uint32_t conv_len[5] = {0};
+        for (int c = 0; c < 5; c++) {
             for (int i = 0; i < 140; i++) conv_toks[c][i] = 20000 + c * 5000 + i;
             conv_len[c] = 140u;
         }
         for (int turn = 0; turn < 3; turn++) {
-            for (int c = 0; c < 4; c++) {
+            for (int c = 0; c < 5; c++) {
                 rec_t rc = {0};
                 chonk_sched_req_t rq = {
                     .prompt_tokens = conv_toks[c], .n_prompt = conv_len[c], .max_tokens = 80u,
@@ -1337,28 +1348,28 @@ int main(void) {
                 for (int k = 0; k < 10; k++) conv_toks[c][conv_len[c]++] = 40000 + c * 100 + turn * 20 + k;
             }
         }
-        /* ZERO SSD spills across all 12 multi-turn requests in 4 conversations! */
-        chonk_sched_stats_t st4;
-        chonk_sched_get_stats(sc, &st4);
-        assert(st4.shelf_spills == 0u);
-        assert(st4.l1_ram_hits == 8u && st4.l2_shelf_hits == 0u);
+        /* ZERO SSD spills across all 15 multi-turn requests in 5 conversations! */
+        chonk_sched_stats_t st5;
+        chonk_sched_get_stats(sc, &st5);
+        assert(st5.shelf_spills == 0u);
+        assert(st5.l1_ram_hits == 10u && st5.l2_shelf_hits == 0u);
 
-        /* 5th distinct conversation E arrives -> spills ONLY LRU conversation A (index 0) to SSD! */
-        int32_t conv_e[160];
-        for (int i = 0; i < 160; i++) conv_e[i] = 60000 + i;
-        rec_t re = {0};
-        chonk_sched_req_t rqe = {
-            .prompt_tokens = conv_e, .n_prompt = 160u, .max_tokens = 8u,
+        /* 6th distinct conversation F arrives -> spills ONLY LRU conversation A (index 0) to SSD! */
+        int32_t conv_f[160];
+        for (int i = 0; i < 160; i++) conv_f[i] = 60000 + i;
+        rec_t rf = {0};
+        chonk_sched_req_t rqf = {
+            .prompt_tokens = conv_f, .n_prompt = 160u, .max_tokens = 8u,
             .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
-            .on_token = on_tok, .user = &re,
+            .on_token = on_tok, .user = &rf,
         };
-        rqe.sampler.temp = 0.0f;
-        assert(chonk_sched_submit(sc, &rqe, NULL) == CHONK_SCHED_OK);
+        rqf.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rqf, NULL) == CHONK_SCHED_OK);
         while (chonk_sched_step(sc) > 0) {}
-        assert(re.done);
+        assert(rf.done);
 
-        /* Conversations B, C, D must STILL be L1 RAM hits (0 L2 hits)! */
-        for (int c = 1; c < 4; c++) {
+        /* Conversations B, C, D, E must STILL be L1 RAM hits (0 L2 hits)! */
+        for (int c = 1; c < 5; c++) {
             rec_t rhit = {0};
             chonk_sched_req_t rqh = {
                 .prompt_tokens = conv_toks[c], .n_prompt = conv_len[c], .max_tokens = 4u,
@@ -1627,10 +1638,185 @@ int main(void) {
             printf("  [PASS] S15 Option B: utility_max_ctx=128 + 20-request queue beyond old cap\n");
         }
 
-        printf("  [PASS] S15: 4-conv RAM cache (12 turns = 0 SSD spills, 100%% L1) + 5th spills LRU A -> L2+MTP hit (%u tok)\n",
+        printf("  [PASS] S15: 5-conv RAM cache (15 turns = 0 SSD spills, 100%% L1) + 6th spills LRU A -> L2+MTP hit (%u tok)\n",
                ra_back.cache_read);
     }
 
-    printf("test_scheduler: ALL 15 SCENARIOS PASSED\n");
+    /* ---- S16: 5 concurrent main sessions + 1 utility (B=6) with batched MTP ---- */
+    {
+        mock_be_t mb_ref; chonk_sched_backend_t be_ref;
+        init_mock(&mb_ref, &be_ref, 6u, false);
+        chonk_sched_cfg_t cfg_ref = {
+            .n_main_slots = 5u, .enable_utility_lane = true, .enable_mtp = false,
+            .utility_prefill_stride = 1u, .utility_decode_stride = 1u,
+        };
+        chonk_sched_t *sc_ref = chonk_sched_create_with_backend(&be_ref, &cfg_ref);
+        assert(sc_ref != NULL);
+
+        int32_t prompts[6][24];
+        rec_t ref_recs[6];
+        for (int s = 0; s < 6; s++) {
+            for (int i = 0; i < 24; i++) prompts[s][i] = 70000 + s * 100 + i;
+            memset(&ref_recs[s], 0, sizeof(ref_recs[s]));
+            chonk_sched_req_t rq = {
+                .prompt_tokens = prompts[s], .n_prompt = 24u, .max_tokens = 12u,
+                .lane = (s == 5) ? CHONK_LANE_UTILITY : CHONK_LANE_MAIN,
+                .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &ref_recs[s],
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc_ref, &rq, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(sc_ref) > 0) {}
+            assert(ref_recs[s].done && ref_recs[s].n_toks == 12u);
+        }
+        chonk_sched_destroy(sc_ref);
+        chonk_kv_pool_destroy(mb_ref.kv_pool);
+
+        mock_be_t mb_b; chonk_sched_backend_t be_b;
+        init_mock(&mb_b, &be_b, 6u, true);
+        chonk_sched_cfg_t cfg_b = {
+            .n_main_slots = 5u, .enable_utility_lane = true, .enable_mtp = true, .mtp_k = 2u,
+            .utility_prefill_stride = 1u, .utility_decode_stride = 1u,
+        };
+        chonk_sched_t *sc_b = chonk_sched_create_with_backend(&be_b, &cfg_b);
+        assert(sc_b != NULL);
+        rec_t b_recs[6];
+        for (int s = 0; s < 6; s++) {
+            memset(&b_recs[s], 0, sizeof(b_recs[s]));
+            chonk_sched_req_t rq = {
+                .prompt_tokens = prompts[s], .n_prompt = 24u, .max_tokens = 12u,
+                .lane = (s == 5) ? CHONK_LANE_UTILITY : CHONK_LANE_MAIN,
+                .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &b_recs[s],
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc_b, &rq, NULL) == CHONK_SCHED_OK);
+        }
+        while (chonk_sched_step(sc_b) > 0) {}
+        chonk_sched_stats_t stb;
+        chonk_sched_get_stats(sc_b, &stb);
+        assert(stb.mtp_rounds > 0u);
+        for (int s = 0; s < 6; s++) {
+            assert(b_recs[s].done && b_recs[s].n_toks == 12u);
+            assert(memcmp(b_recs[s].toks, ref_recs[s].toks, 12u * sizeof(int32_t)) == 0);
+        }
+        chonk_sched_destroy(sc_b);
+        chonk_kv_pool_destroy(mb_b.kv_pool);
+        printf("  [PASS] S16: 5 main + 1 utility (B=6) concurrent batched MTP exact parity (rounds=%llu acc=%llu/%llu)\n",
+               (unsigned long long)stb.mtp_rounds, (unsigned long long)stb.mtp_accepted,
+               (unsigned long long)stb.mtp_drafted);
+    }
+
+    /* ---- S17: OpenCode prompt-end sibling L1 hit + tiny-KV refcount==2 eviction + L2 dedup ---- */
+    {
+        /* 17a) Paired prompt-end + reply-end checkpoints: OpenCode strips reasoning on
+         * Turn 2 (diverging right after Turn 1's prompt) and MUST still get L1 RAM hit! */
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 6u, false);
+        be.export_kv_pages = mb_export_kv_pages;
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 5u, .enable_utility_lane = true,
+            .prefill_chunk_active = 256u, .prefill_chunk_idle = 512u,
+            /* default max_ram_ckpts = 0 -> 10 (2 per main session) */
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        int32_t t1[200], t2[260];
+        for (int i = 0; i < 200; i++) { t1[i] = 7000 + i; t2[i] = 7000 + i; }
+        /* Diverge right at token 200 (Turn 1 reply stripped/reformatted by client). */
+        for (int i = 200; i < 260; i++) t2[i] = 99000 + i;
+
+        rec_t r1 = {0}, r2 = {0};
+        chonk_sched_req_t rq1 = {
+            .prompt_tokens = t1, .n_prompt = 200u, .max_tokens = 80u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r1,
+        };
+        rq1.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq1, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r1.done && r1.n_toks == 80u);
+
+        chonk_sched_req_t rq2 = {
+            .prompt_tokens = t2, .n_prompt = 260u, .max_tokens = 8u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r2,
+        };
+        rq2.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq2, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r2.done && r2.cache_src == CHONK_CACHE_L1_RAM && r2.cache_read == 192u);
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+
+        /* 17b) Tiny 1-slab KV pool (1024 pages): 4 x 240-page L1 checkpoints (= 960 pages
+         * at refcount==2!) + 5th 240-page session MUST evict cleanly instead of deadlocking,
+         * and reloading conv 0 from L2 shelf must not duplicate pages! */
+        char s17_dir[] = "/tmp/chonk_test_s17_shelf_XXXXXX";
+        assert(mkdtemp(s17_dir) != NULL);
+        chonk_shelf *sh = chonk_shelf_open(s17_dir, 64u * 1024u * 1024u,
+                                           0x51700001ULL, CHONK_SHELF_KV_Q8_0);
+        assert(sh != NULL);
+
+        mock_be_t mb2; chonk_sched_backend_t be2;
+        init_mock(&mb2, &be2, 6u, false);
+        be2.export_kv_pages = mb_export_kv_pages;
+        chonk_kv_pool_set_max_slabs(mb2.kv_pool, 1u); /* hard cap = 1024 pages */
+        chonk_sched_cfg_t cfg2 = {
+            .n_main_slots = 5u, .enable_utility_lane = true,
+            .prefill_chunk_active = 2048u, .prefill_chunk_idle = 2048u,
+            .max_ram_ckpts = 10u, .shelf = sh,
+        };
+        chonk_sched_t *sc2 = chonk_sched_create_with_backend(&be2, &cfg2);
+        assert(sc2 != NULL);
+
+        const uint32_t P_LEN = 240u * 64u; /* 15,360 tokens = 240 pages each */
+        int32_t *conv[5];
+        for (int c = 0; c < 5; c++) {
+            conv[c] = (int32_t *)malloc((size_t)(P_LEN + 16u) * sizeof(int32_t));
+            assert(conv[c] != NULL);
+            for (uint32_t i = 0; i < P_LEN + 16u; i++) {
+                conv[c][i] = (c + 1) * 100000 + (int32_t)i;
+            }
+        }
+        /* Submit 5 distinct 240-page conversations sequentially: total = 1200 pages > 1024! */
+        for (int c = 0; c < 5; c++) {
+            rec_t rc_c = {0};
+            chonk_sched_req_t rq = {
+                .prompt_tokens = conv[c], .n_prompt = P_LEN, .max_tokens = 2u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &rc_c,
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc2, &rq, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(sc2) > 0) {}
+            assert(rc_c.done && rc_c.reason == CHONK_FINISH_LENGTH && rc_c.n_toks == 2u);
+        }
+        /* Reload conv 0 (spilled to L2 shelf) with +16 tokens -> L2 hit + zero page duplication! */
+        rec_t r0_back = {0};
+        chonk_sched_req_t rq0 = {
+            .prompt_tokens = conv[0], .n_prompt = P_LEN + 16u, .max_tokens = 2u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r0_back,
+        };
+        rq0.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc2, &rq0, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc2) > 0) {}
+        assert(r0_back.done && r0_back.reason == CHONK_FINISH_LENGTH);
+        assert(r0_back.cache_src == CHONK_CACHE_L2_SHELF && r0_back.cache_read == P_LEN);
+        assert(chonk_kv_pool_total_free_pages(mb2.kv_pool) >= 64u);
+
+        for (int c = 0; c < 5; c++) free(conv[c]);
+        chonk_sched_destroy(sc2);
+        chonk_kv_pool_destroy(mb2.kv_pool);
+        chonk_shelf_close(sh);
+        char rmcmd[256];
+        snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", s17_dir);
+        (void)system(rmcmd);
+        printf("  [PASS] S17: OpenCode prompt-end sibling L1 hit (192 tok) + tiny-KV refcount==2 eviction & L2 dedup\n");
+    }
+
+    printf("test_scheduler: ALL 17 SCENARIOS PASSED\n");
     return 0;
 }

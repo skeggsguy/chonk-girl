@@ -29,7 +29,7 @@ uint16). It reads header + metadata + tensor directory ONLY — never payloads.
 Usage:
   python3 scripts/calc_ceilings.py --model <shard1.gguf> [--mtp <mtp.gguf>]
       --hw-json <hw.json> [--out <ceilings.md>] [--kv q8_0|fp16]
-      [--desk-pct 0.75] [--budget-gib 48.0] [--tokens 1200000]
+      [--desk-pct 0.75] [--budget-gib 48.0] [--tokens 1400000]
 """
 
 import argparse
@@ -392,8 +392,8 @@ def main():
                     help="expert desk RAM residency fraction (default 0.75)")
     ap.add_argument("--budget-gib", type=float, default=48.0,
                     help="hard wired-memory budget in GiB (default 48.0)")
-    ap.add_argument("--tokens", type=int, default=1_200_000,
-                    help="unified KV token pool size (default 1.2M)")
+    ap.add_argument("--tokens", type=int, default=1_400_000,
+                    help="unified KV token pool size (default 1.4M)")
     args = ap.parse_args()
 
     with open(args.hw_json) as f:

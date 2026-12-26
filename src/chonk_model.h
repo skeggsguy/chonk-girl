@@ -42,7 +42,7 @@ typedef struct chonk_model_cfg {
     const char *model_path;       /* required: shard 1 (or single) GGUF path */
     const char *mirror_path;      /* optional: 2nd SSD byte-identical copy   */
     const char *mtp_path;         /* optional: native MTP Layer 40 GGUF path */
-    uint32_t    n_slots;          /* 0 => 1 (single slot); server uses 5     */
+    uint32_t    n_slots;          /* 0 => 1 (single slot); server uses 6     */
     uint32_t    max_seq_len;      /* 0 => default 409600                     */
     uint32_t    max_batch_tokens; /* 0 => default 512                        */
     uint32_t    desk_mib;         /* 0 => auto (<= 32768 MiB, >= 16 GiB free)*/

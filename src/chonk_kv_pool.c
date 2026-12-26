@@ -294,8 +294,10 @@ static kv_prefix_node_t *kv_prefix_find_child(const kv_prefix_node_t *parent,
 /* Iterative DFS (explicit stack: tree depth can reach the full slab ceiling)
  * returning the LRU leaf whose ppage refcount == 1 (only the tree holds it),
  * or NULL when nothing is safely evictable. Shared leaves (refcount > 1) and
- * inner nodes are never candidates. */
-static kv_prefix_node_t *kv_prefix_lru_evictable_leaf(chonk_prefix_tree_t *tree) {
+ * inner nodes are never candidates. When dead_only is true, checkpoint-bearing
+ * leaves are excluded so they can be pruned without spilling their checkpoints. */
+static kv_prefix_node_t *kv_prefix_lru_evictable_leaf(chonk_prefix_tree_t *tree,
+                                                       bool dead_only) {
     kv_prefix_node_t **stack = malloc(64 * sizeof(*stack));
     if (!stack) {
         return NULL;
@@ -308,6 +310,7 @@ static kv_prefix_node_t *kv_prefix_lru_evictable_leaf(chonk_prefix_tree_t *tree)
         kv_prefix_node_t *node = stack[--len];
 
         if (node != tree->root && node->first_child == NULL &&
+            (!dead_only || !node->has_ckpt) &&
             chonk_kv_pool_page_refcount(tree->pool, node->ppage) == 1 &&
             (!best || node->last_used_seq < best->last_used_seq)) {
             best = node;
@@ -558,6 +561,9 @@ int chonk_prefix_insert(chonk_prefix_tree_t *tree, const int32_t *tokens,
     return CHONK_KV_OK;
 }
 
+/* Unlink a leaf node from its parent's child list. */
+static void kv_prefix_unlink(kv_prefix_node_t *node);
+
 void chonk_prefix_clear_ckpt(chonk_prefix_tree_t *tree, const int32_t *tokens,
                              uint32_t n_pages, uint64_t ckpt_id) {
     if (!tree || !tokens || n_pages == 0 || ckpt_id == 0) {
@@ -576,7 +582,35 @@ void chonk_prefix_clear_ckpt(chonk_prefix_tree_t *tree, const int32_t *tokens,
     if (cur != tree->root && cur->has_ckpt && cur->ckpt_id == ckpt_id) {
         cur->has_ckpt = false;
         cur->ckpt_id = 0;
+
+        kv_prefix_node_t *node = cur;
+        while (node != tree->root && node->first_child == NULL && !node->has_ckpt &&
+               chonk_kv_pool_page_refcount(tree->pool, node->ppage) == 1u) {
+            kv_prefix_node_t *parent = node->parent;
+            kv_prefix_unlink(node);
+            chonk_kv_pool_release(tree->pool, node->ppage);
+            free(node);
+            node = parent;
+        }
     }
+}
+
+uint32_t chonk_prefix_prune_dead_leaves(chonk_prefix_tree_t *tree) {
+    if (!tree) {
+        return 0u;
+    }
+    uint32_t freed = 0u;
+    for (;;) {
+        kv_prefix_node_t *leaf = kv_prefix_lru_evictable_leaf(tree, true);
+        if (!leaf) {
+            break;
+        }
+        kv_prefix_unlink(leaf);
+        chonk_kv_pool_release(tree->pool, leaf->ppage);
+        free(leaf);
+        freed++;
+    }
+    return freed;
 }
 
 /* Unlink a leaf node from its parent's child list. */
@@ -603,7 +637,7 @@ uint32_t chonk_prefix_evict_pages(chonk_prefix_tree_t *tree, uint32_t target_fre
     }
     uint32_t freed = 0;
     while (freed < target_free) {
-        kv_prefix_node_t *leaf = kv_prefix_lru_evictable_leaf(tree);
+        kv_prefix_node_t *leaf = kv_prefix_lru_evictable_leaf(tree, false);
         if (!leaf) {
             break; /* nothing safely evictable: caller falls through to
                       idle-slot eviction */

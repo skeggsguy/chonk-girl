@@ -2049,9 +2049,9 @@ int main(int argc, char **argv) {
     /* Create lazy vision encoder (0 bytes GPU RAM until first image!) */
     srv.vision = chonk_vision_create(mmproj_path, NULL, allow_remote_urls);
 
-    uint32_t n_slots = enable_utility ? 5u : 4u;
+    uint32_t n_slots = enable_utility ? 6u : 5u;
     chonk_sched_cfg_t scfg = {
-        .n_main_slots        = 4u,
+        .n_main_slots        = 5u,
         .enable_utility_lane = enable_utility,
         .main_max_ctx        = 409600u,
         .utility_max_ctx     = utility_max_ctx,
@@ -2061,7 +2061,7 @@ int main(int argc, char **argv) {
         .utility_decode_stride = 4u,
         .prefill_chunk_active = 256u,
         .prefill_chunk_idle  = 2048u,
-        .max_ram_ckpts       = 4u,
+        .max_ram_ckpts       = 10u,
         .enable_mtp          = enable_mtp,
         .mtp_k               = 2u,
         .mtp_p_min           = 0.4f,

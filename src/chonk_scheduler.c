@@ -25,6 +25,7 @@ static double sched_now_ms(void) {
 
 typedef struct ram_ckpt {
     uint64_t  id;
+    uint64_t  sibling_ckpt_id; /* paired prefill-end <-> decode-end ckpt of same turn */
     uint64_t  lru_stamp;
     uint32_t  n_pages;
     int32_t  *tokens;        /* [n_pages * 64] exact token prefix */
@@ -131,7 +132,7 @@ struct chonk_sched {
     uint32_t               util_pf_wait;  /* main-active steps elapsed while utility waiting to prefill */
     uint32_t               util_dec_wait; /* main-active steps elapsed while utility waiting to decode  */
     int32_t                pf_active_slot;  /* -1 if none, else primary slot (or >=0 when pf_active_n > 0) */
-    uint32_t               pf_active_n;     /* 0 = none, 1 = solo, 2..5 = ragged multi-slot batch */
+    uint32_t               pf_active_n;     /* 0 = none, 1 = solo, 2..6 = ragged multi-slot batch */
     uint32_t               pf_active_slots[CHONK_MAX_SLOTS];
     uint32_t               pf_active_chunks[CHONK_MAX_SLOTS];
     uint8_t                pf_active_last[CHONK_MAX_SLOTS];
@@ -531,6 +532,17 @@ static void reap_completed_spills(chonk_sched_t *s) {
     for (uint32_t i = 0; i < n_done; i++) {
         ckpt_free_entry(s, &done_local[i]);
     }
+    if (n_done > 0u) {
+        if (s->ptree) (void)chonk_prefix_prune_dead_leaves(s->ptree);
+        if (s->be.kv_pool) {
+            chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
+            if (kvp) (void)chonk_kv_pool_shrink_idle_slabs(kvp);
+        }
+        if (s->be.mtp_kv_pool) {
+            chonk_kv_pool_t *mkvp = s->be.mtp_kv_pool(s->be.ctx);
+            if (mkvp) (void)chonk_kv_pool_shrink_idle_slabs(mkvp);
+        }
+    }
     if (ok_add > 0u) {
         pthread_mutex_lock(&s->mu);
         s->stats.shelf_spills += ok_add;
@@ -596,6 +608,15 @@ static ram_ckpt_t *ckpt_find(chonk_sched_t *s, uint64_t id) {
     return NULL;
 }
 
+static void ckpt_unlink_sibling(chonk_sched_t *s, uint64_t removed_id) {
+    if (!s || removed_id == 0) return;
+    for (uint32_t i = 0; i < s->ckpt_count; i++) {
+        if (s->ckpts[i].sibling_ckpt_id == removed_id) {
+            s->ckpts[i].sibling_ckpt_id = 0;
+        }
+    }
+}
+
 static void ckpt_evict_by_id(chonk_sched_t *s, uint64_t id, bool spill) {
     for (uint32_t i = 0; i < s->ckpt_count; i++) {
         if (s->ckpts[i].id == id) {
@@ -604,8 +625,15 @@ static void ckpt_evict_by_id(chonk_sched_t *s, uint64_t id, bool spill) {
                 s->ckpts[i] = s->ckpts[s->ckpt_count - 1u];
             }
             s->ckpt_count--;
+            ckpt_unlink_sibling(s, evicted.id);
+            if (s->ptree && evicted.tokens && evicted.n_pages > 0u) {
+                chonk_prefix_clear_ckpt(s->ptree, evicted.tokens, evicted.n_pages, evicted.id);
+            }
             if (spill) enqueue_async_spill_take(s, &evicted);
             else       ckpt_free_entry(s, &evicted);
+            if (s->ptree && !spill) {
+                (void)chonk_prefix_prune_dead_leaves(s->ptree);
+            }
             return;
         }
     }
@@ -616,18 +644,97 @@ static void on_ptree_evict_ckpt(uint64_t ckpt_id, void *ctx) {
     ckpt_evict_by_id(s, ckpt_id, true /* async spill to L2 shelf */);
 }
 
-static void ensure_kv_free_pages(chonk_sched_t *s, uint32_t need_p) {
-    chonk_kv_pool_t *kvp = s->be.kv_pool(s->be.ctx);
-    if (!kvp || chonk_kv_pool_total_free_pages(kvp) >= need_p) return;
-    if (has_inflight_spills(s)) {
-        drain_async_spills(s);
-    }
-    if (s->ptree && chonk_kv_pool_total_free_pages(kvp) < need_p) {
-        chonk_prefix_evict_pages(s->ptree, need_p, on_ptree_evict_ckpt, s);
-        if (chonk_kv_pool_total_free_pages(kvp) < need_p && has_inflight_spills(s)) {
+static uint32_t pool_free_pages(const chonk_kv_pool_t *pool, bool alloc_only) {
+    if (!pool) return 0u;
+    return alloc_only ? chonk_kv_pool_alloc_free_pages(pool)
+                      : chonk_kv_pool_total_free_pages(pool);
+}
+
+static bool ckpt_shared_by_other_slot(const chonk_sched_t *s, uint32_t my_slot, uint64_t ckpt_id);
+
+static void ensure_kv_free_pages_ex(chonk_sched_t *s, uint32_t need_p, bool alloc_only) {
+    chonk_kv_pool_t *kvp  = s->be.kv_pool ? s->be.kv_pool(s->be.ctx) : NULL;
+    chonk_kv_pool_t *mkvp = s->be.mtp_kv_pool ? s->be.mtp_kv_pool(s->be.ctx) : NULL;
+    if (!kvp && !mkvp) return;
+
+    for (;;) {
+        const bool kv_short  = (kvp != NULL && pool_free_pages(kvp, alloc_only) < need_p);
+        const bool mtp_short = (mkvp != NULL && pool_free_pages(mkvp, alloc_only) < need_p);
+        if (!kv_short && !mtp_short) break;
+
+        const uint32_t kv_before  = kvp ? pool_free_pages(kvp, alloc_only) : 0u;
+        const uint32_t mtp_before = mkvp ? pool_free_pages(mkvp, alloc_only) : 0u;
+
+        if (has_inflight_spills(s)) {
             drain_async_spills(s);
         }
+        if (s->ptree) {
+            (void)chonk_prefix_prune_dead_leaves(s->ptree);
+            if (kvp && pool_free_pages(kvp, alloc_only) < need_p) {
+                uint32_t deficit = need_p - pool_free_pages(kvp, alloc_only);
+                (void)chonk_prefix_evict_pages(s->ptree, deficit, on_ptree_evict_ckpt, s);
+                if (has_inflight_spills(s)) {
+                    drain_async_spills(s);
+                }
+            }
+        }
+
+        const bool still_kv  = (kvp != NULL && pool_free_pages(kvp, alloc_only) < need_p);
+        const bool still_mtp = (mkvp != NULL && pool_free_pages(mkvp, alloc_only) < need_p);
+        if (!still_kv && !still_mtp) break;
+
+        /* Break the refcount == 2 L1 deadlock (and reclaim MTP KV pages):
+         * live L1 ram_ckpt_t entries retain both ppages (trunk) and mtp_ppages,
+         * preventing ptree's refcount==1 leaf evictor from freeing them. Evict
+         * the oldest LRU checkpoint synchronously, clear its ptree marker,
+         * release its page refs, and prune the newly exposed dead leaves! */
+        if (s->ckpt_count > 0u) {
+            int32_t pick = -1;
+            for (uint32_t i = 0; i < s->ckpt_count; i++) {
+                if (ckpt_shared_by_other_slot(s, UINT32_MAX, s->ckpts[i].id)) continue;
+                if (pick < 0 || s->ckpts[i].lru_stamp < s->ckpts[pick].lru_stamp) {
+                    pick = (int32_t)i;
+                }
+            }
+            if (pick < 0) {
+                pick = 0;
+                for (uint32_t i = 1; i < s->ckpt_count; i++) {
+                    if (s->ckpts[i].lru_stamp < s->ckpts[pick].lru_stamp) pick = (int32_t)i;
+                }
+            }
+            ram_ckpt_t evicted = s->ckpts[pick];
+            if ((uint32_t)pick + 1u < s->ckpt_count) {
+                s->ckpts[pick] = s->ckpts[s->ckpt_count - 1u];
+            }
+            s->ckpt_count--;
+            ckpt_unlink_sibling(s, evicted.id);
+            if (s->ptree && evicted.tokens && evicted.n_pages > 0u) {
+                chonk_prefix_clear_ckpt(s->ptree, evicted.tokens, evicted.n_pages, evicted.id);
+            }
+            if (s->cfg.shelf) {
+                ckpt_spill_to_shelf_sync(s, &evicted);
+            }
+            ckpt_free_entry(s, &evicted);
+            if (s->ptree) {
+                (void)chonk_prefix_prune_dead_leaves(s->ptree);
+            }
+            if (kvp)  (void)chonk_kv_pool_shrink_idle_slabs(kvp);
+            if (mkvp) (void)chonk_kv_pool_shrink_idle_slabs(mkvp);
+            continue;
+        }
+
+        /* Zero-progress guard (qwen4-c M6): never spin forever if all pages
+         * are pinned by active slots and no L1 checkpoints remain. */
+        const uint32_t kv_after  = kvp ? pool_free_pages(kvp, alloc_only) : 0u;
+        const uint32_t mtp_after = mkvp ? pool_free_pages(mkvp, alloc_only) : 0u;
+        if (kv_after <= kv_before && mtp_after <= mtp_before) {
+            break;
+        }
     }
+}
+
+static void ensure_kv_free_pages(chonk_sched_t *s, uint32_t need_p) {
+    ensure_kv_free_pages_ex(s, need_p, false);
 }
 
 /* Capture lightweight slot-local GDP + MTP state whenever decode lands on an
@@ -815,25 +922,47 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     }
 
     /* Conversation-head L1 replacement (cancel/OOM-safe: only after new entry is ready!).
-     * 1) Replace this request's own earlier prefill-only L1 entry in-place (no SSD spill).
-     * 2) Replace this conversation's prior turn L1 entry (parent_ckpt_id) in-place when
-     *    no other active slot shares it, so 4 conversations stay in RAM with 0 SSD spills
-     *    across unlimited turns and only a 5th distinct conversation spills LRU to SSD! */
+     * 1) Keep BOTH prompt-end AND decode-end checkpoints of a turn when L1 capacity
+     *    allows (zero extra KV pages; +30 MiB GDP RAM): Anthropic/Sidekick clients that
+     *    preserve thinking hit decode-end (~99.9%), while OpenAI/OpenCode clients that
+     *    strip reasoning on Turn 2 hit prompt-end (~99.5%) instead of cold-prefilling!
+     * 2) On Turn 2+, supersede the prior turn's checkpoint AND its paired sibling in-place
+     *    with 0 SSD spills across all 5 active conversations. */
+    const bool is_decode_save   = use_dec_snap || (r->generated > 0u);
+    const bool can_pair_prefill = (s->ckpt_cap >= s->cfg.n_main_slots * 2u);
+    uint64_t paired_prefill_id  = 0;
+
     if (r->last_ckpt_id != 0 && n_full > r->last_ckpt_pages) {
-        chonk_prefix_clear_ckpt(s->ptree, r->tokens, r->last_ckpt_pages, r->last_ckpt_id);
-        ckpt_evict_by_id(s, r->last_ckpt_id, false /* drop superseded entry, no spill */);
-        r->last_ckpt_id    = 0;
-        r->last_ckpt_pages = 0;
+        if (is_decode_save && can_pair_prefill && s->ckpt_count < s->ckpt_cap) {
+            /* Keep this turn's prompt-end checkpoint alive as a paired sibling! */
+            paired_prefill_id = r->last_ckpt_id;
+        } else {
+            ckpt_evict_by_id(s, r->last_ckpt_id, false /* drop superseded entry, no spill */);
+            r->last_ckpt_id    = 0;
+            r->last_ckpt_pages = 0;
+        }
     }
     if (r->parent_ckpt_id != 0 && n_full > r->parent_ckpt_pages &&
         !ckpt_shared_by_other_slot(s, sl->slot_id, r->parent_ckpt_id)) {
-        chonk_prefix_clear_ckpt(s->ptree, r->tokens, r->parent_ckpt_pages, r->parent_ckpt_id);
-        ckpt_evict_by_id(s, r->parent_ckpt_id, false /* supersede prior turn, no spill */);
+        ram_ckpt_t *pck = ckpt_find(s, r->parent_ckpt_id);
+        uint64_t sib_id = pck ? pck->sibling_ckpt_id : 0;
+        if (sib_id != 0 && sib_id != r->last_ckpt_id &&
+            !ckpt_shared_by_other_slot(s, sl->slot_id, sib_id)) {
+            ckpt_evict_by_id(s, sib_id, false /* drop unused sibling from prior turn */);
+        }
+        if (is_decode_save && r->last_ckpt_id == 0 && can_pair_prefill && s->ckpt_count < s->ckpt_cap) {
+            /* Turn 2's prompt had no new full page beyond parent_ckpt_id, so
+             * parent_ckpt_id IS Turn 2's prompt-end checkpoint: keep it paired! */
+            paired_prefill_id = r->parent_ckpt_id;
+        } else {
+            ckpt_evict_by_id(s, r->parent_ckpt_id, false /* supersede prior turn, no spill */);
+        }
         r->parent_ckpt_id    = 0;
         r->parent_ckpt_pages = 0;
     }
 
-    /* Enforce L1 RAM cap (default 4 conversations): spill LRU conversation to SSD (async!). */
+    /* Enforce L1 RAM cap: spill LRU checkpoint to SSD (async!) and clear its ptree
+     * marker so dead leaves can be pruned once the spill completes. */
     if (s->ckpt_count >= s->ckpt_cap && s->ckpt_count > 0) {
         uint32_t oldest = 0;
         for (uint32_t i = 1; i < s->ckpt_count; i++) {
@@ -844,7 +973,24 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
             s->ckpts[oldest] = s->ckpts[s->ckpt_count - 1u];
         }
         s->ckpt_count--;
-        enqueue_async_spill_take(s, &evicted);
+        uint64_t ev_sib = evicted.sibling_ckpt_id;
+        ckpt_unlink_sibling(s, evicted.id);
+        if (s->ptree && evicted.tokens && evicted.n_pages > 0u) {
+            chonk_prefix_clear_ckpt(s->ptree, evicted.tokens, evicted.n_pages, evicted.id);
+        }
+        /* If evicted is merely the shallower prompt-end backup of a paired sibling
+         * still in RAM, drop it without a redundant SSD spill; otherwise spill it
+         * (and drop any shallower backup sibling so the whole conversation moves cleanly). */
+        ram_ckpt_t *sib_ck = ev_sib ? ckpt_find(s, ev_sib) : NULL;
+        if (sib_ck && sib_ck->n_pages > evicted.n_pages) {
+            ckpt_free_entry(s, &evicted);
+            if (s->ptree) (void)chonk_prefix_prune_dead_leaves(s->ptree);
+        } else {
+            if (sib_ck && sib_ck->n_pages < evicted.n_pages) {
+                ckpt_evict_by_id(s, ev_sib, false);
+            }
+            enqueue_async_spill_take(s, &evicted);
+        }
     }
 
     if (also_spill_now && s->cfg.shelf) {
@@ -854,6 +1000,13 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
     if (chonk_prefix_insert(s->ptree, r->tokens, n_full, ppages, img_pages,
                             true, entry.id) == CHONK_KV_OK &&
         s->ckpt_count < s->ckpt_cap) {
+        if (paired_prefill_id != 0) {
+            ram_ckpt_t *pck = ckpt_find(s, paired_prefill_id);
+            if (pck) {
+                entry.sibling_ckpt_id = paired_prefill_id;
+                pck->sibling_ckpt_id  = entry.id;
+            }
+        }
         s->ckpts[s->ckpt_count++] = entry;
         r->last_ckpt_id    = entry.id;
         r->last_ckpt_pages = n_full;
@@ -921,7 +1074,7 @@ chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *back
     s->be = *backend;
 
     if (cfg) s->cfg = *cfg;
-    if (s->cfg.n_main_slots == 0) s->cfg.n_main_slots = 4u;
+    if (s->cfg.n_main_slots == 0) s->cfg.n_main_slots = 5u;
     if (s->cfg.main_max_ctx == 0) s->cfg.main_max_ctx = 409600u;
     if (s->cfg.utility_max_ctx == 0) s->cfg.utility_max_ctx = 61440u;
     if (s->cfg.utility_max_ctx > s->cfg.main_max_ctx) s->cfg.utility_max_ctx = s->cfg.main_max_ctx;
@@ -933,7 +1086,7 @@ chonk_sched_t *chonk_sched_create_with_backend(const chonk_sched_backend_t *back
     if (s->cfg.utility_decode_stride == 0) s->cfg.utility_decode_stride = 4u;
     if (s->cfg.prefill_chunk_active == 0) s->cfg.prefill_chunk_active = 256u;
     if (s->cfg.prefill_chunk_idle == 0) s->cfg.prefill_chunk_idle = 512u;
-    if (s->cfg.max_ram_ckpts == 0) s->cfg.max_ram_ckpts = 4u;
+    if (s->cfg.max_ram_ckpts == 0) s->cfg.max_ram_ckpts = s->cfg.n_main_slots * 2u;
     if (s->cfg.mtp_k == 0) s->cfg.mtp_k = 2u;
     if (s->cfg.mtp_k > CHONK_MTP_MAX_K) s->cfg.mtp_k = CHONK_MTP_MAX_K;
     if (!cfg) {
@@ -1313,9 +1466,15 @@ static void admit_into_slot(chonk_sched_t *s, sched_slot_t *sl, sched_req_item_t
                                 &matched) == CHONK_SHELF_OK &&
                 matched >= CHONK_KV_PAGE_TOKENS && (matched % CHONK_KV_PAGE_TOKENS) == 0) {
                 uint32_t np = matched / CHONK_KV_PAGE_TOKENS;
-                /* Ensure KV pool has room, reclaiming spills or evicting L1 leaves. */
+                /* Ensure KV pool has room, reclaiming spills or evicting L1 leaves/ckpts. */
                 ensure_kv_free_pages(s, np);
-                if (s->be.import_kv(s->be.ctx, sl->slot_id, np, tmp_kv) == 0 &&
+                int imp_rc = s->be.import_kv(s->be.ctx, sl->slot_id, np, tmp_kv);
+                if (imp_rc != 0) {
+                    /* Slab-grow ENOMEM retry: force eviction inside already-allocated slabs. */
+                    ensure_kv_free_pages_ex(s, np, true);
+                    imp_rc = s->be.import_kv(s->be.ctx, sl->slot_id, np, tmp_kv);
+                }
+                if (imp_rc == 0 &&
                     s->be.import_gdp(s->be.ctx, sl->slot_id, s->tmp_gdp) == 0) {
                     prefill_done = matched;
                     cache_source = CHONK_CACHE_L2_SHELF;
@@ -1616,7 +1775,7 @@ int chonk_sched_step(chonk_sched_t *s) {
     }
     if (n_dec > 0) {
         double t_dec0 = sched_now_ms();
-        /* Batch-adaptive MTP: active when B == 1 on ANY main slot (all slots 0..3
+        /* Batch-adaptive MTP: active when B == 1 on ANY main slot (all slots 0..4
          * carry per-slot Layer-40 KV & pending_h!), unconstrained, per-request EMA ready. */
         sched_slot_t *sl0 = &s->slots[dec_slots[0]];
         bool try_mtp = (n_dec == 1u &&
@@ -1686,6 +1845,7 @@ int chonk_sched_step(chonk_sched_t *s) {
             uint32_t cur_p = s->be.slot_seq_pos(s->be.ctx, sl0->slot_id);
             uint32_t to_pg = CHONK_KV_PAGE_TOKENS - (cur_p % CHONK_KV_PAGE_TOKENS);
             if (to_pg <= k_req) k_req = to_pg - 1u;
+            ensure_kv_free_pages(s, 1u);
             int32_t draft[CHONK_MTP_MAX_K];
             int nd = 0;
             const bool use_sparse_mtp = (s->be.mtp_draft_sparse != NULL);
@@ -1704,8 +1864,14 @@ int chonk_sched_step(chonk_sched_t *s) {
                 if (nd < 0) { finish_slot(s, sl0, CHONK_FINISH_ERROR); return 1; }
             }
             const bool zc_lg = (s->be.logits_ptr != NULL);
-            if (s->be.mtp_verify(s->be.ctx, sl0->slot_id, r->next_input_tok, draft, (uint32_t)nd,
-                                 zc_lg ? NULL : s->logits_buf) != 0) {
+            int vrc = s->be.mtp_verify(s->be.ctx, sl0->slot_id, r->next_input_tok, draft, (uint32_t)nd,
+                                       zc_lg ? NULL : s->logits_buf);
+            if (vrc != 0) {
+                ensure_kv_free_pages_ex(s, 1u, true);
+                vrc = s->be.mtp_verify(s->be.ctx, sl0->slot_id, r->next_input_tok, draft, (uint32_t)nd,
+                                       zc_lg ? NULL : s->logits_buf);
+            }
+            if (vrc != 0) {
                 finish_slot(s, sl0, CHONK_FINISH_ERROR);
                 return 1;
             }
@@ -1769,7 +1935,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 maybe_snapshot_decode_boundary(s, sl0);
             }
         } else if (try_mtp_batch) {
-            /* Ragged batched multi-slot MTP (B = 2..5, sum(k_req) <= 4, T <= 8):
+            /* Ragged batched multi-slot MTP (B = 2..6, sum(k_req) <= 4, T <= 8):
              * drafts all eligible main slots in ONE batched Layer-40 pass, verifies
              * all slots + 1-token utility/grammar piggybacks in ONE trunk pass! */
             int32_t  id_last[CHONK_MAX_SLOTS];
@@ -1919,7 +2085,7 @@ int chonk_sched_step(chonk_sched_t *s) {
                 }
             }
         } else {
-            /* Clean ragged multi-slot decode_batch (B = 1..5, includes 1-token
+            /* Clean ragged multi-slot decode_batch (B = 1..6, includes 1-token
              * non-speculative utility piggyback!). Keep Layer-40 MTP KV synced
              * via <0.5 ms KV-only sync so MTP resumes immediately when B returns to 1! */
             int32_t in_toks[CHONK_MAX_SLOTS];
@@ -1939,11 +2105,42 @@ int chonk_sched_step(chonk_sched_t *s) {
             /* Ensure KV pool has >= n_dec free pages if any slot crosses page boundary. */
             ensure_kv_free_pages(s, n_dec);
             const bool zc_lg = (s->be.logits_ptr != NULL);
-            if (s->be.decode_batch(s->be.ctx, dec_slots, in_toks, n_dec,
-                                   zc_lg ? NULL : s->logits_buf) != 0) {
-                for (uint32_t b = 0; b < n_dec; b++) {
-                    finish_slot(s, &s->slots[dec_slots[b]], CHONK_FINISH_ERROR);
+            int drc = s->be.decode_batch(s->be.ctx, dec_slots, in_toks, n_dec,
+                                         zc_lg ? NULL : s->logits_buf);
+            if (drc != 0) {
+                ensure_kv_free_pages_ex(s, n_dec, true);
+                drc = s->be.decode_batch(s->be.ctx, dec_slots, in_toks, n_dec,
+                                         zc_lg ? NULL : s->logits_buf);
+            }
+            if (drc != 0) {
+                if (n_dec > 1u) {
+                    /* Isolate per-slot decode failure so healthy peer sessions survive! */
+                    for (uint32_t b = 0; b < n_dec; b++) {
+                        sched_slot_t *sl = &s->slots[dec_slots[b]];
+                        uint32_t sid = dec_slots[b];
+                        int32_t tok_in = in_toks[b];
+                        uint8_t sm = sync_mask[b];
+                        ensure_kv_free_pages_ex(s, 1u, true);
+                        if (s->be.decode_batch(s->be.ctx, &sid, &tok_in, 1u,
+                                               zc_lg ? NULL : s->logits_buf) != 0) {
+                            finish_slot(s, sl, CHONK_FINISH_ERROR);
+                            continue;
+                        }
+                        if (sm && s->be.mtp_sync_after_batch &&
+                            s->be.mtp_sync_after_batch(s->be.ctx, &sid, &tok_in, &sm, 1u) != 0) {
+                            sl->req->mtp_synced = false;
+                        }
+                        s->stats.decode_batches++;
+                        const float *lg_solo = zc_lg ? s->be.logits_ptr(s->be.ctx) : s->logits_buf;
+                        req_mtp_on_skip(sl->req);
+                        int32_t tok = sample_for_req_row(s, sl->req, lg_solo, 0u, zc_lg);
+                        if (!emit_sampled_token(s, sl, tok)) {
+                            maybe_snapshot_decode_boundary(s, sl);
+                        }
+                    }
+                    return 1;
                 }
+                finish_slot(s, &s->slots[dec_slots[0]], CHONK_FINISH_ERROR);
                 return 1;
             }
             if (any_sync) {
@@ -1967,7 +2164,7 @@ int chonk_sched_step(chonk_sched_t *s) {
         }
         /* A utility prefill waiting behind active MAIN decoding accrues one
          * main-active step here, before any decode-debt early return. */
-        if (any_main_dec && util_pf_slot >= 0 && !any_main_pf) {
+        if (any_main_dec && util_pf_slot >= 0) {
             s->util_pf_wait++;
         }
         /* After a prefill slice, pay back decode debt before resuming prefill
@@ -1980,6 +2177,13 @@ int chonk_sched_step(chonk_sched_t *s) {
                 return 1;
             }
         }
+    }
+
+    /* Also tick utility prefill wait when MAIN slots are prefilling without decoding,
+     * so utility trickles steadily (1 small slice per stride) even during back-to-back
+     * 50K-100K main prefills instead of starving until all main prefills complete! */
+    if (!any_main_dec && any_main_pf && util_pf_slot >= 0) {
+        s->util_pf_wait++;
     }
 
     /* 2) Run ONE chunked (or layer-preempted, or ragged multi-slot) prefill slice. */
@@ -2001,11 +2205,17 @@ int chonk_sched_step(chonk_sched_t *s) {
             s->util_pf_wait = 0u;
         }
     } else if (n_pf > 0) {
-        run_prefill = true;
         if (s->pf_active_n > 0u) {
+            run_prefill = true;
             pick_idx = s->pf_active_slots[0];
             resuming_pf = true;
+        } else if (util_pf_slot >= 0 && s->util_pf_wait >= s->cfg.utility_prefill_stride) {
+            /* Stride due during long multi-chunk main prefills: take 1 small utility slice! */
+            run_prefill = true;
+            run_util_pf = true;
+            s->util_pf_wait = 0u;
         } else {
+            run_prefill = true;
             pick_idx = pf_slots[s->prefill_rr % n_pf];
         }
     } else if (util_pf_slot >= 0) {
@@ -2027,7 +2237,7 @@ int chonk_sched_step(chonk_sched_t *s) {
 
     if (run_prefill) {
         /* R3-6: Ragged multi-slot concurrent prefill batching!
-         * Packs 2..5 text-only prefilling slots into ONE U <= prefill_chunk_idle
+         * Packs 2..6 text-only prefilling slots into ONE U <= prefill_chunk_idle
          * forward pass so SSD routed experts & dense weights are read ONCE across
          * all concurrently prefilling sessions (and 64-tok page-aligned lockstep
          * finishes peer sessions together without mid-prefill decode thrash!). */
@@ -2166,6 +2376,17 @@ int chonk_sched_step(chonk_sched_t *s) {
             int prc = s->be.prefill_batch_slice(s->be.ctx, bat_slots, s->pf_tok_buf,
                                                 bat_chunks, bat_n, bat_last, bat_mtp,
                                                 budget_ms, s->logits_buf);
+            if (prc < 0 && !resuming_pf) {
+                uint32_t retry_need = 0;
+                for (uint32_t b = 0; b < bat_n; b++) {
+                    retry_need += (bat_chunks[b] + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
+                }
+                ensure_kv_free_pages_ex(s, retry_need, true);
+                t_pf0 = sched_now_ms();
+                prc = s->be.prefill_batch_slice(s->be.ctx, bat_slots, s->pf_tok_buf,
+                                                bat_chunks, bat_n, bat_last, bat_mtp,
+                                                budget_ms, s->logits_buf);
+            }
             double dt_pf = sched_now_ms() - t_pf0;
             if (prc == 1) {
                 s->pf_active_n    = bat_n;
@@ -2186,39 +2407,51 @@ int chonk_sched_step(chonk_sched_t *s) {
             s->pf_active_n    = 0u;
             s->pf_active_slot = -1;
             if (prc != 0) {
+                if (!resuming_pf && bat_n > 1u) {
+                    /* Rollback left all batch slots clean: fall through to solo prefill
+                     * on pick_idx so healthy peer sessions are not killed by one bad slot! */
+                    do_batch_pf = false;
+                } else {
+                    for (uint32_t b = 0; b < bat_n; b++) {
+                        finish_slot(s, &s->slots[bat_slots[b]], CHONK_FINISH_ERROR);
+                    }
+                    return 1;
+                }
+            }
+            if (do_batch_pf) {
+                if (any_main_dec) {
+                    double debt = dt_pf * 1.25;
+                    if (debt > 200.0) debt = 200.0;
+                    s->pf_debt_ms = debt;
+                }
+                s->stats.prefill_chunks++;
+                const uint32_t V = s->be.vocab_size;
                 for (uint32_t b = 0; b < bat_n; b++) {
-                    finish_slot(s, &s->slots[bat_slots[b]], CHONK_FINISH_ERROR);
+                    sched_slot_t *sb = &s->slots[bat_slots[b]];
+                    sched_req_item_t *rb = sb->req;
+                    if (!rb) continue;
+                    if (rb->cancelled) {
+                        finish_slot(s, sb, CHONK_FINISH_CANCELLED);
+                        continue;
+                    }
+                    if (bat_mtp[b]) rb->mtp_synced = true;
+                    rb->prefill_done += bat_chunks[b];
+                    uint32_t full_end_b = (sb->lane == CHONK_LANE_MAIN)
+                                          ? (rb->n_prompt / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS
+                                          : 0u;
+                    if (rb->prefill_done > 0 && (rb->prefill_done % CHONK_KV_PAGE_TOKENS) == 0 &&
+                        (rb->prefill_done == full_end_b ||
+                         (rb->align_target > 0 && rb->prefill_done == rb->align_target))) {
+                        save_slot_checkpoint(s, sb, false);
+                        if (rb->prefill_done == rb->align_target) rb->align_target = 0;
+                    }
+                    if (bat_last[b]) {
+                        int32_t first_tok = sample_for_req(s, rb, s->logits_buf + (size_t)b * V);
+                        (void)emit_sampled_token(s, sb, first_tok);
+                    }
                 }
                 return 1;
             }
-            if (any_main_dec) {
-                double debt = dt_pf * 1.25;
-                if (debt > 200.0) debt = 200.0;
-                s->pf_debt_ms = debt;
-            }
-            s->stats.prefill_chunks++;
-            const uint32_t V = s->be.vocab_size;
-            for (uint32_t b = 0; b < bat_n; b++) {
-                sched_slot_t *sb = &s->slots[bat_slots[b]];
-                sched_req_item_t *rb = sb->req;
-                if (!rb) continue;
-                if (bat_mtp[b]) rb->mtp_synced = true;
-                rb->prefill_done += bat_chunks[b];
-                uint32_t full_end_b = (sb->lane == CHONK_LANE_MAIN)
-                                      ? (rb->n_prompt / CHONK_KV_PAGE_TOKENS) * CHONK_KV_PAGE_TOKENS
-                                      : 0u;
-                if (rb->prefill_done > 0 && (rb->prefill_done % CHONK_KV_PAGE_TOKENS) == 0 &&
-                    (rb->prefill_done == full_end_b ||
-                     (rb->align_target > 0 && rb->prefill_done == rb->align_target))) {
-                    save_slot_checkpoint(s, sb, false);
-                    if (rb->prefill_done == rb->align_target) rb->align_target = 0;
-                }
-                if (bat_last[b]) {
-                    int32_t first_tok = sample_for_req(s, rb, s->logits_buf + (size_t)b * V);
-                    (void)emit_sampled_token(s, sb, first_tok);
-                }
-            }
-            return 1;
         }
 
         if (!resuming_pf && !run_util_pf) {
@@ -2241,7 +2474,8 @@ int chonk_sched_step(chonk_sched_t *s) {
         } else {
             uint32_t cap;
             if (run_util_pf) {
-                cap = any_main_dec ? s->cfg.prefill_chunk_active : s->cfg.prefill_chunk_idle;
+                cap = (any_main_dec || any_main_pf) ? s->cfg.prefill_chunk_active
+                                                    : s->cfg.prefill_chunk_idle;
             } else {
                 cap = (can_preempt || !any_main_dec) ? s->cfg.prefill_chunk_idle
                                                      : s->cfg.prefill_chunk_active;
@@ -2277,12 +2511,21 @@ int chonk_sched_step(chonk_sched_t *s) {
 
         int prc = 0;
         double t_pf0 = sched_now_ms();
+        uint32_t solo_need_p = (chunk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
         if (can_preempt) {
-            double budget_ms = any_main_dec ? 40.0 : 0.0;
+            double budget_ms = (any_main_dec || (run_util_pf && any_main_pf)) ? 40.0 : 0.0;
             prc = s->be.slot_prefill_slice(s->be.ctx, sl->slot_id,
                                            r->tokens + r->prefill_done, chunk,
                                            is_last, use_mtp_pf, budget_ms,
                                            is_last ? s->logits_buf : NULL);
+            if (prc < 0 && !resuming_pf) {
+                ensure_kv_free_pages_ex(s, solo_need_p, true);
+                t_pf0 = sched_now_ms();
+                prc = s->be.slot_prefill_slice(s->be.ctx, sl->slot_id,
+                                               r->tokens + r->prefill_done, chunk,
+                                               is_last, use_mtp_pf, budget_ms,
+                                               is_last ? s->logits_buf : NULL);
+            }
             double dt_pf = sched_now_ms() - t_pf0;
             if (prc == 1) {
                 /* Yielded cleanly mid-layer-stack; resume after decode burst! */
@@ -2312,11 +2555,22 @@ int chonk_sched_step(chonk_sched_t *s) {
         } else if (use_mtp_pf) {
             prc = s->be.mtp_prefill(s->be.ctx, sl->slot_id, r->tokens + r->prefill_done, chunk,
                                     is_last ? s->logits_buf : NULL);
+            if (prc != 0) {
+                ensure_kv_free_pages_ex(s, solo_need_p, true);
+                prc = s->be.mtp_prefill(s->be.ctx, sl->slot_id, r->tokens + r->prefill_done, chunk,
+                                        is_last ? s->logits_buf : NULL);
+            }
             if (prc == 0) r->mtp_synced = true;
         } else if (!has_rem_imgs || !s->be.slot_prefill_embd) {
             prc = s->be.slot_prefill(s->be.ctx, sl->slot_id,
                                      r->tokens + r->prefill_done, chunk,
                                      is_last, is_last ? s->logits_buf : NULL);
+            if (prc != 0) {
+                ensure_kv_free_pages_ex(s, solo_need_p, true);
+                prc = s->be.slot_prefill(s->be.ctx, sl->slot_id,
+                                         r->tokens + r->prefill_done, chunk,
+                                         is_last, is_last ? s->logits_buf : NULL);
+            }
         } else {
             /* Split chunk across text runs and multimodal vision embedding spans,
              * keeping Layer-40 MTP KV synced so multimodal sessions run full-speed MTP! */

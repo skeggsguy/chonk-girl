@@ -51,7 +51,8 @@ typedef struct shelf_entry {
     uint64_t  hash;                    /* FNV-1a of the token array */
     uint32_t  n_tokens;
     int32_t  *tokens;
-    uint64_t  recr_bytes, kv_bytes, mtp_bytes, total_bytes;
+    uint64_t  recr_bytes, kv_bytes, mtp_bytes, total_bytes, payload_crc;
+    uint64_t  generation;              /* distinguishes replacement entries   */
     time_t    mtime;
 } shelf_entry;
 
@@ -64,19 +65,44 @@ struct chonk_shelf {
     int             oom;
     pthread_mutex_t lock;
     shelf_entry    *mru, *lru;
+    uint64_t        next_generation;
     chonk_shelf_stats_t stats;
 };
 
 /* ---------------------------------------------------------------- helpers */
 
+static pthread_once_t crc32_table_once = PTHREAD_ONCE_INIT;
+static uint32_t crc32_table[4][256];
+
+static void crc32_init_table(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++)
+            c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1u)));
+        crc32_table[0][i] = c;
+        for (int k = 1; k < 4; k++) {
+            c = crc32_table[k - 1][i];
+            crc32_table[k][i] = (c >> 8) ^ crc32_table[0][c & 0xFFu];
+        }
+    }
+}
+
+/* Portable slice-by-4 IEEE 802.3 CRC-32.  The table is generated once under
+ * pthread_once, so every architecture gets the same bit-identical result. */
 static uint32_t crc32_buf(uint32_t crc, const void *data, size_t n) {
     const uint8_t *p = data;
+    pthread_once(&crc32_table_once, crc32_init_table);
     crc = ~crc;
-    for (size_t i = 0; i < n; i++) {
-        crc ^= p[i];
-        for (int k = 0; k < 8; k++)
-            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1u)));
+    while (n >= 4) {
+        crc = crc32_table[3][(crc ^ p[0]) & 0xFFu] ^
+              crc32_table[2][((crc >> 8) ^ p[1]) & 0xFFu] ^
+              crc32_table[1][((crc >> 16) ^ p[2]) & 0xFFu] ^
+              crc32_table[0][((crc >> 24) ^ p[3]) & 0xFFu];
+        p += 4;
+        n -= 4;
     }
+    while (n-- > 0)
+        crc = crc32_table[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
     return ~crc;
 }
 
@@ -250,7 +276,8 @@ static shelf_entry *load_entry(chonk_shelf *s, const char *dir, const char *name
     }
     *e = (shelf_entry){ .path = path, .tokens = e->tokens, .hash = name_hash,
         .n_tokens = h.n_tokens, .recr_bytes = h.recr_bytes, .kv_bytes = h.kv_bytes,
-        .mtp_bytes = h.mtp_bytes, .total_bytes = total, .mtime = st.st_mtime };
+        .mtp_bytes = h.mtp_bytes, .total_bytes = total, .payload_crc = h.payload_crc,
+        .generation = ++s->next_generation, .mtime = st.st_mtime };
     close(fd);
     return e;
 corrupt:
@@ -433,6 +460,7 @@ int chonk_shelf_put(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
     e->kv_bytes = kv_bytes;
     e->mtp_bytes = mtp_bytes;
     e->total_bytes = entry_bytes;
+    e->payload_crc = crc;
     e->mtime = time(NULL);
 
     /* Phase 3: Tiny critical section for LRU trim, atomic rename, and index insert. */
@@ -454,6 +482,7 @@ int chonk_shelf_put(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
         goto out;
     }
     list_push_front(s, e);
+    e->generation = ++s->next_generation;
     s->stats.entry_count++;
     s->stats.used_bytes += entry_bytes;
 out:
@@ -469,10 +498,15 @@ int chonk_shelf_get(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
     if (!s || (n_tokens && !tokens) || !out_n_matched ||
         (max_recr && !out_recr) || (max_kv && !out_kv) || (max_mtp && !out_mtp))
         return CHONK_SHELF_EINVAL;
-    int rc = CHONK_SHELF_MISS;
+
+    shelf_entry snapshot, *best = NULL, *current;
+    char path[PATH_MAX];
+    int32_t *expected = NULL, *disk = NULL;
+    int fd;
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.path = path;
 
     pthread_mutex_lock(&s->lock);
-    shelf_entry *best = NULL;
     uint32_t best_len = 0;
     for (shelf_entry *e = s->mru; e; e = e->next) {
         uint32_t m = prefix_len(e->tokens, e->n_tokens, tokens, n_tokens);
@@ -488,65 +522,114 @@ int chonk_shelf_get(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
         }
     }
     if (!best || best->recr_bytes > max_recr || best->kv_bytes > max_kv ||
-        best->mtp_bytes > max_mtp)
-        goto miss;
+        best->mtp_bytes > max_mtp || strlen(best->path) >= sizeof path)
+        goto miss_locked;
 
-    int fd = open_nocache(best->path, O_RDONLY, 0);
-    if (fd < 0)
-        goto purge;
-    shelf_header h;
-    if (read_all(fd, &h, sizeof h, NULL) != 0 ||
-        h.magic != SHELF_MAGIC || h.version != SHELF_VERSION ||
-        h.model_sha_prefix != s->model_sha_prefix || h.kv_format != s->kv_format ||
-        h.n_tokens != best->n_tokens || h.recr_bytes != best->recr_bytes ||
-        h.kv_bytes != best->kv_bytes || h.mtp_bytes != best->mtp_bytes) {
-        close(fd);
-        goto purge;
-    }
-    int32_t *disk = best->n_tokens ? malloc((size_t)best->n_tokens * 4) : NULL;
-    if (best->n_tokens && !disk) {
-        close(fd);
-        goto miss;                           /* OOM: leave the file alone */
-    }
-    uint32_t crc = 0;
-    int bad = 0;
+    /* Snapshot everything needed after unlocking.  The generation prevents a
+     * replaced entry from being confused with this read's original inode. */
+    snprintf(path, sizeof path, "%s", best->path);
+    snapshot.hash = best->hash;
+    snapshot.generation = best->generation;
+    snapshot.n_tokens = best->n_tokens;
+    snapshot.recr_bytes = best->recr_bytes;
+    snapshot.kv_bytes = best->kv_bytes;
+    snapshot.mtp_bytes = best->mtp_bytes;
+    snapshot.payload_crc = best->payload_crc;
     if (best->n_tokens) {
-        bad = read_all(fd, disk, (uint64_t)best->n_tokens * 4, NULL) != 0 ||
-              memcmp(disk, best->tokens, (size_t)best->n_tokens * 4) != 0;
-        if (!bad)
-            crc = crc32_buf(crc, disk, (size_t)best->n_tokens * 4);
+        expected = malloc((size_t)best->n_tokens * 4);
+        disk = malloc((size_t)best->n_tokens * 4);
+        if (!expected || !disk)
+            goto miss_locked;
+        memcpy(expected, best->tokens, (size_t)best->n_tokens * 4);
     }
-    /* Streams recr/kv/mtp into the out buffers while CRC'ing; on a CRC
-     * mismatch the caller still gets MISS and must ignore the buffers. */
+
+    /* Keep only open(2) in the critical section.  F_NOCACHE, all reads, and
+     * CRC verification happen after the unlock so /health and spills stay live. */
+    fd = open(path, O_RDONLY, 0);
+    if (fd < 0)
+        goto purge_locked;
+    pthread_mutex_unlock(&s->lock);
+    (void)fcntl(fd, F_NOCACHE, 1);
+
+    shelf_header h;
+    uint32_t crc = 0;
+    int bad = read_all(fd, &h, sizeof h, NULL) != 0 ||
+              h.magic != SHELF_MAGIC || h.version != SHELF_VERSION ||
+              h.model_sha_prefix != s->model_sha_prefix || h.kv_format != s->kv_format ||
+              h.n_tokens != snapshot.n_tokens || h.recr_bytes != snapshot.recr_bytes ||
+              h.kv_bytes != snapshot.kv_bytes || h.mtp_bytes != snapshot.mtp_bytes ||
+              h.payload_crc != snapshot.payload_crc;
+    if (!bad && snapshot.n_tokens) {
+        bad = read_all(fd, disk, (uint64_t)snapshot.n_tokens * 4, NULL) != 0 ||
+              memcmp(disk, expected, (size_t)snapshot.n_tokens * 4) != 0;
+        if (!bad)
+            crc = crc32_buf(crc, disk, (size_t)snapshot.n_tokens * 4);
+    }
+    /* Streams recr/kv/mtp into the caller's buffers while CRC'ing.  On a CRC
+     * mismatch the caller gets MISS and must ignore the buffers. */
     if (!bad)
-        bad = read_all(fd, out_recr, best->recr_bytes, &crc) ||
-              read_all(fd, out_kv, best->kv_bytes, &crc) ||
-              read_all(fd, out_mtp, best->mtp_bytes, &crc);
+        bad = read_all(fd, out_recr, snapshot.recr_bytes, &crc) ||
+              read_all(fd, out_kv, snapshot.kv_bytes, &crc) ||
+              read_all(fd, out_mtp, snapshot.mtp_bytes, &crc);
     free(disk);
     close(fd);
     if (bad || crc != h.payload_crc)
-        goto purge;                          /* CRC / structure corrupt */
+        goto corrupt_offlock;
 
-    struct timeval tv, times[2];
-    gettimeofday(&tv, NULL);
-    times[0] = times[1] = tv;
-    utimes(best->path, times);               /* refresh mtime, then MRU */
-    best->mtime = tv.tv_sec;
-    list_detach(s, best);
-    list_push_front(s, best);
-    *out_n_matched = best->n_tokens;
+    pthread_mutex_lock(&s->lock);
+    current = NULL;
+    for (shelf_entry *e = s->mru; e; e = e->next) {
+        if (e->generation == snapshot.generation) {
+            current = e;
+            break;
+        }
+    }
+    if (current) {
+        struct timeval tv, times[2];
+        gettimeofday(&tv, NULL);
+        times[0] = times[1] = tv;
+        (void)utimes(current->path, times);  /* refresh mtime, then MRU */
+        current->mtime = tv.tv_sec;
+        list_detach(s, current);
+        list_push_front(s, current);
+    }
+    *out_n_matched = snapshot.n_tokens;
     s->stats.hits++;
-    rc = CHONK_SHELF_OK;
     pthread_mutex_unlock(&s->lock);
-    return rc;
-purge:
+    free(expected);
+    return CHONK_SHELF_OK;
+
+corrupt_offlock:
+    pthread_mutex_lock(&s->lock);
+    current = NULL;
+    for (shelf_entry *e = s->mru; e; e = e->next) {
+        if (e->generation == snapshot.generation) {
+            current = e;
+            break;
+        }
+    }
+    if (current)
+        drop_entry(s, current);
+    s->stats.corrupt_purged++;
+    s->stats.misses++;
+    pthread_mutex_unlock(&s->lock);
+    free(expected);
+    return CHONK_SHELF_MISS;
+
+purge_locked:
     drop_entry(s, best);
     s->stats.corrupt_purged++;
-miss:
     s->stats.misses++;
-    rc = CHONK_SHELF_MISS;
+    free(expected);
+    free(disk);
     pthread_mutex_unlock(&s->lock);
-    return rc;
+    return CHONK_SHELF_MISS;
+miss_locked:
+    s->stats.misses++;
+    free(expected);
+    free(disk);
+    pthread_mutex_unlock(&s->lock);
+    return CHONK_SHELF_MISS;
 }
 
 int chonk_shelf_peek(chonk_shelf *s, const int32_t *tokens, uint32_t n_tokens,
