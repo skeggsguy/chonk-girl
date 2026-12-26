@@ -34,10 +34,29 @@ int chonk_chat_render_openai(json_object                    *messages,
                              size_t                         *out_len);
 
 /*
+ * Resolve Anthropic `/v1/messages` thinking + reasoning effort parameters.
+ *
+ * Priority for `out_effort`:
+ *   1. `thinking.type == "disabled"` => "low" (thinking_enabled=false, budget=0)
+ *   2. Explicit effort string: `output_config.effort` ->
+ *      `chat_template_kwargs.reasoning_effort` -> `reasoning_effort` ->
+ *      `reasoning.effort`
+ *   3. Fallback when `thinking.type == "enabled"` and `budget_tokens > 0`:
+ *      <= 2048 => "low", >= 16384 => "max", else "high"
+ *   4. Default: "high"
+ *
+ * `*out_effort` points either to a static literal or a string owned by `req_obj`.
+ */
+void chonk_chat_resolve_anthropic_thinking(json_object *req_obj,
+                                           const char **out_effort,
+                                           bool        *out_thinking_enabled,
+                                           uint32_t    *out_thinking_budget);
+
+/*
  * Convert an Anthropic /v1/messages request (system + messages + tools) into
  * an OpenAI-normalized messages+tools pair and render to Tekken v15 prompt.
- * Also maps Anthropic `thinking` ({type:"enabled", budget_tokens:N}) to
- * reasoning_effort. Returns 0 on success, -1 on error.
+ * Resolves Anthropic `thinking` and explicit effort fields via
+ * chonk_chat_resolve_anthropic_thinking(). Returns 0 on success, -1 on error.
  */
 int chonk_chat_render_anthropic(json_object *req_obj,
                                 char       **out_prompt,

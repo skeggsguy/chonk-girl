@@ -576,7 +576,80 @@ def main():
             )
             assert failed.returncode != 0 and time.monotonic() - started < 2
 
-        print("test_server.py: ALL 24 CONTRACT SCENARIOS PASSED")
+        # 25. Anthropic /v1/messages honors explicit reasoning effort (text & vision)
+        # even when thinking.budget_tokens is a constant 50000 safety cap.
+        effort_text = "Effort prefix cache probe. " * 10
+        st, ef_low1 = req_json(port6, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": effort_text}],
+            "thinking": {"type": "enabled", "budget_tokens": 50000},
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"},
+            "max_tokens": 8,
+        })
+        assert st == 200 and ef_low1["usage"]["input_tokens"] >= 64
+        st, ef_low2 = req_json(port6, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": effort_text + " follow"}],
+            "thinking": {"type": "enabled", "budget_tokens": 50000},
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"},
+            "max_tokens": 8,
+        })
+        assert st == 200 and ef_low2["usage"]["cache_read_input_tokens"] >= 64, ef_low2["usage"]
+        st, ef_max = req_json(port6, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": effort_text + " follow"}],
+            "thinking": {"type": "enabled", "budget_tokens": 50000},
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "max"},
+            "max_tokens": 8,
+        })
+        assert st == 200 and ef_max["usage"]["cache_read_input_tokens"] == 0, (
+            f"expected cache miss when switching low -> max, got {ef_max['usage']}"
+        )
+        st, ef_oc_low = req_json(port6, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": effort_text + " output_config"}],
+            "thinking": {"type": "enabled", "budget_tokens": 50000},
+            "output_config": {"effort": "low"},
+            "max_tokens": 8,
+        })
+        assert st == 200 and ef_oc_low["usage"]["cache_read_input_tokens"] >= 64, (
+            f"expected output_config.effort='low' to hit low prefix, got {ef_oc_low['usage']}"
+        )
+        # Vision path (srv_anthropic_render_sentinel): warm a Turn-1 prefix at "low",
+        # then send a Turn-2 image-bearing request at "low" (hits Turn-1 checkpoint)
+        # vs "max" (misses because MODEL_SETTINGS at byte 0 changed).
+        vision_turn1 = "Turn one conversation prefix for vision effort probe. " * 6
+        img_blk = {"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": TINY_PNG_B64,
+        }}
+        st, vef_warm = req_json(port6, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": vision_turn1}],
+            "thinking": {"type": "enabled", "budget_tokens": 50000},
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"},
+            "max_tokens": 8,
+        })
+        assert st == 200 and vef_warm["usage"]["input_tokens"] >= 64
+        vision_turn2_msgs = [
+            {"role": "user", "content": vision_turn1},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": [{"type": "text", "text": "describe image"}, img_blk]},
+        ]
+        st, vef_low = req_json(port6, "POST", "/v1/messages", {
+            "messages": vision_turn2_msgs,
+            "thinking": {"type": "enabled", "budget_tokens": 50000},
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"},
+            "max_tokens": 8,
+        })
+        assert st == 200 and vef_low["usage"]["cache_read_input_tokens"] >= 64, (
+            f"expected vision low request to hit low prefix, got {vef_low['usage']}"
+        )
+        st, vef_max = req_json(port6, "POST", "/v1/messages", {
+            "messages": vision_turn2_msgs,
+            "thinking": {"type": "enabled", "budget_tokens": 50000},
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "max"},
+            "max_tokens": 8,
+        })
+        assert st == 200 and vef_max["usage"]["cache_read_input_tokens"] == 0, (
+            f"expected vision cache miss when switching low -> max, got {vef_max['usage']}"
+        )
+
+        print("test_server.py: ALL 25 CONTRACT SCENARIOS PASSED")
     finally:
         if srv is not None and srv.poll() is None:
             srv.send_signal(signal.SIGTERM)

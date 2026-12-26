@@ -135,6 +135,67 @@ static const char *obj_str(json_object *o, const char *key) {
     return json_object_get_string(v);
 }
 
+static const char *nested_obj_str(json_object *o, const char *parent, const char *key) {
+    json_object *sub = NULL;
+    if (!o || !json_object_object_get_ex(o, parent, &sub) || !sub ||
+        !json_object_is_type(sub, json_type_object)) {
+        return NULL;
+    }
+    return obj_str(sub, key);
+}
+
+void chonk_chat_resolve_anthropic_thinking(json_object *req_obj,
+                                           const char **out_effort,
+                                           bool        *out_thinking_enabled,
+                                           uint32_t    *out_thinking_budget) {
+    bool think_on = true;
+    uint32_t budget = 0;
+    const char *effort = "high";
+    bool explicit_enabled = false;
+
+    json_object *th = NULL;
+    if (req_obj && json_object_object_get_ex(req_obj, "thinking", &th) && th &&
+        json_object_is_type(th, json_type_object)) {
+        const char *tt = obj_str(th, "type");
+        if (tt && strcmp(tt, "disabled") == 0) {
+            think_on = false;
+            effort = "low";
+        } else if (tt && strcmp(tt, "enabled") == 0) {
+            think_on = true;
+            explicit_enabled = true;
+            json_object *bt = NULL;
+            if (json_object_object_get_ex(th, "budget_tokens", &bt) && bt) {
+                int64_t bv = json_object_get_int64(bt);
+                if (bv > 0) budget = (uint32_t)bv;
+            }
+        }
+    }
+
+    if (think_on && req_obj) {
+        const char *explicit_effort = nested_obj_str(req_obj, "output_config", "effort");
+        if (!explicit_effort || !explicit_effort[0]) {
+            explicit_effort = nested_obj_str(req_obj, "chat_template_kwargs", "reasoning_effort");
+        }
+        if (!explicit_effort || !explicit_effort[0]) {
+            explicit_effort = obj_str(req_obj, "reasoning_effort");
+        }
+        if (!explicit_effort || !explicit_effort[0]) {
+            explicit_effort = nested_obj_str(req_obj, "reasoning", "effort");
+        }
+        if (explicit_effort && explicit_effort[0]) {
+            effort = explicit_effort;
+        } else if (explicit_enabled && budget > 0) {
+            effort = (budget <= 2048u) ? "low"
+                     : (budget >= 16384u) ? "max"
+                                          : "high";
+        }
+    }
+
+    if (out_effort)           *out_effort           = effort;
+    if (out_thinking_enabled) *out_thinking_enabled = think_on;
+    if (out_thinking_budget)  *out_thinking_budget  = budget;
+}
+
 static size_t rstrip_spaces_len(const char *s, size_t n) {
     while (n > 0 && s[n - 1u] == ' ') n--;
     return n;
@@ -649,29 +710,11 @@ int chonk_chat_render_anthropic(json_object *req_obj,
         free(think_sb.data);
     }
 
-    /* 4) Map Anthropic `thinking` config -> reasoning_effort + budget. */
+    /* 4) Resolve Anthropic `thinking` + explicit effort -> reasoning_effort + budget. */
     bool think_on = true;
     uint32_t budget = 0;
     const char *effort = "high";
-    json_object *th = NULL;
-    if (json_object_object_get_ex(req_obj, "thinking", &th) && th &&
-        json_object_is_type(th, json_type_object)) {
-        const char *tt = obj_str(th, "type");
-        if (tt && strcmp(tt, "disabled") == 0) {
-            think_on = false;
-            effort = "low";
-        } else if (tt && strcmp(tt, "enabled") == 0) {
-            think_on = true;
-            json_object *bt = NULL;
-            if (json_object_object_get_ex(th, "budget_tokens", &bt) && bt) {
-                int64_t bv = json_object_get_int64(bt);
-                if (bv > 0) budget = (uint32_t)bv;
-                effort = (budget > 0 && budget <= 2048u) ? "low"
-                         : (budget >= 16384u)            ? "max"
-                                                         : "high";
-            }
-        }
-    }
+    chonk_chat_resolve_anthropic_thinking(req_obj, &effort, &think_on, &budget);
     if (out_thinking_enabled) *out_thinking_enabled = think_on;
     if (out_thinking_budget)  *out_thinking_budget  = budget;
 

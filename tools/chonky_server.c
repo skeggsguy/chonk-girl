@@ -1934,24 +1934,7 @@ static int srv_anthropic_render_sentinel(json_object *req_obj,
     bool think_on = true;
     uint32_t budget = 0;
     const char *effort = "high";
-    json_object *thinking = NULL;
-    if (json_object_object_get_ex(req_obj, "thinking", &thinking) && thinking &&
-        json_object_is_type(thinking, json_type_object)) {
-        const char *type = srv_json_str(thinking, "type");
-        json_object *bt = NULL;
-        if (json_object_object_get_ex(thinking, "budget_tokens", &bt)) {
-            int64_t bv = json_object_get_int64(bt);
-            if (bv > 0) budget = (uint32_t)bv;
-        }
-        if (type && strcmp(type, "disabled") == 0) {
-            think_on = false;
-            effort = "low";
-        } else if (type && strcmp(type, "enabled") == 0) {
-            think_on = true;
-            effort = (budget > 0 && budget <= 2048u) ? "low" :
-                     (budget >= 16384u) ? "max" : "high";
-        }
-    }
+    chonk_chat_resolve_anthropic_thinking(req_obj, &effort, &think_on, &budget);
     chonk_chat_render_opts_t ropts = {
         .reasoning_effort = effort,
         .json_schema = NULL,

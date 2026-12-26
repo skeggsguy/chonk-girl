@@ -135,6 +135,125 @@ int main(void) {
     json_object_put(areq);
     printf("  [PASS] Anthropic /v1/messages render + thinking budget + tool_use/result\n");
 
+    /* 2b) Anthropic explicit effort resolution + precedence + budget fallback. */
+    struct {
+        const char *name;
+        const char *json;
+        const char *expect_effort;
+        bool        expect_think_on;
+        uint32_t    expect_budget;
+    } effort_cases[] = {
+        {
+            "sidekick_low_with_50k_budget",
+            "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":50000},"
+            "\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"low\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "low", true, 50000u
+        },
+        {
+            "sidekick_high_with_50k_budget",
+            "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":50000},"
+            "\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"high\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "high", true, 50000u
+        },
+        {
+            "sidekick_max_with_50k_budget",
+            "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":50000},"
+            "\"chat_template_kwargs\":{\"enable_thinking\":true,\"reasoning_effort\":\"max\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "max", true, 50000u
+        },
+        {
+            "xhigh_normalizes_to_max",
+            "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":50000},"
+            "\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "max", true, 50000u
+        },
+        {
+            "output_config_adaptive_low",
+            "{\"thinking\":{\"type\":\"adaptive\"},"
+            "\"output_config\":{\"effort\":\"low\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "low", true, 0u
+        },
+        {
+            "output_config_beats_chat_template_kwargs",
+            "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":50000},"
+            "\"output_config\":{\"effort\":\"high\"},"
+            "\"chat_template_kwargs\":{\"reasoning_effort\":\"low\"},"
+            "\"reasoning_effort\":\"max\","
+            "\"reasoning\":{\"effort\":\"max\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "high", true, 50000u
+        },
+        {
+            "flat_reasoning_effort_beats_reasoning_obj",
+            "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":50000},"
+            "\"reasoning_effort\":\"low\","
+            "\"reasoning\":{\"effort\":\"max\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "low", true, 50000u
+        },
+        {
+            "reasoning_obj_effort_beats_budget_fallback",
+            "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":50000},"
+            "\"reasoning\":{\"effort\":\"low\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "low", true, 50000u
+        },
+        {
+            "disabled_blocks_explicit_effort_upgrade",
+            "{\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":50000},"
+            "\"output_config\":{\"effort\":\"max\"},"
+            "\"chat_template_kwargs\":{\"reasoning_effort\":\"max\"},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "low", false, 0u
+        },
+        {
+            "fallback_budget_low",
+            "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2048},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "low", true, 2048u
+        },
+        {
+            "fallback_budget_high",
+            "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4096},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "high", true, 4096u
+        },
+        {
+            "fallback_budget_max",
+            "{\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16384},"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "max", true, 16384u
+        },
+    };
+    for (size_t i = 0; i < sizeof(effort_cases) / sizeof(effort_cases[0]); i++) {
+        json_object *er = json_tokener_parse(effort_cases[i].json);
+        assert(er != NULL);
+        char *ep = NULL;
+        size_t el = 0;
+        bool eton = false;
+        uint32_t ebud = 999u;
+        assert(chonk_chat_render_anthropic(er, &ep, &el, &eton, &ebud) == 0);
+        char expected_frag[64];
+        snprintf(expected_frag, sizeof(expected_frag), "\"reasoning_effort\": \"%s\"",
+                 effort_cases[i].expect_effort);
+        if (eton != effort_cases[i].expect_think_on ||
+            ebud != effort_cases[i].expect_budget ||
+            strstr(ep, expected_frag) == NULL) {
+            fprintf(stderr, "FAIL effort case %s: think=%d budget=%u prompt=%s\n",
+                    effort_cases[i].name, (int)eton, ebud, ep);
+            return 1;
+        }
+        free(ep);
+        json_object_put(er);
+    }
+    printf("  [PASS] Anthropic explicit effort resolution + precedence + budget fallback (%zu cases)\n",
+           sizeof(effort_cases) / sizeof(effort_cases[0]));
+
     /* 3) Streaming output parser fed 1 byte at a time (worst-case split tags). */
     const char *sample_stream =
         CHONK_TOK_THINK_OPEN "Step [1]: check [x]." CHONK_TOK_THINK_CLOSE
