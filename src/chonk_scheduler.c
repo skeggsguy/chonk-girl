@@ -2800,6 +2800,10 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
         uint8_t  bat_last[CHONK_MAX_SLOTS];
         uint8_t  bat_mtp[CHONK_MAX_SLOTS];
 
+        const bool pick_is_vision =
+            (pick_idx < s->n_slots && s->slots[pick_idx].req &&
+             req_has_remaining_images(s->slots[pick_idx].req));
+
         if (resuming_pf && s->pf_active_n > 1u && s->be.prefill_batch_slice) {
             do_batch_pf = true;
             bat_n = s->pf_active_n;
@@ -2809,7 +2813,7 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                 bat_last[b]   = s->pf_active_last[b];
                 bat_mtp[b]    = s->pf_active_mtp[b];
             }
-        } else if (!resuming_pf && !run_util_pf && n_pf >= 2u &&
+        } else if (!resuming_pf && !run_util_pf && !pick_is_vision && n_pf >= 2u &&
                    s->be.prefill_batch_slice != NULL) {
             uint32_t cands[CHONK_MAX_SLOTS];
             uint32_t cmax[CHONK_MAX_SLOTS];
@@ -2879,7 +2883,6 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                             }
                         }
                     }
-                    s->prefill_rr++;
                     for (uint32_t b = 0; b < n_cand; b++) {
                         if (alloc[b] > 0u) {
                             bat_slots[bat_n]  = cands[b];
@@ -2976,6 +2979,7 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                     if (debt > 200.0) debt = 200.0;
                     s->pf_debt_ms = debt;
                 }
+                s->prefill_rr++;
                 s->stats.prefill_chunks++;
                 const uint32_t V = s->be.vocab_size;
                 for (uint32_t b = 0; b < bat_n; b++) {

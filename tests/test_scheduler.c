@@ -2522,6 +2522,71 @@ int main(void) {
         printf("  [PASS] S22: streaming L2 shelf restore (>8MiB remainder + MTP + discard + alloc retry + fault fallback)\n");
     }
 
-    printf("test_scheduler: ALL 22 SCENARIOS PASSED\n");
+    /* ---- S23: Vision prefill must NOT starve under >= 2 concurrent text prefills ---- */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 4u, false);
+        be.prefill_batch_slice = mb_prefill_batch_slice;
+        be.slot_prefill_embd   = mb_prefill_embd;
+        g_batch_pf_calls       = 0u;
+
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u,
+            .enable_utility_lane = false,
+            .prefill_chunk_active = 256u,
+            .prefill_chunk_idle   = 256u,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        int32_t t0[1024], t1[1024], vtok[180];
+        for (int i = 0; i < 1024; i++) { t0[i] = 100 + i; t1[i] = 5000 + i; }
+        for (int i = 0; i < 180; i++)  { vtok[i] = 9000 + i; }
+        float img_embd[16];
+        for (int i = 0; i < 16; i++) img_embd[i] = (float)(i + 1) * 0.25f;
+        chonk_sched_image_span_t sp = {
+            .pos = 32u, .n_tokens = 16u, .dim = 1u, .embds = img_embd,
+        };
+
+        rec_t rt0 = {0}, rt1 = {0}, rvis = {0};
+        chonk_sched_req_t q0 = {
+            .prompt_tokens = t0, .n_prompt = 1024u, .max_tokens = 2u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &rt0,
+        };
+        chonk_sched_req_t q1 = {
+            .prompt_tokens = t1, .n_prompt = 1024u, .max_tokens = 2u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &rt1,
+        };
+        chonk_sched_req_t qv = {
+            .prompt_tokens = vtok, .n_prompt = 180u, .max_tokens = 2u,
+            .image_spans = &sp, .n_image_spans = 1u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &rvis,
+        };
+        q0.sampler.temp = 0.0f; q1.sampler.temp = 0.0f; qv.sampler.temp = 0.0f;
+
+        assert(chonk_sched_submit(sc, &q0, NULL) == CHONK_SCHED_OK);
+        assert(chonk_sched_submit(sc, &q1, NULL) == CHONK_SCHED_OK);
+        assert(chonk_sched_submit(sc, &qv, NULL) == CHONK_SCHED_OK);
+
+        uint32_t step = 0, vis_done_step = 0, txt_both_done_step = 0;
+        while (chonk_sched_step(sc) > 0) {
+            step++;
+            if (rvis.done && vis_done_step == 0u) vis_done_step = step;
+            if (rt0.done && rt1.done && txt_both_done_step == 0u) txt_both_done_step = step;
+        }
+        assert(rvis.done && rt0.done && rt1.done);
+        assert(g_batch_pf_calls > 0u);          /* text slots still ragged-batched! */
+        assert(vis_done_step > 0u && vis_done_step < txt_both_done_step); /* vision NOT starved! */
+        printf("  [PASS] S23: vision prefill not starved by >=2 concurrent text prefills (vis_step=%u < txt_step=%u, batch_calls=%u)\n",
+               vis_done_step, txt_both_done_step, g_batch_pf_calls);
+
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+    }
+
+    printf("test_scheduler: ALL 23 SCENARIOS PASSED\n");
     return 0;
 }
