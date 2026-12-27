@@ -308,16 +308,12 @@ int chonk_vision_preprocess_bytes(const uint8_t *img_bytes, size_t len,
 /* ------------------------------------------------------------------ */
 
 static char *find_vision_shader(void) {
-    char candidates[4][PATH_MAX];
+    char candidates[6][PATH_MAX];
     size_t n_candidates = 0;
     const char *shader_dir = getenv("CHONK_SHADER_DIR");
     if (shader_dir && shader_dir[0] &&
         snprintf(candidates[n_candidates], sizeof(candidates[n_candidates]),
                  "%s/chonk_vision.metal", shader_dir) < (int)sizeof(candidates[n_candidates])) {
-        n_candidates++;
-    }
-    if (snprintf(candidates[n_candidates], sizeof(candidates[n_candidates]),
-                 "shaders/chonk_vision.metal") < (int)sizeof(candidates[n_candidates])) {
         n_candidates++;
     }
 
@@ -334,21 +330,26 @@ static char *find_vision_shader(void) {
             if (dir_len < sizeof(exe_dir)) {
                 memcpy(exe_dir, exe, dir_len);
                 exe_dir[dir_len] = '\0';
-                if (n_candidates < 4 &&
-                    snprintf(candidates[n_candidates], sizeof(candidates[n_candidates]),
-                             "%s/../shaders/chonk_vision.metal", exe_dir) <
-                        (int)sizeof(candidates[n_candidates])) {
-                    n_candidates++;
-                }
-                if (n_candidates < 4 &&
-                    snprintf(candidates[n_candidates], sizeof(candidates[n_candidates]),
-                             "%s/shaders/chonk_vision.metal", exe_dir) <
-                        (int)sizeof(candidates[n_candidates])) {
-                    n_candidates++;
+                const char *rels[3] = {
+                    "%s/../shaders/chonk_vision.metal",
+                    "%s/../../shaders/chonk_vision.metal",
+                    "%s/shaders/chonk_vision.metal"
+                };
+                for (int r = 0; r < 3 && n_candidates < 6; r++) {
+                    if (snprintf(candidates[n_candidates], sizeof(candidates[n_candidates]),
+                                 rels[r], exe_dir) < (int)sizeof(candidates[n_candidates])) {
+                        n_candidates++;
+                    }
                 }
             }
         }
         free(resolved);
+    }
+
+    if (n_candidates < 6 &&
+        snprintf(candidates[n_candidates], sizeof(candidates[n_candidates]),
+                 "shaders/chonk_vision.metal") < (int)sizeof(candidates[n_candidates])) {
+        n_candidates++;
     }
 
     for (size_t i = 0; i < n_candidates; i++) {
@@ -373,7 +374,9 @@ chonk_vision_t *chonk_vision_create(const char *mmproj_path,
     char *resolved_shader = NULL;
     const char *sp = shader_path;
     if (!sp || !sp[0]) {
-        resolved_shader = find_vision_shader();
+        if (v->mmproj_path) {
+            resolved_shader = find_vision_shader();
+        }
         sp = resolved_shader ? resolved_shader : "shaders/chonk_vision.metal";
     }
     v->shader_path = strdup(sp);

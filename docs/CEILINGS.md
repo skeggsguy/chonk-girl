@@ -1,7 +1,7 @@
 # NemoChonk hardware ceilings
 
-- model: `/Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
-- mtp: `/Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`
+- model: `<MODEL_DIR>/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf`
+- mtp: `<MODEL_DIR>/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`
 - hardware: DRAM 273.11 GB/s, FP16 matmul2d peak 25.62 TFLOP/s, SSD 5.72 GB/s
 - KV dtype: q8_0 (6120 B/tok: trunk 5440 + mtp 680)
 - architecture: 40 blocks, n_mqa=8, n_head=16, head_dim=256, n_expert=512, k_active=10, moe_layers=28
@@ -20,7 +20,7 @@
 ## KV bytes
 
 - trunk Q8_0: 8 x 680 = 5440 B/tok; FP16 alternative: 10240 B/tok; MTP Q8_0: 680 B/tok
-- unified pool 1,200,000 tok: Q8_0 trunk = 6.080 GiB, + MTP = 0.760 GiB
+- unified pool 1,400,000 tok: Q8_0 trunk = 7.093 GiB, + MTP = 0.887 GiB (allocated lazily in 340 MiB slabs)
 
 ## flops/token (exact tensor dims)
 
@@ -86,14 +86,12 @@ binding floor per (L, U):
 | component | GiB |
 |---|---:|
 | dense staff + embd row | 4.277 |
-| MTP active + MTP KV | 0.880 + 0.760 |
-| unified KV 1,200,000 tok (q8_0) | 6.840 |
-| **fixed subtotal** | **12.756** |
-| max expert desk @ 48.0 GiB budget | 35.244 |
+| MTP active + MTP KV | 0.880 + 0.887 |
+| unified KV 1,400,000 tok (q8_0, lazy slabs) | 7.093 |
+| **fixed subtotal (at 100% KV occupancy)** | **13.137** |
+| max expert desk @ 48.0 GiB budget | 34.863 |
 | total routed experts | 44.625 |
-| **max desk as % of experts** | **79.0%** |
+| **max desk as % of experts** | **78.1%** |
 
-- desk @ 75%: needs 33.469 GiB -> FITS (margin 1.775 GiB)
-- desk @ 89%: needs 39.716 GiB -> DOES NOT FIT at full KV residency (margin -4.472 GiB)
-- at desk @ 89% the lazy-slab pool keeps 415,361 of 1,200,000 tokens resident (2.367 GiB); idle slabs lend RAM to the desk, so the full pool never competes with desk residency at once.
+- desk @ 32 GiB (`10,280` slots = 71.7%): FITS with ≥ 16–18 GiB free headroom and 0.00 MB swap even under active multi-session load (lazy slabs keep unused KV capacity free for macOS).
 

@@ -57,10 +57,14 @@ struct chonk_grammar {
     gram_node_t nodes[MAX_NODES];
     uint16_t    n_nodes;
     uint16_t    root_node;
+    bool        failed;
 };
 
 static uint16_t alloc_node(chonk_grammar_t *g, node_kind_t kind) {
-    if (g->n_nodes >= MAX_NODES) return 0;
+    if (g->failed || g->n_nodes >= MAX_NODES) {
+        g->failed = true;
+        return 0;
+    }
     uint16_t id = g->n_nodes++;
     memset(&g->nodes[id], 0, sizeof(g->nodes[id]));
     g->nodes[id].kind = kind;
@@ -102,30 +106,37 @@ static uint16_t compile_enum_node(chonk_grammar_t *g, json_object *enum_o) {
     }
 
     node_kind_t kind = all_strings ? NODE_STRING : NODE_LITERAL_ENUM;
-    uint16_t before = g->n_nodes;
     uint16_t id = alloc_node(g, kind);
-    if (g->n_nodes == before) return 0;
+    if (g->failed || id == 0) return 0;
     char **values = (char **)calloc(ne, sizeof(char *));
-    if (!values) return 0;
+    if (!values) { g->failed = true; return 0; }
     for (size_t i = 0; i < ne; i++) {
         json_object *ev = json_object_array_get_idx(enum_o, i);
+        const char *val_str = NULL;
         if (all_strings) {
-            values[i] = strdup(json_object_get_string(ev));
+            val_str = json_object_get_string(ev);
         } else if (!ev) {
-            values[i] = strdup("null");
+            val_str = "null";
         } else {
-            const char *serialized = json_object_to_json_string(ev);
-            if (!serialized || json_object_get_type(ev) == json_type_object ||
+            val_str = json_object_to_json_string(ev);
+            if (!val_str || json_object_get_type(ev) == json_type_object ||
                 json_object_get_type(ev) == json_type_array) {
                 for (size_t j = 0; j < i; j++) free(values[j]);
                 free(values);
                 return 0;
             }
-            values[i] = strdup(serialized);
         }
+        if (!val_str || strlen(val_str) > 255u) {
+            for (size_t j = 0; j < i; j++) free(values[j]);
+            free(values);
+            g->failed = true;
+            return 0;
+        }
+        values[i] = strdup(val_str);
         if (!values[i]) {
             for (size_t j = 0; j < i; j++) free(values[j]);
             free(values);
+            g->failed = true;
             return 0;
         }
     }
@@ -136,7 +147,7 @@ static uint16_t compile_enum_node(chonk_grammar_t *g, json_object *enum_o) {
 
 static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
                              json_object *sch, int depth) {
-    if (!sch || !json_object_is_type(sch, json_type_object) || depth > 16) {
+    if (g->failed || !sch || !json_object_is_type(sch, json_type_object) || depth > 16) {
         return 0; /* NODE_ANY */
     }
     /* Follow $ref if present. */
@@ -153,11 +164,15 @@ static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
          json_object_object_get_ex(sch, "oneOf", &ao)) &&
         ao && json_object_is_type(ao, json_type_array)) {
         uint16_t id = alloc_node(g, NODE_ANYOF);
+        if (g->failed || id == 0) return 0;
         size_t n = json_object_array_length(ao);
         if (n > MAX_ANYOF) n = MAX_ANYOF;
         for (size_t i = 0; i < n; i++) {
             uint16_t child = compile_node(g, root, json_object_array_get_idx(ao, i), depth + 1);
-            g->nodes[id].anyof[g->nodes[id].n_anyof++] = child;
+            if (g->failed) return 0;
+            if (g->nodes[id].n_anyof < MAX_ANYOF) {
+                g->nodes[id].anyof[g->nodes[id].n_anyof++] = child;
+            }
         }
         return id;
     }
@@ -167,6 +182,7 @@ static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
     if (json_object_object_get_ex(sch, "type", &type_o) && type_o &&
         json_object_is_type(type_o, json_type_array)) {
         uint16_t id = alloc_node(g, NODE_ANYOF);
+        if (g->failed || id == 0) return 0;
         size_t n = json_object_array_length(type_o);
         if (n > MAX_ANYOF) n = MAX_ANYOF;
         for (size_t i = 0; i < n; i++) {
@@ -181,7 +197,11 @@ static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
                 else if (strcmp(ts, "boolean") == 0) k = NODE_BOOLEAN;
                 else if (strcmp(ts, "null") == 0) k = NODE_NULL;
             }
-            g->nodes[id].anyof[g->nodes[id].n_anyof++] = alloc_node(g, k);
+            uint16_t child = alloc_node(g, k);
+            if (g->failed) return 0;
+            if (g->nodes[id].n_anyof < MAX_ANYOF) {
+                g->nodes[id].anyof[g->nodes[id].n_anyof++] = child;
+            }
         }
         return id;
     }
@@ -204,16 +224,21 @@ static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
 
     if (strcmp(ts, "string") == 0) {
         uint16_t id = alloc_node(g, NODE_STRING);
+        if (g->failed || id == 0) return 0;
         if (enum_o && json_object_is_type(enum_o, json_type_array)) {
             size_t ne = json_object_array_length(enum_o);
             if (ne > MAX_ENUMS) ne = MAX_ENUMS;
             if (ne > 0) {
                 g->nodes[id].enums = (char **)calloc(ne, sizeof(char *));
+                if (!g->nodes[id].enums) { g->failed = true; return 0; }
                 for (size_t i = 0; i < ne; i++) {
                     json_object *ev = json_object_array_get_idx(enum_o, i);
                     if (ev && json_object_is_type(ev, json_type_string)) {
-                        g->nodes[id].enums[g->nodes[id].n_enums++] =
-                            strdup(json_object_get_string(ev));
+                        const char *s = json_object_get_string(ev);
+                        if (!s || strlen(s) > 255u) { g->failed = true; return 0; }
+                        char *dup = strdup(s);
+                        if (!dup) { g->failed = true; return 0; }
+                        g->nodes[id].enums[g->nodes[id].n_enums++] = dup;
                     }
                 }
             }
@@ -227,6 +252,7 @@ static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
 
     if (strcmp(ts, "array") == 0) {
         uint16_t id = alloc_node(g, NODE_ARRAY);
+        if (g->failed || id == 0) return 0;
         json_object *items_o = NULL;
         if (json_object_object_get_ex(sch, "items", &items_o) && items_o) {
             g->nodes[id].item_node = compile_node(g, root, items_o, depth + 1);
@@ -236,6 +262,7 @@ static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
 
     if (strcmp(ts, "object") == 0) {
         uint16_t id = alloc_node(g, NODE_OBJECT);
+        if (g->failed || id == 0) return 0;
         json_object *addp = NULL;
         if (json_object_object_get_ex(sch, "additionalProperties", &addp) && addp) {
             if (json_object_is_type(addp, json_type_boolean)) {
@@ -243,17 +270,20 @@ static uint16_t compile_node(chonk_grammar_t *g, json_object *root,
             } else if (json_object_is_type(addp, json_type_object)) {
                 g->nodes[id].allow_additional = true;
                 g->nodes[id].additional_node = compile_node(g, root, addp, depth + 1);
+                if (g->failed) return 0;
             }
         }
         if (json_object_object_get_ex(sch, "properties", &props_o) &&
             props_o && json_object_is_type(props_o, json_type_object)) {
             g->nodes[id].props = (prop_def_t *)calloc(MAX_PROPS, sizeof(prop_def_t));
+            if (!g->nodes[id].props) { g->failed = true; return 0; }
             json_object_object_foreach(props_o, k, v) {
-                if (g->nodes[id].n_props >= MAX_PROPS) break;
+                if (g->failed || g->nodes[id].n_props >= MAX_PROPS) break;
                 prop_def_t *pd = &g->nodes[id].props[g->nodes[id].n_props++];
                 snprintf(pd->name, sizeof(pd->name), "%s", k);
                 pd->val_node = compile_node(g, root, v, depth + 1);
             }
+            if (g->failed) return 0;
             /* Mark required properties. */
             json_object *req_o = NULL;
             if (json_object_object_get_ex(sch, "required", &req_o) &&
@@ -285,6 +315,10 @@ chonk_grammar_t *chonk_grammar_compile(json_object *schema) {
         g->root_node = 0;
     } else {
         g->root_node = compile_node(g, schema, schema, 0);
+    }
+    if (g->failed) {
+        chonk_grammar_free(g);
+        return NULL;
     }
     return g;
 }

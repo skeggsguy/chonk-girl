@@ -28,7 +28,7 @@ struct chonk_tokenizer {
     char **merge_keys;                       /* owned merge keys (ht stores pointers) */
     uint64_t spec_first[4];                  /* 256-bit first-byte mask of specials */
     int32_t *spec_ids, *spec_head, *spec_next;
-    pcre2_code *re; pcre2_match_data *md; bool jit;
+    pcre2_code *re; bool jit;
 };
 
 static uint64_t fnv1a(const char *s)
@@ -172,7 +172,6 @@ void chonk_tok_destroy(chonk_tokenizer_t *tok)
     }
     free(tok->owned_ttypes);
     free(tok->spec_ids); free(tok->spec_head); free(tok->spec_next);
-    if (tok->md) pcre2_match_data_free(tok->md);
     if (tok->re) pcre2_code_free(tok->re);
     free(tok);
 }
@@ -240,8 +239,6 @@ chonk_tokenizer_t *chonk_tok_create(const char *const *tokens,
     t->re = pcre2_compile((PCRE2_SPTR)pat, PCRE2_ZERO_TERMINATED, PCRE2_UTF | PCRE2_UCP, &ec, &eo, NULL);
     if (!t->re) goto fail;
     t->jit = pcre2_jit_compile(t->re, PCRE2_JIT_COMPLETE) == 0;
-    t->md = pcre2_match_data_create_from_pattern(t->re, NULL);
-    if (!t->md) goto fail;
     return t;
 fail:
     chonk_tok_destroy(t);
@@ -350,11 +347,14 @@ int chonk_tok_encode(const chonk_tokenizer_t *tok, const char *text, size_t len,
     const uint8_t *buf = (const uint8_t *)text;
     uint8_t *san = NULL;
     if (len > 0 && !utf8_validate(buf, len)) {
+        if (len > (SIZE_MAX - 1u) / 3u) return -1;
         san = malloc(3 * len + 1);
         if (!san) return -1;
-        utf8_sanitize(buf, len, san);
+        len = utf8_sanitize(buf, len, san);
         buf = san;
     }
+    pcre2_match_data *md = pcre2_match_data_create_from_pattern(tok->re, NULL);
+    if (!md) { free(san); return -1; }
     enc_t e = { out_ids, max_out, 0, 0 };
     int err = 0;
     if (add_bos && tok->bos_id >= 0) enc_put(&e, tok->bos_id);
@@ -390,10 +390,10 @@ int chonk_tok_encode(const chonk_tokenizer_t *tok, const char *text, size_t len,
         }
         /* Run PCRE2 + BPE strictly within [pos, seg_end). */
         while (pos < seg_end && !err) {
-            int mrc = tok->jit ? pcre2_jit_match(tok->re, (PCRE2_SPTR)buf, seg_end, pos, PCRE2_NO_UTF_CHECK, tok->md, NULL)
-                               : pcre2_match(tok->re, (PCRE2_SPTR)buf, seg_end, pos, PCRE2_NO_UTF_CHECK, tok->md, NULL);
+            int mrc = tok->jit ? pcre2_jit_match(tok->re, (PCRE2_SPTR)buf, seg_end, pos, PCRE2_NO_UTF_CHECK, md, NULL)
+                               : pcre2_match(tok->re, (PCRE2_SPTR)buf, seg_end, pos, PCRE2_NO_UTF_CHECK, md, NULL);
             if (mrc < 1) { err = bpe_span(tok, buf, pos, seg_end - pos, &e) != 0; pos = seg_end; break; }
-            PCRE2_SIZE *ov = pcre2_get_ovector_pointer(tok->md);
+            PCRE2_SIZE *ov = pcre2_get_ovector_pointer(md);
             if (ov[1] <= ov[0]) { pos++; continue; } /* empty-match guard */
             if (ov[0] > pos) err = bpe_span(tok, buf, pos, ov[0] - pos, &e) != 0;
             if (!err) err = bpe_span(tok, buf, ov[0], ov[1] - ov[0], &e) != 0;
@@ -404,6 +404,7 @@ int chonk_tok_encode(const chonk_tokenizer_t *tok, const char *text, size_t len,
             pos = seg_end + next_bestlen;
         }
     }
+    pcre2_match_data_free(md);
     free(san);
     if (out_n) *out_n = e.n;
     if (err) return -1;
@@ -492,13 +493,22 @@ size_t chonk_tok_utf8_stream_flush(chonk_utf8_carry_t *carry, char *out_valid_ut
 int32_t chonk_tok_bos_id(const chonk_tokenizer_t *tok) { return tok ? tok->bos_id : -1; }
 int32_t chonk_tok_eos_id(const chonk_tokenizer_t *tok) { return tok ? tok->eos_id : -1; }
 
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
+#include <sys/stat.h>
 
 static bool gguf_rd_bytes(FILE *f, void *dst, size_t n) {
     return fread(dst, 1, n, f) == n;
 }
 static bool gguf_rd_u32(FILE *f, uint32_t *out) { return gguf_rd_bytes(f, out, 4); }
 static bool gguf_rd_u64(FILE *f, uint64_t *out) { return gguf_rd_bytes(f, out, 8); }
+static bool gguf_skip_bytes(FILE *f, uint64_t n, uint64_t file_size) {
+    off_t cur = ftello(f);
+    if (cur < 0 || (uint64_t)cur > file_size || n > file_size - (uint64_t)cur) return false;
+    if (n > (uint64_t)LLONG_MAX) return false;
+    return fseeko(f, (off_t)n, SEEK_CUR) == 0;
+}
 static char *gguf_rd_str(FILE *f) {
     uint64_t len = 0;
     if (!gguf_rd_u64(f, &len) || len > (16u * 1024u * 1024u)) return NULL;
@@ -508,21 +518,25 @@ static char *gguf_rd_str(FILE *f) {
     s[len] = '\0';
     return s;
 }
-static bool gguf_skip_val(FILE *f, uint32_t t) {
+static bool gguf_skip_val(FILE *f, uint32_t t, uint64_t file_size, int depth) {
+    if (depth > 8) return false;
     static const size_t scalar_sz[13] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8 };
-    if (t < 13 && scalar_sz[t] > 0) return fseek(f, (long)scalar_sz[t], SEEK_CUR) == 0;
+    if (t < 13 && scalar_sz[t] > 0) return gguf_skip_bytes(f, scalar_sz[t], file_size);
     if (t == 8) {
         uint64_t len = 0;
-        return gguf_rd_u64(f, &len) && fseek(f, (long)len, SEEK_CUR) == 0;
+        return gguf_rd_u64(f, &len) && gguf_skip_bytes(f, len, file_size);
     }
     if (t == 9) {
         uint32_t et = 0; uint64_t cnt = 0;
         if (!gguf_rd_u32(f, &et) || !gguf_rd_u64(f, &cnt)) return false;
         if (et < 13 && scalar_sz[et] > 0) {
-            return fseek(f, (long)(scalar_sz[et] * cnt), SEEK_CUR) == 0;
+            uint64_t total = 0;
+            if (__builtin_mul_overflow((uint64_t)scalar_sz[et], cnt, &total)) return false;
+            return gguf_skip_bytes(f, total, file_size);
         }
+        if (cnt > (1u << 23)) return false;
         for (uint64_t i = 0; i < cnt; i++) {
-            if (!gguf_skip_val(f, et)) return false;
+            if (!gguf_skip_val(f, et, file_size, depth + 1)) return false;
         }
         return true;
     }
@@ -533,7 +547,17 @@ chonk_tokenizer_t *chonk_tok_load_gguf(const char *path)
 {
     if (!path) return NULL;
     FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
+    if (!f) {
+        fprintf(stderr, "chonk_tok_load_gguf: failed to open '%s': %s\n", path, strerror(errno));
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size < 24) {
+        fprintf(stderr, "chonk_tok_load_gguf: invalid GGUF file '%s'\n", path);
+        fclose(f);
+        return NULL;
+    }
+    uint64_t file_size = (uint64_t)st.st_size;
 
     uint32_t magic = 0, ver = 0;
     uint64_t n_tensors = 0, n_kv = 0;
@@ -561,11 +585,19 @@ chonk_tokenizer_t *chonk_tok_load_gguf(const char *path)
             if (!gguf_rd_u32(f, &et) || !gguf_rd_u64(f, &cnt) || et != 8 || cnt > (1u << 22)) {
                 ok = false;
             } else {
+                if (tokens) {
+                    for (uint32_t k = 0; k < n_vocab; k++) free(tokens[k]);
+                    free(tokens);
+                    tokens = NULL; n_vocab = 0;
+                }
                 tokens = (char **)calloc((size_t)cnt, sizeof(char *));
-                n_vocab = (uint32_t)cnt;
-                for (uint64_t j = 0; j < cnt && ok; j++) {
-                    tokens[j] = gguf_rd_str(f);
-                    if (!tokens[j]) ok = false;
+                if (!tokens && cnt > 0) { ok = false; }
+                else {
+                    n_vocab = (uint32_t)cnt;
+                    for (uint64_t j = 0; j < cnt && ok; j++) {
+                        tokens[j] = gguf_rd_str(f);
+                        if (!tokens[j]) ok = false;
+                    }
                 }
             }
         } else if (strcmp(key, "tokenizer.ggml.token_type") == 0 && vtype == 9) {
@@ -573,6 +605,7 @@ chonk_tokenizer_t *chonk_tok_load_gguf(const char *path)
             if (!gguf_rd_u32(f, &et) || !gguf_rd_u64(f, &cnt) || (et != 4 && et != 5) || cnt > (1u << 22)) {
                 ok = false;
             } else {
+                free(ttypes);
                 ttypes = (int32_t *)malloc((size_t)cnt * sizeof(int32_t));
                 n_ttypes = (uint32_t)cnt;
                 if (!ttypes || !gguf_rd_bytes(f, ttypes, (size_t)cnt * sizeof(int32_t))) ok = false;
@@ -582,11 +615,19 @@ chonk_tokenizer_t *chonk_tok_load_gguf(const char *path)
             if (!gguf_rd_u32(f, &et) || !gguf_rd_u64(f, &cnt) || et != 8 || cnt > (1u << 23)) {
                 ok = false;
             } else {
+                if (merges) {
+                    for (uint32_t k = 0; k < n_merges; k++) free(merges[k]);
+                    free(merges);
+                    merges = NULL; n_merges = 0;
+                }
                 merges = (char **)calloc((size_t)cnt, sizeof(char *));
-                n_merges = (uint32_t)cnt;
-                for (uint64_t j = 0; j < cnt && ok; j++) {
-                    merges[j] = gguf_rd_str(f);
-                    if (!merges[j]) ok = false;
+                if (!merges && cnt > 0) { ok = false; }
+                else {
+                    n_merges = (uint32_t)cnt;
+                    for (uint64_t j = 0; j < cnt && ok; j++) {
+                        merges[j] = gguf_rd_str(f);
+                        if (!merges[j]) ok = false;
+                    }
                 }
             }
         } else if (strcmp(key, "tokenizer.ggml.pre") == 0 && vtype == 8) {
@@ -602,7 +643,7 @@ chonk_tokenizer_t *chonk_tok_load_gguf(const char *path)
             if (!gguf_rd_u32(f, &v)) ok = false;
             else eos = (int32_t)v;
         } else {
-            if (!gguf_skip_val(f, vtype)) ok = false;
+            if (!gguf_skip_val(f, vtype, file_size, 0)) ok = false;
         }
         free(key);
     }

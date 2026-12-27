@@ -8,7 +8,7 @@
 
 ## Base decode (no MTP, temp=0, n=128)
 ```
-model      : /Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
+model      : <MODEL_DIR>/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
 ftype      : MXFP4 MoE
 modalities : text
 
@@ -42,7 +42,7 @@ Exiting...
                                     ▀▀    ▀▀
 
 build      : b1-a1798ca
-model      : /Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
+model      : <MODEL_DIR>/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf
 ftype      : MXFP4 MoE
 modalities : text
 

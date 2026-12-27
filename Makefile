@@ -4,7 +4,7 @@ BUILD ?= build
 
 CC ?= cc
 
-BREW_PREFIX  ?= $(shell brew --prefix 2>/dev/null || echo /opt/homebrew)
+BREW_PREFIX  := $(shell brew --prefix 2>/dev/null || echo /opt/homebrew)
 PCRE2_PREFIX ?= $(BREW_PREFIX)/opt/pcre2
 JSONC_PREFIX ?= $(BREW_PREFIX)/opt/json-c
 
@@ -71,9 +71,12 @@ VISION_BIN  := $(BUILD)/bin/test_vision
 CLI_BIN     := $(BUILD)/bin/chonky-cli
 SRV_BIN     := $(BUILD)/bin/chonky-server
 
-.PHONY: all test test-asan test-tsan
+.PHONY: all test test-asan test-tsan clean
 
 all: $(LIB_OBJ) $(CLI_BIN) $(SRV_BIN)
+
+clean:
+	rm -rf $(BUILD) build-asan build-tsan build-grammar
 
 # Tier 1 tests: build then run (must stay < 256 MiB RAM and exit 0).
 # hw-bench and chonky-cli are BUILT here; only Tier 1 tests run here.
@@ -117,9 +120,11 @@ test-asan:
 test-tsan:
 	$(MAKE) BUILD=build-tsan SAN_FLAGS="$(TSAN_FLAGS)" \
 		build-tsan/bin/test_shelf build-tsan/bin/test_desk \
-		build-tsan/bin/test_scheduler build-tsan/bin/test_contract
+		build-tsan/bin/test_tokenizer build-tsan/bin/test_scheduler \
+		build-tsan/bin/test_contract
 	./build-tsan/bin/test_shelf
 	./build-tsan/bin/test_desk
+	./build-tsan/bin/test_tokenizer
 	./build-tsan/bin/test_scheduler
 	./build-tsan/bin/test_contract
 
@@ -162,7 +167,7 @@ $(KV_BIN): src/chonk_kv_pool.c tests/test_kv_pool.c src/chonk_kv_pool.h | $(BUIL
 	$(CC) $(CFLAGS) src/chonk_kv_pool.c tests/test_kv_pool.c -o $@
 
 $(TOK_BIN): src/chonk_tokenizer.c tests/test_tokenizer.c src/chonk_tokenizer.h | $(BUILD)/bin
-	$(CC) $(CFLAGS) src/chonk_tokenizer.c tests/test_tokenizer.c $(PCRE2_LDFLAGS) -o $@
+	$(CC) $(CFLAGS) src/chonk_tokenizer.c tests/test_tokenizer.c $(PCRE2_LDFLAGS) -lpthread -o $@
 
 $(OPS_OBJ): src/chonk_ops.c src/chonk_ops.h src/chonk_metal.h shaders/chonk_ops.metal | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -209,13 +214,13 @@ $(GRAM_OBJ): src/chonk_grammar.c src/chonk_grammar.h | $(BUILD)/obj
 $(GRAM_BIN): $(GRAM_OBJ) tests/test_grammar.c | $(BUILD)/bin
 	$(CC) $(CFLAGS) $(GRAM_OBJ) tests/test_grammar.c $(JSONC_LDFLAGS) -o $@
 
-$(VISION_OBJ): src/chonk_vision.m src/chonk_vision.h src/chonk_gguf.h shaders/chonk_vision.metal | $(BUILD)/obj
+$(VISION_OBJ): src/chonk_vision.m src/chonk_vision.h src/chonk_gguf.h src/chonk_types.h shaders/chonk_vision.metal | $(BUILD)/obj
 	$(CC) $(OBJCFLAGS) -c $< -o $@
 
 $(VISION_BIN): $(VISION_OBJ) $(LIB_OBJ) tests/test_vision.c | $(BUILD)/bin
 	$(CC) $(CFLAGS) $(VISION_OBJ) $(LIB_OBJ) tests/test_vision.c -lm -o $@ $(VISION_FRAMEWORKS)
 
-$(MODEL_OBJ): src/chonk_model.c src/chonk_model.h src/chonk_ops.h src/chonk_metal.h src/chonk_desk.h src/chonk_gguf.h src/chonk_kv_pool.h | $(BUILD)/obj
+$(MODEL_OBJ): src/chonk_model.c src/chonk_model.h src/chonk_ops.h src/chonk_metal.h src/chonk_desk.h src/chonk_gguf.h src/chonk_kv_pool.h src/chonk_sampler.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(CLI_BIN): tools/chonky_cli.c $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) | $(BUILD)/bin

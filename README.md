@@ -4,27 +4,55 @@
 
 <h1 align="center">Chonk Girl</h1>
 
-Hi, I'm **Chonk Girl** — a custom C11 + Metal 4 inference engine built to run **NemoChonk-Nano-95B-A7B-Preview** smoothly on a **Mac mini M5 Pro (64 GB)** with **5 × 400K** sessions, a **60K** utility lane, **1.4M** unified Q8 KV cache, lazy Pixtral vision, and a **20 GB** external-SSD session shelf. I keep hot MoE experts cozy in unified memory, stream the rest straight out of my SSD backpack, and leave **≥ 16 GB RAM free** with **0 MB swap**.
+Hi, I'm **Chonk Girl** — a custom C11 + Metal 4 inference engine built specifically to run **NemoChonk-Nano-95B-A7B-Preview** smoothly on an **Apple Silicon M5 Mac (64 GB recommended)** with **5 × 400K** sessions, a **60K** utility lane, **1.4M** unified Q8 KV cache, lazy Pixtral vision, and a **20 GB** external-SSD session shelf. I keep hot MoE experts cozy in unified memory, stream the rest straight out of my SSD backpack, and leave **≥ 16 GB RAM free** with **0 MB swap**.
+
+---
+
+## Requirements
+
+- **Hardware:** **Apple Silicon M5-family Mac only** (`Apple10` GPU family — M1/M2/M3/M4 Macs are rejected at startup). Tested on Mac mini M5 Pro (64 GiB unified memory).
+- **OS:** **macOS 26.0+ (Tahoe)** with Metal 4 support.
+- **Model Scope:** Single-architecture engine built exclusively for **[`unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)** (`UD-Q4_K_XL`, ~53.4 GiB main model; ~60.3 GiB with optional MTP + vision).
+- **Storage:** Fast NVMe / Thunderbolt SSD with **≥ 80 GiB free** (model weights + optional 20 GiB L2 session shelf).
+- **Build Tools:** Xcode Command Line Tools (`xcode-select --install` — full Xcode is **not** required; shaders compile at runtime), Homebrew `pcre2` + `json-c`, and `python3` (for `make test`).
 
 ---
 
 ## Quick Start
 
-> **Want your AI agent to set this up for you?** Point it at **[AGENT_SETUP.md](AGENT_SETUP.md)** — it has the exact Hugging Face download commands, build steps, server flags, and smoke tests.
+> **Want your AI agent to set this up for you (or want OpenCode / Claude Code copy-paste configs)?** Point it at **[AGENT_SETUP.md](AGENT_SETUP.md)** — it has the full download commands, CLI flags, client snippets, and smoke tests.
 
 ```bash
+# 1. Install build dependencies & build
+xcode-select --install   # if not already installed
 brew install pcre2 json-c
 make all && make test
 
+# 2. Download NemoChonk-Nano-95B-A7B-Preview GGUF files (~60.3 GiB total)
+#    (requires: brew install huggingface-cli  or  uv tool install huggingface_hub)
+hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
+  --include "UD-Q4_K_XL/*" \
+  --include "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf" \
+  --include "mmproj-BF16.gguf" \
+  --local-dir ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF
+
+# 3. Start the server (--mtp, --mmproj, and --shelf-dir are optional)
 ./build/bin/chonky-server \
-  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
-  --mtp   /path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
-  --mmproj /path/to/mmproj-BF16.gguf \
-  --shelf-dir /path/to/shelf/chonk-girl \
+  --model ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --mtp   ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf \
+  --mmproj ~/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/mmproj-BF16.gguf \
+  --shelf-dir ~/shelf/chonk-girl \
   --model-id chonk-girl
 ```
 
-Serves OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `X-Lane: utility`, `/v1/models`, `/slots`, and `/health` on `http://127.0.0.1:8080`.
+Serves OpenAI `/v1/chat/completions`, Anthropic `/v1/messages` (+ `/v1/messages/count_tokens`), `X-Lane: utility`, `/v1/models`, `/slots`, and `/health` on `http://127.0.0.1:8080`.
+
+```bash
+# Quick smoke test
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"chonk-girl","messages":[{"role":"user","content":"Say hello in five words."}],"reasoning_effort":"low","max_tokens":64}'
+```
 
 ---
 
@@ -32,6 +60,7 @@ Serves OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `X-Lane: utility
 
 - **Utility Lane (`X-Lane: utility`):** Pass the `X-Lane: utility` HTTP header to run lightweight background tasks like title renames, memory saves, and summaries in a dedicated 60K slow background lane that stays out of the way of your main sessions.
 - **SSD Session Shelf (Opt-in via `--shelf-dir`):** Opt in by passing `--shelf-dir <dir>` so that when a conversation rolls out of the 5 active in-RAM context sessions, its state is saved to SSD (using up to 20 GB by default) and can resume later without re-prefilling from scratch—and because writes only happen on session eviction or shutdown, SSD wear is extremely low and would take 25+ years to wear out a typical NVMe drive.
+- **Deep Technical Details:** See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the full memory layout, NemoChonk 40-layer hybrid GDP/MQA/MoE design, Metal 4 kernel strategy, and two-tier prefix cache architecture.
 
 ---
 
@@ -71,3 +100,17 @@ Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `
 | **Tokenizer & Tekken v15 templates** | **100% EXACT** | `7/7` tokenizer probes exact, `5/5` chat template renders byte-exact vs reference |
 | **Multimodal vision (`mmproj-BF16.gguf`)** | **PASS (`0 MiB` idle)** | Lazy-loaded on first image, verified end-to-end color recognition, strict `data:image/*;base64` URI policy |
 | **Memory & swap discipline** | **`0.00 MB` swap** | `39.3 GiB` wired at `32 GiB` desk (`10,280` slots) + MTP (`~41.2 GiB` active w/ KV slabs, `≥ 18 GiB` free under load) |
+
+---
+
+## Security & Network Access
+
+- **Localhost only (no API key auth):** `chonky-server` is designed for **personal localhost use** (`127.0.0.1:8080` by default). **API key authentication is not currently supported** — any `Authorization` or `x-api-key` header sent by clients is accepted without verification.
+- **Serving over a network:** Do **not** expose `chonky-server` directly to the public internet or an untrusted LAN. If you want to access it from another personal device over a network, we recommend keeping it bound to loopback / private interface and serving it over **[Tailscale](https://tailscale.com/)** (e.g., `tailscale serve`).
+- **CORS:** Cross-origin browser headers are **disabled by default** to protect localhost from drive-by webpage requests. If you intentionally connect a local browser web UI, opt in with `--cors-origin <origin>` (e.g., `--cors-origin http://localhost:3000`).
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

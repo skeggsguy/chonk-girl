@@ -6,7 +6,7 @@
     "pass": "first prompt evaluation pass only (eval_pass == 0)",
     "selection": "checkpoint tensor names, first occurrence per name"
   },
-  "model": "/Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "model": "<MODEL_DIR>/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
   "n_tensors": 15,
   "n_vocab": 262144,
   "tensors": [

@@ -29,7 +29,7 @@ typedef struct ram_ckpt {
     uint64_t  sibling_ckpt_id; /* paired prefill-end <-> decode-end ckpt of same turn */
     uint64_t  lru_stamp;
     uint32_t  n_pages;
-    uint8_t   client_style;    /* 0=unknown, 1=keeps_reply (Sidekick), 2=strips_reply (OpenCode) */
+    uint8_t   client_style;    /* 0=unknown, 1=keeps_reply (Anthropic), 2=strips_reply (OpenCode) */
     int32_t  *tokens;        /* [n_pages * 64] exact token prefix */
     void     *gdp_buf;       /* [gdp_state_bytes] FP32 GDP state  */
     uint32_t *ppages;        /* [n_pages] retained trunk KV pages (lazy L2 spill) */
@@ -839,7 +839,7 @@ static bool ckpt_shared_by_other_slot(const chonk_sched_t *s, uint32_t my_slot, 
 
 /* Evict the oldest L1 conversation (both prompt-end and reply-end siblings as
  * a unit, never splitting a hot pair!) and spill the right checkpoint to L2:
- *   - client_style == 1 (confirmed Sidekick/keeps-reply): spill deeper reply-end.
+ *   - client_style == 1 (confirmed keeps-reply client): spill deeper reply-end.
  *   - client_style == 2 (OpenCode/strips-reply) or 0 (Turn 1): spill shallower
  *     prompt-end so OpenCode gets ~99.5% L2 hits instead of 0% cold prefills. */
 static bool ckpt_evict_lru_pair(chonk_sched_t *s, uint64_t protect_id,
@@ -955,7 +955,7 @@ static void ensure_kv_free_pages_ex(chonk_sched_t *s, uint32_t need_p, bool allo
             continue;
         }
 
-        /* Zero-progress guard (qwen4-c M6): never spin forever if all pages
+        /* Zero-progress guard: never spin forever if all pages
          * are pinned by active slots and no L1 checkpoints remain. */
         const uint32_t kv_after  = kvp ? pool_free_pages(kvp, alloc_only) : 0u;
         const uint32_t mtp_after = mkvp ? pool_free_pages(mkvp, alloc_only) : 0u;
@@ -1155,7 +1155,7 @@ static void save_slot_checkpoint(chonk_sched_t *s, sched_slot_t *sl, bool also_s
 
     /* Conversation-head L1 replacement (cancel/OOM-safe: only after new entry is ready!).
      * 1) Keep BOTH prompt-end AND decode-end checkpoints of a turn when L1 capacity
-     *    allows (zero extra KV pages; +30 MiB GDP RAM): Anthropic/Sidekick clients that
+     *    allows (zero extra KV pages; +30 MiB GDP RAM): Anthropic clients that
      *    preserve thinking hit decode-end (~99.9%), while OpenAI/OpenCode clients that
      *    strip reasoning on Turn 2 hit prompt-end (~99.5%) instead of cold-prefilling!
      * 2) On Turn 2+, supersede the prior turn's checkpoint AND its paired sibling in-place
@@ -1547,10 +1547,17 @@ int chonk_sched_submit(chonk_sched_t *s, const chonk_sched_req_t *req,
     if (!item) { pthread_mutex_unlock(&s->mu); return CHONK_SCHED_ENOMEM; }
     item->req_id = req->req_id > 0u ? req->req_id : ++s->next_req_id;
     if (s->next_req_id < item->req_id) s->next_req_id = item->req_id;
+    uint32_t remain_ctx = max_ctx - req->n_prompt;
+    uint32_t eff_max_tokens = req->max_tokens ? req->max_tokens : 512u;
+    if (eff_max_tokens > remain_ctx) eff_max_tokens = remain_ctx;
+    uint32_t init_gen_cap = eff_max_tokens < 4096u ? eff_max_tokens : 4096u;
+    uint32_t init_cap = req->n_prompt + init_gen_cap + 8u;
+    if (init_cap < req->n_prompt || init_cap > max_ctx + 8u) init_cap = max_ctx + 8u;
+
     item->lane       = lane;
     item->n_prompt   = req->n_prompt;
     item->n_tokens   = req->n_prompt;
-    item->tokens_cap = req->n_prompt + (req->max_tokens ? req->max_tokens : 512u) + 8u;
+    item->tokens_cap = init_cap;
     item->tokens     = (int32_t *)malloc((size_t)item->tokens_cap * sizeof(int32_t));
     if (!item->tokens) {
         req_item_free(item);
@@ -1590,7 +1597,7 @@ int chonk_sched_submit(chonk_sched_t *s, const chonk_sched_req_t *req,
             if (nb && sp->embds) memcpy(item->image_spans[i].embds, sp->embds, nb);
         }
     }
-    item->max_tokens     = req->max_tokens ? req->max_tokens : 512u;
+    item->max_tokens     = eff_max_tokens;
     item->sampler        = req->sampler;
     item->rng            = chonk_rng_init(req->sampler.seed ? req->sampler.seed : (42u + item->req_id));
     item->mtp_rng        = (req->sampler.seed ? req->sampler.seed : 42u) ^ (item->req_id * 0x9E3779B97F4A7C15ULL);

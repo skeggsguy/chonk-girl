@@ -2,7 +2,7 @@
  * chonk_grammar.h — Compact JSON-Schema Grammar FSM for chonky-girl.
  *
  * Enforces valid JSON conforming to a JSON Schema (OpenAI response_format
- * json_schema/json_object and OpenCode/Sidekick Zod tool schemas), with:
+ * json_schema/json_object and OpenAI/Anthropic Zod tool schemas), with:
  *   - CHONK_MAX_TOOLS = 256, CHONK_MAX_TOOL_NAME = 192
  *   - object (properties, required, additionalProperties), array (items),
  *     string (enum), integer, number, boolean, null, anyOf/oneOf, $ref/$defs

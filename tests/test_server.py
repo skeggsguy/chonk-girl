@@ -72,7 +72,7 @@ def req_json(port, method, path, body=None, headers=None):
     return status, parsed
 
 
-def req_sse(port, path, body, headers=None):
+def req_sse(port, path, body, headers=None, expect_cors=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     hdrs = {"Content-Type": "application/json"}
     if headers:
@@ -81,7 +81,7 @@ def req_sse(port, path, body, headers=None):
     r = conn.getresponse()
     assert r.status == 200, f"expected 200, got {r.status}"
     assert "text/event-stream" in r.getheader("Content-Type", "")
-    assert r.getheader("Access-Control-Allow-Origin") == "*"
+    assert r.getheader("Access-Control-Allow-Origin") == expect_cors
     raw = r.read().decode("utf-8", "replace")
     conn.close()
     return raw
@@ -423,15 +423,67 @@ def main():
         assert act["type"] == "error" and act["error"]["type"] == "invalid_request_error"
         assert "prompt is too long:" in act["error"]["message"]
 
-        # 17. CORS preflight and CORS on ordinary JSON/SSE responses.
+        # 17. CORS is OFF by default on JSON/SSE/OPTIONS (localhost protection)
+        #     and enabled only when --cors-origin is explicitly configured.
         st, _, headers = req_json_full(port6, "OPTIONS", "/any/route")
         assert st == 204
-        assert headers["access-control-allow-origin"] == "*"
-        allow_headers = headers["access-control-allow-headers"].lower()
-        assert "x-api-key" in allow_headers and "x-lane" in allow_headers
-        assert headers["access-control-max-age"] == "86400"
+        assert "access-control-allow-origin" not in headers
         st, _, headers = req_json_full(port6, "GET", "/health")
-        assert st == 200 and headers["access-control-allow-origin"] == "*"
+        assert st == 200 and "access-control-allow-origin" not in headers
+
+        port_cors = free_port()
+        cors_srv = start_server(port_cors, shelf_dir, extra=["--cors-origin", "http://localhost:3000"])
+        try:
+            st, _, headers = req_json_full(port_cors, "OPTIONS", "/any/route")
+            assert st == 204
+            assert headers["access-control-allow-origin"] == "http://localhost:3000"
+            allow_headers = headers["access-control-allow-headers"].lower()
+            assert "x-api-key" in allow_headers and "x-lane" in allow_headers
+            assert headers["access-control-max-age"] == "86400"
+            st, _, headers = req_json_full(port_cors, "GET", "/health")
+            assert st == 200 and headers["access-control-allow-origin"] == "http://localhost:3000"
+            req_sse(port_cors, "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "Hello"}],
+                "stream": True, "max_tokens": 4,
+            }, expect_cors="http://localhost:3000")
+        finally:
+            cors_srv.send_signal(signal.SIGTERM)
+            cors_srv.wait(timeout=5)
+
+        # 17b. Huge max_tokens (UINT32_MAX) & oversized chunked trailers must not crash/OOM.
+        st, huge_mt = req_json(port6, "POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 4294967295, "stream": False,
+        })
+        assert st == 200 and "choices" in huge_mt
+
+        sock = socket.create_connection(("127.0.0.1", port6), timeout=5)
+        try:
+            hdr = (
+                "POST /v1/chat/completions HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\n"
+                "Content-Type: application/json\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "2\r\n{}\r\n0\r\n"
+            ).encode()
+            trailers = (b"X-Pad: " + b"a" * 1000 + b"\r\n") * 80 + b"\r\n"
+            try:
+                sock.sendall(hdr + trailers)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            resp = b""
+            try:
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+            except ConnectionResetError:
+                pass
+            assert b"413 Payload Too Large" in resp, f"expected 413 on oversized trailers, got {resp[:200]!r}"
+        finally:
+            sock.close()
 
         # 18. Token counting and SDK route aliases.
         for path in ("/v1/messages/count_tokens", "/messages/count_tokens"):

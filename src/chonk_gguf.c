@@ -256,8 +256,8 @@ static int kv_read_u32(chonk_src_t *s, uint32_t type, uint32_t *out) {
                 break;
             }
         }
-        if (v < 0) {
-            src_fail(s, "negative value stored in signed int field");
+        if (v < 0 || (uint64_t)v > UINT32_MAX) {
+            src_fail(s, "signed int field out of uint32 range");
             return -1;
         }
         *out = (uint32_t)v;
@@ -467,7 +467,11 @@ static int parse_metadata(chonk_src_t *s, chonk_gguf_t *g, uint32_t *alignment_o
                 free(name);
                 return -1;
             }
-            if (v64 > UINT32_MAX) { free(name); return -1; }
+            if (v64 >= 64u) {
+                src_fail(s, "split.no %" PRIu64 " exceeds max 63", v64);
+                free(name);
+                return -1;
+            }
             *split_no_out = v64;
         } else if (strcmp(name, "split.count") == 0) {
             uint64_t v64;
@@ -476,6 +480,11 @@ static int parse_metadata(chonk_src_t *s, chonk_gguf_t *g, uint32_t *alignment_o
                 v64 = u32;
             } else {
                 src_fail(s, "split.count must be integral, got type %u", type);
+                free(name);
+                return -1;
+            }
+            if (v64 == 0 || v64 > 64u) {
+                src_fail(s, "split.count %" PRIu64 " out of range (1..64)", v64);
                 free(name);
                 return -1;
             }
@@ -694,6 +703,11 @@ static int parse_tensor_dir(chonk_src_t *s, chonk_gguf_t *g, uint32_t alignment,
         uint64_t offset;
         if (src_u64(s, &offset) < 0) { free(t.name); goto fail; }
 
+        if (ne_total > UINT64_MAX - (blck - 1)) {
+            src_fail(s, "tensor '%s': element count overflow", t.name);
+            free(t.name);
+            goto fail;
+        }
         uint64_t nblocks = (ne_total + blck - 1) / blck;
         uint64_t nbytes;
         if (__builtin_mul_overflow(nblocks, tsz, &nbytes)) {
@@ -741,6 +755,10 @@ static int parse_tensor_dir(chonk_src_t *s, chonk_gguf_t *g, uint32_t alignment,
     free(tmp);
 
     /* Record split geometry. */
+    if (split_idx < 0 || split_idx >= 64) {
+        src_fail(s, "invalid split index %d", split_idx);
+        return -1;
+    }
     if (g->n_split_geo <= (size_t)split_idx) {
         size_t ncap = (size_t)split_idx + 1;
         char    **sp   = (char **)realloc(g->split_paths, ncap * sizeof(*sp));
@@ -884,6 +902,11 @@ static int parse_one_split(chonk_gguf_t *g, const char *path, int32_t split_idx,
     }
     if (alignment == 0) alignment = 32; /* default when general.alignment absent */
 
+    if (*split_count_out > 0 && *split_no_out >= *split_count_out) {
+        src_fail(&s, "split.no %" PRIu64 " >= split.count %" PRIu64,
+                 *split_no_out, *split_count_out);
+        goto done;
+    }
     /* When opening a non-first split of a multi-split model directly, its
      * tensors belong to that split index. */
     int32_t dir_idx = (*split_count_out > 1 && *split_no_out > 0)

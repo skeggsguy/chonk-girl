@@ -2160,6 +2160,35 @@ int main(void) {
                tot_sub, tot_can);
     }
 
-    printf("test_scheduler: ALL 19 SCENARIOS PASSED\n");
+    /* ---- S20: Huge max_tokens (UINT32_MAX) clamps safely without wraparound/OOM ---- */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 2u, false);
+        chonk_sched_cfg_t cfg = { .n_main_slots = 1u, .main_max_ctx = 1024u };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        int32_t p[16];
+        for (int i = 0; i < 16; i++) p[i] = 100 + i;
+        rec_t rec = {0};
+        chonk_sched_req_t rq = {
+            .prompt_tokens = p, .n_prompt = 16u, .max_tokens = UINT32_MAX,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &rec,
+        };
+        rq.sampler.temp = 0.0f;
+        uint64_t rid = 0;
+        assert(chonk_sched_submit(sc, &rq, &rid) == CHONK_SCHED_OK);
+        /* Run a few steps and cancel cleanly — proves no wraparound overflow or multi-GiB malloc. */
+        for (int k = 0; k < 5; k++) assert(chonk_sched_step(sc) >= 0);
+        chonk_sched_cancel(sc, rid);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(rec.done);
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+        printf("  [PASS] S20: max_tokens=UINT32_MAX clamped safely without wraparound or OOM\n");
+    }
+
+    printf("test_scheduler: ALL 20 SCENARIOS PASSED\n");
     return 0;
 }

@@ -26,7 +26,7 @@
 #include <unistd.h>
 
 #ifndef F_NOCACHE
-#define F_NOCACHE 59
+#define F_NOCACHE 48
 #endif
 
 #define SHELF_MAGIC    0x31534B43u               /* "CKS1" */
@@ -280,13 +280,13 @@ static int make_dirs(const char *path) {
         if (*p != '/')
             continue;
         *p = '\0';
-        if (mkdir(c, 0777) != 0 && errno != EEXIST)
+        if (mkdir(c, 0700) != 0 && errno != EEXIST)
             rc = -1;
         *p = '/';
         if (rc)
             break;
     }
-    if (!rc && mkdir(c, 0777) != 0 && errno != EEXIST)
+    if (!rc && mkdir(c, 0700) != 0 && errno != EEXIST)
         rc = -1;
     free(c);
     return rc;
@@ -319,12 +319,23 @@ static shelf_entry *load_entry(chonk_shelf *s, const char *dir, const char *name
         h.n_tokens != name_tokens || h.n_tokens > SHELF_MAX_TOKENS ||
         fstat(fd, &st) != 0)
         goto corrupt;
-    total = sizeof h + (uint64_t)h.n_tokens * 4 + h.recr_bytes + h.kv_bytes + h.mtp_bytes;
+    uint64_t tok_bytes = (uint64_t)h.n_tokens * 4u;
+    if (__builtin_add_overflow((uint64_t)sizeof h, tok_bytes, &total) ||
+        __builtin_add_overflow(total, h.recr_bytes, &total) ||
+        __builtin_add_overflow(total, h.kv_bytes, &total) ||
+        __builtin_add_overflow(total, h.mtp_bytes, &total))
+        goto corrupt;
     if ((uint64_t)st.st_size != total)
         goto corrupt;
     shelf_entry *e = calloc(1, sizeof *e);
+    if (!e) {
+        close(fd);
+        free(path);
+        s->oom = 1;
+        return NULL;
+    }
     e->tokens = h.n_tokens ? malloc((size_t)h.n_tokens * 4) : NULL;
-    if (!e || (h.n_tokens && !e->tokens)) {
+    if (h.n_tokens && !e->tokens) {
         free(e);
         close(fd);
         free(path);
@@ -498,7 +509,7 @@ int chonk_shelf_put_stream(chonk_shelf *s, const int32_t *tokens, uint32_t n_tok
              (unsigned long long)hash, (long)getpid(), (unsigned long long)seq);
     snprintf(final_path, sizeof final_path, "%s/%016llx_%u.chks", s->dir,
              (unsigned long long)hash, n_tokens);
-    int fd = open_nocache(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open_nocache(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0)
         return CHONK_SHELF_EIO;
 

@@ -82,7 +82,7 @@ memory_summary() {
 
 non_ollama_server_running() {
     local pids pid ppid pcmd
-    pids="$(pgrep -f '(llama-server|qwen4-server|chonky-server)' 2>/dev/null || true)"
+    pids="$(pgrep -f '(llama-server|chonky-server)' 2>/dev/null || true)"
     [ -z "$pids" ] && return 1
     for pid in $pids; do
         [ "$pid" = "$$" ] && continue
@@ -172,7 +172,7 @@ cleanup() {
         "$LIBRARY_SH" start || { clear_halt_if_present; "$LIBRARY_SH" start || true; }
         if ! wait_health "$WAIT_HEALTH_S"; then
             if [ -n "$HALT_FILE" ] && [ -f "$HALT_FILE" ]; then
-                echo "[gate] doorman wrote HALT during settle; clearing and retrying once..."
+                echo "[gate] swap guard wrote HALT during settle; clearing and retrying once..."
                 clear_halt_if_present
                 sleep 10
                 "$LIBRARY_SH" stop || true

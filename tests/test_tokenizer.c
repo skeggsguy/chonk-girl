@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "chonk_tokenizer.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,15 +42,20 @@ static int32_t tok_types[NVOCAB];
 
 static void build_base_tokens(void)             /* mirrors build_byte_tables() */
 {
-    int cp = 256;
+    int next = 256;
     for (int b = 0; b < 256; b++) {
+        int cp;
         if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174) {
-            base_tok[b][0] = (char)b; base_tok[b][1] = '\0';
+            cp = b;
+        } else {
+            cp = next++;
+        }
+        if (cp < 0x80) {
+            base_tok[b][0] = (char)cp; base_tok[b][1] = '\0';
         } else {
             base_tok[b][0] = (char)(0xC0 | (cp >> 6));
             base_tok[b][1] = (char)(0x80 | (cp & 0x3F));
             base_tok[b][2] = '\0';
-            cp++;
         }
     }
 }
@@ -134,7 +140,12 @@ static void t_blob_64k(void)
     CHECK(w == (size_t)N && memcmp(dec, blob, N) == 0,
           "stale-heap roundtrip w=%zu want %d", w, N);
     printf("  64 KB blob: %zu tokens, encode %.3f ms\n", n, ms);
-    CHECK(ms < 50.0, "64 KB encode %.3f ms >= 50 ms", ms);
+#if defined(__has_feature) && __has_feature(thread_sanitizer)
+    const double max_ms = 500.0;
+#else
+    const double max_ms = 50.0;
+#endif
+    CHECK(ms < max_ms, "64 KB encode %.3f ms >= %.0f ms", ms, max_ms);
     chonk_tok_destroy(tok);
 }
 
@@ -192,6 +203,71 @@ static void t_utf8_stream(void)
           "atomic 4-byte emit: w=%zu len=%u", w, (unsigned)carry.len);
 }
 
+/* 6. Invalid UTF-8 sanitization must encode the full expanded replacement length. */
+static void t_invalid_utf8_encode(void)
+{
+    chonk_tokenizer_t *tok = make_tok();
+    CHECK(tok != NULL, "create");
+    if (!tok) return;
+    /* 0xFF invalid byte expands to 3-byte U+FFFD + "hi" (5 bytes total). */
+    static const char bad[] = { (char)0xFF, 'h', 'i' };
+    int32_t ids[32]; size_t n = 0;
+    CHECK(chonk_tok_encode(tok, bad, sizeof bad, false, false, ids, 32, &n) == 0 && n >= 5,
+          "invalid utf8 encode expanded: n=%zu", n);
+    uint8_t dec[32];
+    size_t w = decode_all(tok, ids, n, dec, sizeof dec);
+    static const uint8_t want[5] = { 0xEF, 0xBF, 0xBD, 'h', 'i' };
+    CHECK(w == 5 && memcmp(dec, want, 5) == 0, "invalid utf8 roundtrip w=%zu", w);
+    chonk_tok_destroy(tok);
+}
+
+typedef struct {
+    const chonk_tokenizer_t *tok;
+    int tid;
+    int ok;
+} tok_mt_arg_t;
+
+static void *tok_mt_worker(void *arg)
+{
+    tok_mt_arg_t *a = (tok_mt_arg_t *)arg;
+    static const char *const samples[4] = {
+        "the quick brown fox jumps over 1234567890 lazy dogs",
+        "[CTRL_A]hello world[CTRL_B] testing concurrent pcre2 encode",
+        "another thread running token counting and vision text segments",
+        "123456789!@#$%^&*()_+-=[]{}|;':\",./<>? the and ing"
+    };
+    int32_t ids[256];
+    a->ok = 1;
+    for (int iter = 0; iter < 200; iter++) {
+        const char *s = samples[(a->tid + iter) & 3];
+        size_t n = 0;
+        if (chonk_tok_encode(a->tok, s, strlen(s), false, true, ids, 256, &n) != 0 || n == 0) {
+            a->ok = 0;
+            break;
+        }
+    }
+    return NULL;
+}
+
+/* 7. Concurrent chonk_tok_encode() across threads (TSan regression gate). */
+static void t_concurrent_encode(void)
+{
+    chonk_tokenizer_t *tok = make_tok();
+    CHECK(tok != NULL, "create");
+    if (!tok) return;
+    pthread_t th[4];
+    tok_mt_arg_t args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i].tok = tok; args[i].tid = i; args[i].ok = 0;
+        CHECK(pthread_create(&th[i], NULL, tok_mt_worker, &args[i]) == 0, "pthread_create %d", i);
+    }
+    for (int i = 0; i < 4; i++) {
+        pthread_join(th[i], NULL);
+        CHECK(args[i].ok == 1, "mt worker %d ok", i);
+    }
+    chonk_tok_destroy(tok);
+}
+
 int main(void)
 {
     build_base_tokens();
@@ -199,6 +275,8 @@ int main(void)
     t_blob_64k();
     t_prompt_injection();
     t_utf8_stream();
+    t_invalid_utf8_encode();
+    t_concurrent_encode();
     if (failures == 0) { printf("test_tokenizer: ALL PASSED\n"); return 0; }
     printf("test_tokenizer: %d FAILURES\n", failures);
     return 1;

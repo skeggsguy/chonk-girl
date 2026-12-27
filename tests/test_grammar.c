@@ -155,6 +155,31 @@ int main(void) {
     chonk_grammar_free(g2);
     json_object_put(js2);
     printf("  [PASS] anyOf first-byte collision + $ref/$defs + 5000x fuzz\n");
+
+    /* 5) >512-node overflow with anyOf/type-array must fail cleanly (NULL, no OOB). */
+    {
+        json_object *root = json_object_new_object();
+        json_object_object_add(root, "type", json_object_new_string("object"));
+        json_object *props = json_object_new_object();
+        /* 200 properties x (1 anyOf + 3 children) = 800 > MAX_NODES (512). */
+        for (int p = 0; p < 200; p++) {
+            char key[16];
+            snprintf(key, sizeof(key), "p%d", p);
+            json_object *prop = json_object_new_object();
+            json_object *arr = json_object_new_array();
+            json_object_array_add(arr, json_object_new_string("string"));
+            json_object_array_add(arr, json_object_new_string("integer"));
+            json_object_array_add(arr, json_object_new_string("null"));
+            json_object_object_add(prop, "type", arr);
+            json_object_object_add(props, key, prop);
+        }
+        json_object_object_add(root, "properties", props);
+        chonk_grammar_t *overflow = chonk_grammar_compile(root);
+        assert(overflow == NULL);
+        json_object_put(root);
+        printf("  [PASS] >512-node schema rejected cleanly (NULL, no OOB)\n");
+    }
+
     printf("test_grammar: ALL PASSED\n");
     return 0;
 }

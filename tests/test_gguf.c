@@ -663,6 +663,43 @@ static void test_gguf_adversarial(void) {
         expect_open_fail(TMP_BAD3, "unknown tensor type 99");
         unlink(TMP_BAD3);
     }
+
+    /* (4) malicious split.no = 0xFFFFFFFF (would underflow split_paths[-1]) */
+    {
+        const char *bad4 = "/tmp/chonk_test_bad_splitno.gguf";
+        FILE *fp = fopen(bad4, "wb");
+        CHECK(fp != NULL);
+        if (fp) {
+            wfile_t w = { fp, 0 };
+            w_preamble(&w, 0, 2);
+            w_str(&w, "split.count");
+            w_u32(&w, 4); /* UINT32 */
+            w_u32(&w, 2);
+            w_str(&w, "split.no");
+            w_u32(&w, 4); /* UINT32 */
+            w_u32(&w, 0xFFFFFFFFu);
+            w_finish(&w);
+        }
+        expect_open_fail(bad4, "split.no 0xFFFFFFFF");
+        unlink(bad4);
+    }
+
+    /* (5) INT64 metadata exceeding UINT32_MAX */
+    {
+        const char *bad5 = "/tmp/chonk_test_bad_i64.gguf";
+        FILE *fp = fopen(bad5, "wb");
+        CHECK(fp != NULL);
+        if (fp) {
+            wfile_t w = { fp, 0 };
+            w_preamble(&w, 0, 1);
+            w_str(&w, "nemochonk.block_count");
+            w_u32(&w, 11); /* INT64 */
+            w_u64(&w, (uint64_t)1 << 40);
+            w_finish(&w);
+        }
+        expect_open_fail(bad5, "INT64 > UINT32_MAX");
+        unlink(bad5);
+    }
 }
 
 /* ------------------------------------------------------------------ */

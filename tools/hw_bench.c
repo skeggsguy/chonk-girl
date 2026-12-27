@@ -14,12 +14,12 @@
  *     128 x 3,342,336 B (3.1875 MiB, 16 KiB-aligned) slabs at pseudo-random
  *     expert offsets across 8 pthreads via pread.
  *
- * Derived ridges (references/benchmarking.md):
+ * Derived ridges:
  *   ai_ridge      = gemm_peak_tflops * 1e12 / (dram_bw_gbps * 1e9)
  *   m_ridge_q8    = ai_ridge * 1.0625 / 2.0     (Q8_0: 34/32 B per weight)
  *   m_ridge_mxfp4 = ai_ridge * 0.53125 / 2.0    (MXFP4: 17/32 B per weight)
  *
- * DVFS note (references/benchmarking.md gotchas): an idle Apple GPU clocks
+ * DVFS note: an idle Apple GPU clocks
  * down aggressively and the first ~20 ms of a standalone microbenchmark
  * underreports badly, so each GPU phase runs a warmup dispatch loop burning
  * >= 25 ms of GPU time before its 5 timed trials.

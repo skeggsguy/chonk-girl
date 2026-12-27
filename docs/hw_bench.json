@@ -7,7 +7,7 @@
   "m_ridge_q8": 49.84,
   "m_ridge_mxfp4": 24.92,
   "launch_us": 106.000,
-  "ssd_file": "/Volumes/skeggsdrive/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "ssd_file": "<MODEL_DIR>/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
   "ssd_rand_bw_gbps": 5.725,
   "ssd_slab_p50_ms": 4.909,
   "ssd_slab_p99_ms": 5.096,

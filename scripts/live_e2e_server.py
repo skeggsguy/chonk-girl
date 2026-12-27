@@ -3,7 +3,7 @@
 
 Tests real 95B model + Native MTP + Lazy Pixtral ViT + L2 SSD Shelf:
   1. OpenCode workflow: /v1/chat/completions SSE, tools, JSON schema (temp > 0)
-  2. Sidekick workflow: /v1/messages SSE, thinking + budget_tokens, X-Lane: utility
+  2. Anthropic workflow: /v1/messages SSE, thinking + budget_tokens, X-Lane: utility
   3. Multi-session concurrency: C1 (solo MTP), C4 (4x main), C5 (4 main + 1 utility)
   4. Lazy Pixtral Vision: 0 MiB idle -> loads on first image -> coherent description
   5. SIGTERM L2 SSD Shelf flush + reboot -> cache_read_input_tokens > 0
@@ -198,9 +198,9 @@ def main():
         assert isinstance(jobj["city"], str) and isinstance(jobj["pop"], int)
         print(f"[PASS] Grammar JSON schema (temp=0.7): {jobj} ({dt_j:.2f}s)", flush=True)
 
-        # 3. Sidekick: Anthropic /v1/messages SSE + thinking budget_tokens=32 + X-Lane: utility
+        # 3. Anthropic: /v1/messages SSE + thinking budget_tokens=32 + X-Lane: utility
         anth_sse, ttft_a, dt_a = post_sse(port, "/v1/messages", {
-            "system": "You are Sidekick, a concise personal assistant.",
+            "system": "You are a concise personal assistant.",
             "messages": [{"role": "user", "content": "Explain what a mutex is in 2 sentences."}],
             "thinking": {"type": "enabled", "budget_tokens": 32},
             "temperature": 0.0,
@@ -208,7 +208,7 @@ def main():
             "stream": True,
         })
         assert "event: message_start" in anth_sse and "event: message_stop" in anth_sse
-        print(f"[PASS] Sidekick Anthropic SSE (thinking budget=32): ttft={ttft_a*1000:.0f}ms total={dt_a:.2f}s", flush=True)
+        print(f"[PASS] Anthropic SSE (thinking budget=32): ttft={ttft_a*1000:.0f}ms total={dt_a:.2f}s", flush=True)
 
         st, ures, dt_u = post_json(port, "/v1/messages", {
             "messages": [{"role": "user", "content": "Classify intent as code or chat: fix line 42."}],
@@ -217,7 +217,7 @@ def main():
             "stream": False,
         }, headers={"X-Lane": "utility"})
         assert st == 200 and ures["usage"]["output_tokens"] > 0
-        print(f"[PASS] Sidekick X-Lane: utility: {ures['usage']['output_tokens']} tok in {dt_u:.2f}s", flush=True)
+        print(f"[PASS] Anthropic X-Lane: utility: {ures['usage']['output_tokens']} tok in {dt_u:.2f}s", flush=True)
 
         # 4. Concurrent C5 test: 4 main + 1 utility simultaneously!
         c5_prompts = [

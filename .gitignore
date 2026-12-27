@@ -1,8 +1,6 @@
 # Build artifacts
 build/
-build-asan/
-build-tsan/
-build-goldens/
+build-*/
 deploy/
 __pycache__/
 *.pyc
@@ -22,5 +20,7 @@ goldens/*.gguf
 shelf/
 *.log
 opencode.json
+BACKLOG.md
+LEARNINGS.md
 LOOP_STATE.md
 HARDENING_PLAN.md

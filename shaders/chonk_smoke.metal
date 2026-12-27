@@ -6,8 +6,7 @@
 //
 // FP-contraction policy: ONE file-scope `#pragma clang fp contract(off)`
 // covers every kernel here. Asymmetric contraction pragmas across kernels
-// are a known Tier-A memcmp determinism breaker (see
-// references/determinism-and-races.md), so the GEMV kernels additionally use
+// break Tier-A memcmp determinism, so the GEMV kernels additionally use
 // explicit fma() for their dot products.
 
 #include <metal_stdlib>
@@ -245,7 +244,7 @@ kernel void smoke_gemv_q8_0(
 //
 // Dispatch: grid (rows, 1, 1), TG (128, 1, 1) — exactly 4 simdgroups.
 //
-// Race-freedom audit (references/determinism-and-races.md):
+// Race-freedom audit:
 //   - `partial[4]` is written exactly once (lane 0 of each simdgroup) and
 //     read exactly once (thread 0) after a barrier. It is never reused for a
 //     second reduction, so the broadcast-slot-overwrite race cannot occur.

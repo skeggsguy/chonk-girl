@@ -1023,7 +1023,7 @@ static void usage(const char *prog) {
             "Usage: %s --model <gguf> [options]\n"
             "  --mirror <gguf>             Optional 2nd SSD mirror shard-1 path\n"
             "  --mtp <gguf>                Optional native MTP Layer 40 GGUF path\n"
-            "  --mtp-k <1..4>              MTP draft length K (default: 3)\n"
+            "  --mtp-k <1..4>              MTP draft length K (default: 2)\n"
             "  --mtp-p-min <F>             MTP early-stop min prob (default: 0.4)\n"
             "  --n-slots <N>               Number of KV/GDP slots (default: 1, max: 8)\n"
             "  --desk-mib <N>              Expert desk pool MiB (default: 32768)\n"
@@ -1059,28 +1059,39 @@ int main(int argc, char **argv) {
     uint64_t seed = 42;
     bool profile = false;
 
+#define REQUIRE_VAL(flag_name)                                                  \
+    do {                                                                        \
+        if (i + 1 >= argc) {                                                    \
+            fprintf(stderr, "chonky-cli: missing value for '%s'\n", flag_name); \
+            return 2;                                                           \
+        }                                                                       \
+    } while (0)
+
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) cfg.model_path = argv[++i];
-        else if (strcmp(argv[i], "--mirror") == 0 && i + 1 < argc) cfg.mirror_path = argv[++i];
-        else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) cfg.mtp_path = argv[++i];
-        else if (strcmp(argv[i], "--mtp-k") == 0 && i + 1 < argc) mtp_k = (uint32_t)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--mtp-p-min") == 0 && i + 1 < argc) mtp_p_min = (float)atof(argv[++i]);
-        else if (strcmp(argv[i], "--n-slots") == 0 && i + 1 < argc) cfg.n_slots = (uint32_t)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--desk-mib") == 0 && i + 1 < argc) cfg.desk_mib = (uint32_t)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) cfg.max_seq_len = (uint32_t)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--max-batch") == 0 && i + 1 < argc) cfg.max_batch_tokens = (uint32_t)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--verify-tokenizer") == 0 && i + 1 < argc) verify_tok_dir = argv[++i];
-        else if (strcmp(argv[i], "--verify-goldens") == 0 && i + 1 < argc) verify_gold_dir = argv[++i];
-        else if (strcmp(argv[i], "--verify-mtp") == 0 && i + 1 < argc) verify_mtp_dir = argv[++i];
-        else if (strcmp(argv[i], "--verify-batch") == 0 && i + 1 < argc) verify_batch_dir = argv[++i];
-        else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
-        else if (strcmp(argv[i], "--prompt-file") == 0 && i + 1 < argc) prompt_file = argv[++i];
-        else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) n_gen = (uint32_t)atoi(argv[++i]);
-        else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
-        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = (uint64_t)strtoull(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--profile") == 0) profile = true;
-        else { usage(argv[0]); return 2; }
+        const char *arg = argv[i];
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) { usage(argv[0]); return 0; }
+        else if (strcmp(arg, "--model") == 0) { REQUIRE_VAL(arg); cfg.model_path = argv[++i]; }
+        else if (strcmp(arg, "--mirror") == 0) { REQUIRE_VAL(arg); cfg.mirror_path = argv[++i]; }
+        else if (strcmp(arg, "--mtp") == 0) { REQUIRE_VAL(arg); cfg.mtp_path = argv[++i]; }
+        else if (strcmp(arg, "--mtp-k") == 0) { REQUIRE_VAL(arg); mtp_k = (uint32_t)atoi(argv[++i]); }
+        else if (strcmp(arg, "--mtp-p-min") == 0) { REQUIRE_VAL(arg); mtp_p_min = (float)atof(argv[++i]); }
+        else if (strcmp(arg, "--n-slots") == 0) { REQUIRE_VAL(arg); cfg.n_slots = (uint32_t)atoi(argv[++i]); }
+        else if (strcmp(arg, "--desk-mib") == 0) { REQUIRE_VAL(arg); cfg.desk_mib = (uint32_t)atoi(argv[++i]); }
+        else if (strcmp(arg, "--max-seq") == 0) { REQUIRE_VAL(arg); cfg.max_seq_len = (uint32_t)atoi(argv[++i]); }
+        else if (strcmp(arg, "--max-batch") == 0) { REQUIRE_VAL(arg); cfg.max_batch_tokens = (uint32_t)atoi(argv[++i]); }
+        else if (strcmp(arg, "--verify-tokenizer") == 0) { REQUIRE_VAL(arg); verify_tok_dir = argv[++i]; }
+        else if (strcmp(arg, "--verify-goldens") == 0) { REQUIRE_VAL(arg); verify_gold_dir = argv[++i]; }
+        else if (strcmp(arg, "--verify-mtp") == 0) { REQUIRE_VAL(arg); verify_mtp_dir = argv[++i]; }
+        else if (strcmp(arg, "--verify-batch") == 0) { REQUIRE_VAL(arg); verify_batch_dir = argv[++i]; }
+        else if (strcmp(arg, "--prompt") == 0) { REQUIRE_VAL(arg); prompt = argv[++i]; }
+        else if (strcmp(arg, "--prompt-file") == 0) { REQUIRE_VAL(arg); prompt_file = argv[++i]; }
+        else if (strcmp(arg, "-n") == 0) { REQUIRE_VAL(arg); n_gen = (uint32_t)atoi(argv[++i]); }
+        else if (strcmp(arg, "--temp") == 0) { REQUIRE_VAL(arg); temp = (float)atof(argv[++i]); }
+        else if (strcmp(arg, "--seed") == 0) { REQUIRE_VAL(arg); seed = (uint64_t)strtoull(argv[++i], NULL, 10); }
+        else if (strcmp(arg, "--profile") == 0) profile = true;
+        else { fprintf(stderr, "chonky-cli: unknown arg '%s'\n", arg); usage(argv[0]); return 2; }
     }
+#undef REQUIRE_VAL
     (void)mtp_k; (void)mtp_p_min;
 
     if (!cfg.model_path) {

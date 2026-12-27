@@ -424,6 +424,8 @@ typedef struct srv_conn {
     bool            chunked;
     size_t          chunk_pos;
     size_t          chunk_remaining;
+    size_t          chunk_raw_bytes;
+    size_t          chunk_trailer_bytes;
     int             chunk_state; /* 0=size, 1=data, 2=data-CR, 3=data-LF, 4=trailers */
     sbuf_t          decoded_body;
 
@@ -476,6 +478,7 @@ typedef struct chonk_server {
     char               host[64];
     int                port;
     char               model_id[128];
+    char               cors_origin[256]; /* empty => CORS headers omitted */
     size_t             max_body_bytes;
     bool               mock_engine;
     uint32_t           mock_delay_ms;
@@ -561,14 +564,29 @@ static void conn_finish_read_in_flight(chonk_server_t *srv, int idx) {
     pthread_mutex_unlock(&srv->io_mu);
 }
 
-static const char kSseHeaders[] =
-    "HTTP/1.1 200 OK\r\n"
-    "Content-Type: text/event-stream\r\n"
-    "Cache-Control: no-cache\r\n"
-    "Connection: close\r\n"
-    "X-Accel-Buffering: no\r\n"
-    "Access-Control-Allow-Origin: *\r\n"
-    "\r\n";
+static size_t format_sse_headers(const chonk_server_t *srv, char *buf, size_t cap) {
+    int n;
+    if (srv->cors_origin[0] != '\0') {
+        n = snprintf(buf, cap,
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: text/event-stream\r\n"
+                     "Cache-Control: no-cache\r\n"
+                     "Connection: close\r\n"
+                     "X-Accel-Buffering: no\r\n"
+                     "Access-Control-Allow-Origin: %s\r\n"
+                     "\r\n",
+                     srv->cors_origin);
+    } else {
+        n = snprintf(buf, cap,
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: text/event-stream\r\n"
+                     "Cache-Control: no-cache\r\n"
+                     "Connection: close\r\n"
+                     "X-Accel-Buffering: no\r\n"
+                     "\r\n");
+    }
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0u;
+}
 
 /* io_mu must already be held. Returns a request ID to cancel after unlocking. */
 static uint64_t conn_enqueue_locked(chonk_server_t *srv, int idx, uint64_t gen,
@@ -587,12 +605,15 @@ static uint64_t conn_enqueue_locked(chonk_server_t *srv, int idx, uint64_t gen,
     return 0u;
 }
 
-static bool conn_flush_sse_headers_locked(srv_conn_t *c, size_t extra_len,
-                                          uint64_t *out_cancel_id) {
+static bool conn_flush_sse_headers_locked(const chonk_server_t *srv, srv_conn_t *c,
+                                          size_t extra_len, uint64_t *out_cancel_id) {
     if (!c->sse_headers_pending) return true;
+    char hdr[512];
+    size_t hlen = format_sse_headers(srv, hdr, sizeof(hdr));
     size_t pending = c->outbuf.len - c->out_sent;
-    if (pending + sizeof(kSseHeaders) - 1u + extra_len <= SRV_MAX_OUTBUF_BYTES &&
-        sbuf_append(&c->outbuf, kSseHeaders, sizeof(kSseHeaders) - 1u)) {
+    if (hlen > 0u &&
+        pending + hlen + extra_len <= SRV_MAX_OUTBUF_BYTES &&
+        sbuf_append(&c->outbuf, hdr, hlen)) {
         c->sse_headers_pending = false;
         c->is_sse = true;
         c->last_write_sec = monotonic_sec();
@@ -611,7 +632,7 @@ static bool conn_enqueue_from_engine(chonk_server_t *srv, int idx, uint64_t gen,
     srv_conn_t *c = &srv->conns[idx];
     if (c->active && c->gen == gen) {
         accepted = true;
-        if (conn_flush_sse_headers_locked(c, len, &cancel_id) && !c->close_after_write) {
+        if (conn_flush_sse_headers_locked(srv, c, len, &cancel_id) && !c->close_after_write) {
             uint64_t locked_cancel = conn_enqueue_locked(srv, idx, gen, data, len, close_after);
             if (locked_cancel != 0u) cancel_id = locked_cancel;
         }
@@ -626,15 +647,27 @@ static bool conn_enqueue_from_engine(chonk_server_t *srv, int idx, uint64_t gen,
 static void send_http_json_gen(chonk_server_t *srv, int idx, uint64_t gen,
                                int status, const char *reason, const char *json_body) {
     size_t blen = strlen(json_body);
-    char hdr[512];
-    int hlen = snprintf(hdr, sizeof(hdr),
+    char hdr[768];
+    int hlen;
+    if (srv->cors_origin[0] != '\0') {
+        hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 %d %s\r\n"
                         "Content-Type: application/json\r\n"
                         "Content-Length: %zu\r\n"
                         "Connection: close\r\n"
-                        "Access-Control-Allow-Origin: *\r\n"
+                        "Access-Control-Allow-Origin: %s\r\n"
+                        "\r\n",
+                        status, reason, blen, srv->cors_origin);
+    } else {
+        hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 %d %s\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Connection: close\r\n"
                         "\r\n",
                         status, reason, blen);
+    }
+    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) return;
     uint64_t cancel_id = 0u;
     pthread_mutex_lock(&srv->io_mu);
     uint64_t first_cancel = conn_enqueue_locked(srv, idx, gen, hdr, (size_t)hlen, false);
@@ -654,18 +687,31 @@ static void send_http_json(chonk_server_t *srv, int idx, int status,
 }
 
 static void send_http_options(chonk_server_t *srv, int idx) {
-    static const char hdr[] =
-        "HTTP/1.1 204 No Content\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Lane, x-api-key, anthropic-version, anthropic-beta, x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout\r\n"
-        "Access-Control-Max-Age: 86400\r\n"
-        "Content-Length: 0\r\n"
-        "Connection: close\r\n"
-        "\r\n";
+    char hdr[1024];
+    int hlen;
+    if (srv->cors_origin[0] != '\0') {
+        hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 204 No Content\r\n"
+                        "Access-Control-Allow-Origin: %s\r\n"
+                        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Lane, x-api-key, anthropic-version, anthropic-beta, x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, x-stainless-timeout\r\n"
+                        "Access-Control-Max-Age: 86400\r\n"
+                        "Content-Length: 0\r\n"
+                        "Connection: close\r\n"
+                        "\r\n",
+                        srv->cors_origin);
+    } else {
+        hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 204 No Content\r\n"
+                        "Allow: GET, POST, OPTIONS\r\n"
+                        "Content-Length: 0\r\n"
+                        "Connection: close\r\n"
+                        "\r\n");
+    }
+    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr)) return;
     pthread_mutex_lock(&srv->io_mu);
     uint64_t gen = srv->conns[idx].gen;
-    uint64_t cancel_id = conn_enqueue_locked(srv, idx, gen, hdr, sizeof(hdr) - 1u, true);
+    uint64_t cancel_id = conn_enqueue_locked(srv, idx, gen, hdr, (size_t)hlen, true);
     pthread_mutex_unlock(&srv->io_mu);
     if (cancel_id != 0u) chonk_sched_cancel(srv->sched, cancel_id);
     srv_wake_io(srv);
@@ -2662,12 +2708,13 @@ static int srv_parse_generation_params(json_object *req_obj, api_kind_t api, boo
     json_object *o = NULL, *max_completion = NULL, *max_tokens_obj = NULL;
     bool has_max_completion = json_object_object_get_ex(req_obj, "max_completion_tokens", &max_completion);
     bool has_max_tokens = json_object_object_get_ex(req_obj, "max_tokens", &max_tokens_obj);
+    const uint32_t hard_max_tokens = 409600u;
     if (has_max_completion && max_completion && !json_object_is_type(max_completion, json_type_null)) {
         int64_t value = json_object_get_int64(max_completion);
-        if (value > 0) max_tokens = value > UINT32_MAX ? UINT32_MAX : (uint32_t)value;
+        if (value > 0) max_tokens = value > (int64_t)hard_max_tokens ? hard_max_tokens : (uint32_t)value;
     } else if (has_max_tokens) {
         int64_t value = json_object_get_int64(max_tokens_obj);
-        if (value > 0) max_tokens = value > UINT32_MAX ? UINT32_MAX : (uint32_t)value;
+        if (value > 0) max_tokens = value > (int64_t)hard_max_tokens ? hard_max_tokens : (uint32_t)value;
     }
 
     chonk_sampler_params_t sp = chonk_sampler_params_default();
@@ -3659,15 +3706,30 @@ static int srv_decode_chunked(srv_conn_t *c, size_t max_body_bytes) {
             const char *start = buf + c->chunk_pos;
             const char *eol = (const char *)memchr(start, '\n', c->inbuf.len - c->chunk_pos);
             if (!eol) {
-                if (c->inbuf.len - c->chunk_pos > SRV_MAX_HEADER_BYTES) return -1;
+                if (c->chunk_trailer_bytes + (c->inbuf.len - c->chunk_pos) > SRV_MAX_HEADER_BYTES) {
+                    return -2;
+                }
                 return 0;
             }
             if (eol == start || eol[-1] != '\r') return -1;
             size_t line_len = (size_t)(eol - start - 1);
+            c->chunk_trailer_bytes += line_len + 2u;
+            if (c->chunk_trailer_bytes > SRV_MAX_HEADER_BYTES) return -2;
             c->chunk_pos += line_len + 2u;
             if (line_len == 0) return 1;
         }
     }
+}
+
+static void srv_compact_chunked_inbuf(srv_conn_t *c) {
+    if (!c->chunked || c->chunk_pos <= c->header_end) return;
+    size_t remain = c->inbuf.len - c->chunk_pos;
+    if (remain > 0u) {
+        memmove(c->inbuf.data + c->header_end, c->inbuf.data + c->chunk_pos, remain);
+    }
+    c->inbuf.len = c->header_end + remain;
+    c->inbuf.data[c->inbuf.len] = '\0';
+    c->chunk_pos = c->header_end;
 }
 
 static void conn_try_read(chonk_server_t *srv, int idx) {
@@ -3717,13 +3779,27 @@ static void conn_try_read(chonk_server_t *srv, int idx) {
                                         te, sizeof(te)) && header_value_has_token_ci(te, "chunked")) {
                         c->chunked = true;
                         c->chunk_pos = c->header_end;
+                        c->chunk_raw_bytes = c->inbuf.len - c->header_end;
+                        c->chunk_trailer_bytes = 0u;
                         c->chunk_state = 0;
                     }
                 }
+            } else if (c->chunked) {
+                c->chunk_raw_bytes += (size_t)r;
             }
             if (c->headers_parsed) {
                 if (c->chunked) {
+                    size_t max_raw = srv->max_body_bytes + 2u * SRV_MAX_HEADER_BYTES;
+                    if (c->chunk_raw_bytes > max_raw) {
+                        send_http_error(srv, idx, 413, "Payload Too Large",
+                                        "invalid_request_error", "chunked request exceeds raw size limit");
+                        c->in_done = true;
+                        conn_finish_read_in_flight(srv, idx);
+                        conn_try_write(srv, idx);
+                        return;
+                    }
                     int chunk_rc = srv_decode_chunked(c, srv->max_body_bytes);
+                    srv_compact_chunked_inbuf(c);
                     if (chunk_rc == -2) {
                         send_http_error(srv, idx, 413, "Payload Too Large",
                                         "invalid_request_error", "decoded request body exceeds size limit");
@@ -4062,7 +4138,7 @@ static void usage(const char *prog) {
             "  --no-utility-lane     Disable dedicated 60K utility slot\n"
             "  --utility-lane <N>    Utility slot context tokens (default: 61440; 0 disables)\n"
             "  --no-mtp              Disable native MTP speculation\n"
-            "  --allow-remote-urls   Allow http(s):// image URLs (default: data:base64 only)\n"
+            "  --cors-origin <orig>  Enable CORS for <orig> (default: disabled; e.g. '*')\n"
             "  --max-body-mib <N>    Pre-parse HTTP body cap MiB (default: 32)\n"
             "  --mock-engine         Lightweight deterministic mock backend (Tier-1 tests)\n"
             "  --mock-delay-ms <N>   Per-step mock delay ms\n"
@@ -4092,16 +4168,24 @@ int main(int argc, char **argv) {
     uint32_t    utility_max_ctx = 61440u;
     bool        enable_utility = true;
     bool        enable_mtp = true;
-    bool        allow_remote_urls = false;
     bool        force = false;
+
+#define REQUIRE_VAL(flag_name)                                                     \
+    do {                                                                           \
+        if (i + 1 >= argc) {                                                       \
+            fprintf(stderr, "chonky-server: missing value for '%s'\n", flag_name); \
+            return 2;                                                              \
+        }                                                                          \
+    } while (0)
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
-        if (strcmp(arg, "--model") == 0 && i + 1 < argc) model_path = argv[++i];
-        else if (strcmp(arg, "--mtp") == 0 && i + 1 < argc) mtp_path = argv[++i];
-        else if (strcmp(arg, "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
-        else if (strcmp(arg, "--mirror") == 0 && i + 1 < argc) mirror_path = argv[++i];
-        else if (strcmp(arg, "--host") == 0 && i + 1 < argc) {
+        if (strcmp(arg, "--model") == 0) { REQUIRE_VAL(arg); model_path = argv[++i]; }
+        else if (strcmp(arg, "--mtp") == 0) { REQUIRE_VAL(arg); mtp_path = argv[++i]; }
+        else if (strcmp(arg, "--mmproj") == 0) { REQUIRE_VAL(arg); mmproj_path = argv[++i]; }
+        else if (strcmp(arg, "--mirror") == 0) { REQUIRE_VAL(arg); mirror_path = argv[++i]; }
+        else if (strcmp(arg, "--host") == 0) {
+            REQUIRE_VAL(arg);
             const char *host = argv[++i];
             if (strlen(host) >= sizeof(srv.host)) {
                 fprintf(stderr, "chonky-server: host is too long\n");
@@ -4109,7 +4193,8 @@ int main(int argc, char **argv) {
             }
             snprintf(srv.host, sizeof(srv.host), "%s", host);
         }
-        else if (strcmp(arg, "--port") == 0 && i + 1 < argc) {
+        else if (strcmp(arg, "--port") == 0) {
+            REQUIRE_VAL(arg);
             uint32_t value;
             if (!parse_u32_arg(argv[++i], 1, 65535, &value)) {
                 fprintf(stderr, "chonky-server: invalid --port value '%s' (expected 1..65535)\n", argv[i]);
@@ -4117,16 +4202,31 @@ int main(int argc, char **argv) {
             }
             srv.port = (int)value;
         }
-        else if (strcmp(arg, "--model-id") == 0 && i + 1 < argc) snprintf(srv.model_id, sizeof(srv.model_id), "%s", argv[++i]);
-        else if (strcmp(arg, "--shelf-dir") == 0 && i + 1 < argc) shelf_dir = argv[++i];
-        else if (strcmp(arg, "--shelf-gb") == 0 && i + 1 < argc) {
+        else if (strcmp(arg, "--model-id") == 0) {
+            REQUIRE_VAL(arg);
+            snprintf(srv.model_id, sizeof(srv.model_id), "%s", argv[++i]);
+        }
+        else if (strcmp(arg, "--cors-origin") == 0) {
+            REQUIRE_VAL(arg);
+            const char *orig = argv[++i];
+            if (strlen(orig) >= sizeof(srv.cors_origin) ||
+                strchr(orig, '\r') || strchr(orig, '\n')) {
+                fprintf(stderr, "chonky-server: invalid --cors-origin value\n");
+                return 2;
+            }
+            snprintf(srv.cors_origin, sizeof(srv.cors_origin), "%s", orig);
+        }
+        else if (strcmp(arg, "--shelf-dir") == 0) { REQUIRE_VAL(arg); shelf_dir = argv[++i]; }
+        else if (strcmp(arg, "--shelf-gb") == 0) {
+            REQUIRE_VAL(arg);
             if (!parse_u64_arg(argv[++i], 0, 1024, &shelf_gb)) {
                 fprintf(stderr, "chonky-server: invalid --shelf-gb value '%s' (expected 0..1024)\n", argv[i]);
                 return 2;
             }
         }
         else if (strcmp(arg, "--no-shelf") == 0) no_shelf = true;
-        else if (strcmp(arg, "--desk-mib") == 0 && i + 1 < argc) {
+        else if (strcmp(arg, "--desk-mib") == 0) {
+            REQUIRE_VAL(arg);
             uint64_t value;
             if (!parse_u64_arg(argv[++i], 0, 1048576, &value)) {
                 fprintf(stderr, "chonky-server: invalid --desk-mib value '%s' (expected 0..1048576)\n", argv[i]);
@@ -4156,8 +4256,8 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(arg, "--no-utility-lane") == 0) enable_utility = false;
         else if (strcmp(arg, "--no-mtp") == 0) enable_mtp = false;
-        else if (strcmp(arg, "--allow-remote-urls") == 0) allow_remote_urls = true;
-        else if (strcmp(arg, "--max-body-mib") == 0 && i + 1 < argc) {
+        else if (strcmp(arg, "--max-body-mib") == 0) {
+            REQUIRE_VAL(arg);
             uint32_t value;
             if (!parse_u32_arg(argv[++i], 1, 1024, &value)) {
                 fprintf(stderr, "chonky-server: invalid --max-body-mib value '%s' (expected 1..1024)\n", argv[i]);
@@ -4166,7 +4266,8 @@ int main(int argc, char **argv) {
             srv.max_body_bytes = (size_t)value * 1024u * 1024u;
         }
         else if (strcmp(arg, "--mock-engine") == 0) srv.mock_engine = true;
-        else if (strcmp(arg, "--mock-delay-ms") == 0 && i + 1 < argc) {
+        else if (strcmp(arg, "--mock-delay-ms") == 0) {
+            REQUIRE_VAL(arg);
             if (!parse_u32_arg(argv[++i], 0, 60000, &srv.mock_delay_ms)) {
                 fprintf(stderr, "chonky-server: invalid --mock-delay-ms value '%s' (expected 0..60000)\n", argv[i]);
                 return 2;
@@ -4176,10 +4277,22 @@ int main(int argc, char **argv) {
         else if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) { usage(argv[0]); return 0; }
         else { fprintf(stderr, "chonky-server: unknown arg '%s'\n", arg); usage(argv[0]); return 2; }
     }
+#undef REQUIRE_VAL
 
     if (!srv.mock_engine && !model_path) {
         fprintf(stderr, "chonky-server: --model is required (or pass --mock-engine)\n");
         return 2;
+    }
+    if (!srv.mock_engine) {
+        const char *paths[4] = { model_path, enable_mtp ? mtp_path : NULL, mmproj_path, mirror_path };
+        const char *flags[4] = { "--model", "--mtp", "--mmproj", "--mirror" };
+        for (int p = 0; p < 4; p++) {
+            if (paths[p] && access(paths[p], R_OK) != 0) {
+                fprintf(stderr, "chonky-server: cannot read %s '%s': %s\n",
+                        flags[p], paths[p], strerror(errno));
+                return 1;
+            }
+        }
     }
 
     /* Fail host/bind/listen errors before opening shelves or loading weights. */
@@ -4223,7 +4336,7 @@ int main(int argc, char **argv) {
     }
 
     /* Create lazy vision encoder (0 bytes GPU RAM until first image!) */
-    srv.vision = chonk_vision_create(mmproj_path, NULL, allow_remote_urls);
+    srv.vision = chonk_vision_create(mmproj_path, NULL, false);
 
     uint32_t n_slots = enable_utility ? 6u : 5u;
     chonk_sched_cfg_t scfg = {
@@ -4368,7 +4481,7 @@ int main(int argc, char **argv) {
                     bool ka = ka_pending || ka_sse;
                     if (ka) {
                         static const char kKA[] = ": keepalive\n\n";
-                        if (conn_flush_sse_headers_locked(cn, sizeof(kKA) - 1u, &cancel_id) &&
+                        if (conn_flush_sse_headers_locked(&srv, cn, sizeof(kKA) - 1u, &cancel_id) &&
                             !cn->close_after_write) {
                             uint64_t locked_cancel = conn_enqueue_locked(&srv, c, cn->gen, kKA, sizeof(kKA) - 1u, false);
                             if (locked_cancel != 0u) cancel_id = locked_cancel;

@@ -6,9 +6,8 @@
 // FP-contraction policy: ONE file-scope `#pragma clang fp contract(off)`
 // covers every kernel (same policy as chonk_smoke.metal); dot products use
 // explicit fma(). Reductions use DEDICATED threadgroup broadcast scalars —
-// a broadcast slot / partial array is never reused across barriers (see
-// references/determinism-and-races.md). All dispatches use TG (128, 1, 1),
-// i.e. exactly 4 simdgroups.
+// a broadcast slot / partial array is never reused across barriers. All
+// dispatches use TG (128, 1, 1), i.e. exactly 4 simdgroups.
 
 #include <metal_stdlib>
 #include <metal_tensor>

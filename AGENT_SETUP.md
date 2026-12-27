@@ -1,24 +1,26 @@
 # Agent Setup Guide — `chonk-girl`
 
-This file is designed to be read directly by an AI coding agent (or a human) to download the required **NemoChonk-Nano-95B-A7B-Preview** GGUF files, build **`chonk-girl`**, verify correctness, and start the production server on Apple Silicon (Metal 4 / macOS).
+This file is designed to be read directly by an AI coding agent (or a human) to download the required **NemoChonk-Nano-95B-A7B-Preview** GGUF files, build **`chonk-girl`**, verify correctness, and start the server on Apple Silicon (M5 / Metal 4 / macOS 26+).
 
-> **Target hardware:** Apple Silicon Mac with Metal 4 (tested on Mac mini M5 Pro, 64 GiB unified memory, external TB5/NVMe SSD). Automatically sizes its RAM expert desk to keep **≥ 16 GiB RAM free** and **0 MB swap**.
+> **Target hardware:** **Apple Silicon M5-family Mac only** (`Apple10` GPU) running **macOS 26.0+ (Tahoe / Metal 4)**. M1–M4 Macs and older macOS releases are rejected at deploy and startup time. Tested on Mac mini M5 Pro (64 GiB unified memory, external TB5/NVMe SSD); automatically sizes its RAM expert desk to keep **≥ 16 GiB RAM free** and **0 MB swap**.
 
 ---
 
 ## 1. Prerequisites
 
-Check that Xcode Command Line Tools, `pcre2`, `json-c`, and `hf` (or `huggingface-cli`) are installed:
+Check that Xcode Command Line Tools (full Xcode is **not** required), `pcre2`, `json-c`, `jq`, and `hf` (or `huggingface-cli`) are installed:
 
 ```bash
 xcode-select -p || xcode-select --install
-brew install pcre2 json-c
-pip3 install -U "huggingface_hub[cli]"   # or: uv tool install huggingface_hub
+brew install pcre2 json-c jq
+brew install huggingface-cli             # or: uv tool install huggingface_hub
 ```
 
-Verify Metal 4 support (requires macOS with Apple10 / Metal 4 GPU family):
+Verify macOS 26+ and Apple M5 / Metal 4 support:
 
 ```bash
+sw_vers -productVersion
+sysctl -n machdep.cpu.brand_string
 system_profiler SPDisplaysDataType | grep -iE "Chipset|Metal"
 ```
 
@@ -40,7 +42,7 @@ mkdir -p "$CHONK_MODEL_DIR" "$CHONK_SHELF_DIR"
 
 ## 3. Download the Model Files (~60.3 GiB total)
 
-Download the exact GGUF files from **`unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`** on Hugging Face:
+Download the exact GGUF files from **[`unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF`](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)** on Hugging Face:
 
 1. **Main model — UD-Q4_K_XL (2 shards, 53.38 GiB, native MXFP4 MoE experts):**
    - `UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` (49.52 GiB)
@@ -50,7 +52,7 @@ Download the exact GGUF files from **`unsloth/NemoChonk-Nano-95B-A7B-Preview-GGU
 3. **Pixtral 30-layer ViT vision encoder (optional, lazy-loaded = 0 MiB idle — 3.38 GiB):**
    - `mmproj-BF16.gguf`
 
-Run:
+Run (substitute `huggingface-cli download` if your install provides that command name instead of `hf`):
 
 ```bash
 hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF \
@@ -71,19 +73,21 @@ make all
 make test
 ```
 
-`make test` runs all 14 Tier-1 unit & contract suites (GGUF parser, Metal 4 runtime, 35+ GPU kernels, tokenizer, KV pool, expert desk, L2 shelf, scheduler, chat template renderer, JSON-Schema grammar FSM, vision preprocessor, and mock HTTP/SSE server) in ~2 seconds using < 256 MiB RAM.
+`make test` runs all **15** Tier-1 unit & contract suites (GGUF parser, Metal 4 runtime, 37 GPU kernels, tokenizer, KV pool, expert desk, L2 shelf, scheduler, chat template renderer, JSON-Schema grammar FSM, vision preprocessor, mock HTTP/SSE server, and swap-gate harness) in ~3 seconds using < 256 MiB RAM. Run `make clean` to wipe build outputs.
 
-Optional commit-pinned deployment snapshot (freezes binaries + `.metal` shaders + `MANIFEST` + atomic `deploy/live` symlink):
+Optional commit-pinned deployment snapshot (checks M5 + macOS 26+ compatibility, runs `make test`, freezes binaries + `.metal` shaders + SHA-256 `MANIFEST` + atomic `deploy/live` symlink):
 
 ```bash
 ./scripts/deploy_snapshot.sh
 ```
 
+Because `chonky-server` and `chonky-cli` resolve shaders relative to their own executable (`../shaders/`, `../../shaders/`, or `CHONK_SHADER_DIR`), `deploy/live/bin/chonky-server` can be launched from any working directory or `launchd` plist.
+
 ---
 
-## 5. Run the Server
+## 5. Run the Server (or Standalone CLI)
 
-Start `chonk-girl` on `127.0.0.1:8080` (must be run from a directory containing `shaders/`, e.g. repo root or `deploy/live`):
+Start `chonk-girl` on `127.0.0.1:8080`:
 
 ```bash
 ./build/bin/chonky-server \
@@ -97,19 +101,29 @@ Start `chonk-girl` on `127.0.0.1:8080` (must be run from a directory containing 
   --model-id chonk-girl
 ```
 
-### Key CLI Flags
+For a quick one-shot prompt without starting the HTTP server, use `chonky-cli`:
+
+```bash
+./build/bin/chonky-cli \
+  --model "$CHONK_MODEL_DIR/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf" \
+  --mtp "$CHONK_MODEL_DIR/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf" \
+  --prompt "Explain kqueue on macOS in three sentences." -n 128
+```
+
+### Key `chonky-server` CLI Flags
 
 | Flag | Default | Description |
 |---|---|---|
 | `--host` / `--port` | `127.0.0.1` / `8080` | Localhost-only bind by default |
 | `--model <gguf>` | *(required)* | Shard 1 of the GGUF model (sibling shards auto-discovered) |
-| `--mtp <gguf>` | off | Native MTP Layer 40 head (auto-active at `B=1`, auto-off at `B>=2`) |
+| `--mtp <gguf>` | off | Native MTP Layer 40 head (supports both solo `B=1` and batched multi-slot `B>=2`) |
 | `--mmproj <gguf>` | off | Pixtral ViT vision encoder (**0 MiB GPU RAM** until first image) |
-| `--mirror <gguf>` | off | Byte-identical shard 1 copy on a 2nd SSD for 2× striped expert streaming |
-| `--shelf-dir <dir>` | off | L2 external-SSD cold session cache (saves on RAM eviction & `SIGTERM`) |
+| `--mirror <gguf>` | off | Byte-identical shard 1 copy on a 2nd SSD for ~1.6× striped expert streaming |
+| `--shelf-dir <dir>` | off | L2 external-SSD cold session cache (saves on RAM eviction & `SIGTERM`, `0700`/`0600` perms) |
 | `--shelf-gb <N>` | `20` | Hard LRU quota (GiB) for L2 SSD session shelf |
-| `--desk-mib <N>` | auto (`28672` on 64 GiB) | Expert RAM desk budget (auto-sized to keep ≥ 16 GiB RAM free) |
+| `--desk-mib <N>` | auto (`32768` on 64 GiB) | Expert RAM desk budget (auto-sized to keep ≥ 16 GiB RAM free) |
 | `--no-utility-lane` | enabled | Disables the dedicated 6th slot (`60K` `X-Lane: utility`) |
+| `--cors-origin <orig>` | off | Opt-in `Access-Control-Allow-Origin` header for local browser UIs (disabled by default) |
 | `--model-id <name>` | `NemoChonk-Nano-95B-A7B-Preview` | Model ID advertised by `/v1/models` and responses |
 
 ---
@@ -142,15 +156,51 @@ curl -s http://127.0.0.1:8080/v1/messages \
   }' | jq .
 ```
 
+*(If `jq` is not installed, replace `| jq .` with `| python3 -m json.tool`.)*
+
 ---
 
 ## 7. Client Configuration Examples
 
-### OpenAI-compatible client (e.g. OpenCode)
-- **Base URL:** `http://127.0.0.1:8080/v1`
-- **Model ID:** `chonk-girl` (context: `409600`, output: `32000`, `reasoning_effort`: `low` / `high` / `max`)
-- **Utility lane (titles, triage, fast helpers):** send header `X-Lane: utility` (routes to the isolated 60K slot 5 without waiting behind long main-slot sessions).
+> **Auth & model-name note:** `chonky-server` is a personal localhost server — API key authentication is not currently supported (any placeholder `apiKey` / `ANTHROPIC_AUTH_TOKEN` is accepted, and incoming `model` names route to the loaded model). If accessing over a network from another device, serve behind **[Tailscale](https://tailscale.com/)** rather than exposing the port directly.
 
-### Anthropic-compatible client
-- **Base URL:** `http://127.0.0.1:8080` (endpoint `/v1/messages`)
-- Supports SSE streaming (`thinking_delta`, `text_delta`, `input_json_delta`), `thinking: {type: "enabled", budget_tokens: N}`, `tool_use`/`tool_result`, base64 vision images, and `cache_read_input_tokens` (L1 CoW RAM + L2 SSD shelf across restarts).
+### OpenCode (`opencode.json`)
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "chonk-girl": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Chonk Girl (Local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "local"
+      },
+      "models": {
+        "chonk-girl": {
+          "name": "Chonk Girl (NemoChonk 95B)",
+          "limit": { "context": 409600, "output": 32000 }
+        }
+      }
+    }
+  }
+}
+```
+
+- Supports `reasoning_effort`: `low` / `high` / `max`, incremental tool-call streaming, and `X-Lane: utility` for fast background tasks.
+
+### Claude Code / Anthropic-Compatible Clients
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
+export ANTHROPIC_AUTH_TOKEN="local"
+export ANTHROPIC_MODEL="chonk-girl"
+claude
+```
+
+- Supports SSE streaming (`thinking_delta`, `text_delta`, `input_json_delta`), `thinking: {type: "enabled", budget_tokens: N}`, `tool_use`/`tool_result`, `/v1/messages/count_tokens`, base64 vision images, and `cache_read_input_tokens` (L1 CoW RAM + L2 SSD shelf across restarts).
+
+### Running in the Background (`launchd`)
+
+Use `./scripts/deploy_snapshot.sh` so updates are atomic, then point a `~/Library/LaunchAgents/com.chonk.server.plist` `ProgramArguments` entry at `/path/to/repo/deploy/live/bin/chonky-server` with your `--model` / `--mtp` / `--mmproj` / `--shelf-dir` flags and `<key>KeepAlive</key><true/>`. On `SIGTERM`, `chonky-server` flushes active L1 sessions cleanly to `--shelf-dir`.

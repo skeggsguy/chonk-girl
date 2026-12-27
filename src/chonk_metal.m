@@ -5,9 +5,9 @@
  * error:] with languageVersion = (MTLLanguageVersion)(4u << 16); macOS caches
  * compiled results, so no xcrun metal / offline metallib step is ever used.
  *
- * ARC RULE (see references/metal-apple-silicon.md): free() on a calloc'd C
- * struct does NOT release its id<...> fields under -fobjc-arc. Every id field
- * is therefore nilled out inside an @autoreleasepool before free().
+ * ARC RULE: free() on a calloc'd C struct does NOT release its id<...> fields
+ * under -fobjc-arc. Every id field is therefore nilled out inside an
+ * @autoreleasepool before free().
  */
 
 #import <Foundation/Foundation.h>
@@ -15,9 +15,12 @@
 
 #include "chonk_metal.h"
 
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <unistd.h> /* getpagesize() */
+#include <unistd.h> /* getpagesize(), access() */
 
 /* Metal 4.0 language version encoding: major << 16. */
 static const MTLLanguageVersion kChonkMetal4 = (MTLLanguageVersion)(4u << 16);
@@ -94,12 +97,16 @@ chonk_metal_ctx *chonk_metal_init(void) {
         }
 
         /* Apple10 (1010) + Metal 4 (5002) family gate: fail cleanly on
-         * unsupported hardware before compiling any Metal 4 shader. */
+         * unsupported hardware or older macOS before compiling Metal 4 shaders. */
         if (![device supportsFamily:(MTLGPUFamily)1010] ||
             ![device supportsFamily:(MTLGPUFamily)5002]) {
+            NSOperatingSystemVersion os =
+                [[NSProcessInfo processInfo] operatingSystemVersion];
             fprintf(stderr,
-                    "chonk: device '%s' lacks Apple10/Metal 4 support\n",
-                    device.name.UTF8String ?: "unknown");
+                    "chonk: unsupported hardware/OS — detected GPU '%s' on macOS %ld.%ld.%ld.\n"
+                    "chonk: requires an Apple Silicon M5-family Mac (Apple10 GPU) running macOS 26.0+ (Metal 4).\n",
+                    device.name.UTF8String ?: "unknown",
+                    (long)os.majorVersion, (long)os.minorVersion, (long)os.patchVersion);
             return NULL;
         }
 
@@ -313,10 +320,76 @@ uint32_t chonk_metal_residency_count(const chonk_metal_ctx *ctx) {
 /* Libraries & kernels (runtime Metal 4 compilation)                   */
 /* ------------------------------------------------------------------ */
 
+static bool resolve_shader_path(const char *path, char *out, size_t out_cap) {
+    if (!path || !path[0] || !out || out_cap == 0) return false;
+    /* Absolute paths are used as-is. */
+    if (path[0] == '/') {
+        if (snprintf(out, out_cap, "%s", path) >= (int)out_cap) return false;
+        return access(out, R_OK) == 0;
+    }
+
+    const char *base = strrchr(path, '/');
+    base = base ? (base + 1) : path;
+
+    char candidates[6][PATH_MAX];
+    size_t n_cand = 0;
+
+    /* 1. Explicit CHONK_SHADER_DIR override. */
+    const char *shader_dir = getenv("CHONK_SHADER_DIR");
+    if (shader_dir && shader_dir[0] &&
+        snprintf(candidates[n_cand], sizeof(candidates[n_cand]),
+                 "%s/%s", shader_dir, base) < (int)sizeof(candidates[n_cand])) {
+        n_cand++;
+    }
+
+    /* 2-4. Executable-relative paths (deployed snapshot ../shaders, build/bin ../../shaders, ./shaders). */
+    char exe_path[PATH_MAX];
+    uint32_t exe_sz = (uint32_t)sizeof(exe_path);
+    if (_NSGetExecutablePath(exe_path, &exe_sz) == 0) {
+        char *resolved = realpath(exe_path, NULL);
+        const char *exe = resolved ? resolved : exe_path;
+        const char *slash = strrchr(exe, '/');
+        char exe_dir[PATH_MAX];
+        if (slash) {
+            size_t dir_len = (size_t)(slash - exe);
+            if (dir_len == 0) dir_len = 1;
+            if (dir_len < sizeof(exe_dir)) {
+                memcpy(exe_dir, exe, dir_len);
+                exe_dir[dir_len] = '\0';
+                const char *rels[3] = { "%s/../shaders/%s", "%s/../../shaders/%s", "%s/shaders/%s" };
+                for (int r = 0; r < 3 && n_cand < 6; r++) {
+                    if (snprintf(candidates[n_cand], sizeof(candidates[n_cand]),
+                                 rels[r], exe_dir, base) < (int)sizeof(candidates[n_cand])) {
+                        n_cand++;
+                    }
+                }
+            }
+        }
+        free(resolved);
+    }
+
+    /* 5. CWD-relative fallback (never overrides installed snapshot shaders). */
+    if (n_cand < 6 &&
+        snprintf(candidates[n_cand], sizeof(candidates[n_cand]),
+                 "%s", path) < (int)sizeof(candidates[n_cand])) {
+        n_cand++;
+    }
+
+    for (size_t i = 0; i < n_cand; i++) {
+        if (access(candidates[i], R_OK) == 0) {
+            if (snprintf(out, out_cap, "%s", candidates[i]) < (int)out_cap) return true;
+        }
+    }
+    return false;
+}
+
 chonk_metal_lib *chonk_metal_lib_open(chonk_metal_ctx *ctx, const char *path) {
     if (!ctx || !path) return NULL;
     @autoreleasepool {
-        NSString *full = [NSString stringWithUTF8String:path];
+        char resolved_path[PATH_MAX];
+        const char *use_path = resolve_shader_path(path, resolved_path, sizeof(resolved_path))
+                             ? resolved_path : path;
+        NSString *full = [NSString stringWithUTF8String:use_path];
         if (!full) return NULL;
 
         NSError *read_err = nil;
@@ -324,7 +397,7 @@ chonk_metal_lib *chonk_metal_lib_open(chonk_metal_ctx *ctx, const char *path) {
                                                      encoding:NSUTF8StringEncoding
                                                         error:&read_err];
         if (!source) {
-            fprintf(stderr, "chonk: failed to read shader %s: %s\n", path,
+            fprintf(stderr, "chonk: failed to read shader %s: %s\n", use_path,
                     read_err.localizedDescription.UTF8String ?: "?");
             return NULL;
         }
