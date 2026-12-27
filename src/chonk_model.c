@@ -1259,7 +1259,7 @@ chonk_model_t *chonk_model_load(const chonk_model_cfg_t *cfg) {
                                      : ((uint64_t)4u * 1024u * 1024u * 1024u);
         uint64_t req_desk = cfg->desk_mib
                                 ? ((uint64_t)cfg->desk_mib * 1024u * 1024u)
-                                : ((uint64_t)32u * 1024u * 1024u * 1024u);
+                                : ((uint64_t)30u * 1024u * 1024u * 1024u);
         if (req_desk > max_safe_desk) req_desk = max_safe_desk;
         /* Cap at total routed expert footprint (44.6 GiB) so we never over-allocate. */
         uint64_t all_exps_bytes = (uint64_t)m->n_moe_layers * m->hp.n_expert * m->slot_stride;
@@ -1295,6 +1295,19 @@ chonk_model_t *chonk_model_load(const chonk_model_cfg_t *cfg) {
             fprintf(stderr, "chonk_model_load: chonk_desk_init failed\n");
             goto fail;
         }
+        /* Gentle cold-start first-fault pacing so initial desk fill doesn't
+         * spike macOS VM into swap (default 768 MiB/s; override via
+         * CHONK_DESK_COLD_MBPS=0..N). Zero overhead once slots are faulted. */
+        uint32_t cold_mbps = 768u;
+        const char *env_cold = getenv("CHONK_DESK_COLD_MBPS");
+        if (env_cold && env_cold[0] != '\0') {
+            char *ep = NULL;
+            unsigned long v = strtoul(env_cold, &ep, 10);
+            if (ep && *ep == '\0' && v <= 65536ul) {
+                cold_mbps = (uint32_t)v;
+            }
+        }
+        chonk_desk_set_cold_fault_mbps(m->desk, cold_mbps);
         /* R3-11: Persistent unified-memory GPU desk offset table + indirect dispatch buffer. */
         size_t goff_sz = CHONK_ALIGN_UP((size_t)m->hp.block_count * m->hp.n_expert * sizeof(uint64_t), 4096u);
         size_t ind_sz  = CHONK_ALIGN_UP((size_t)CHONK_IND_MAX_DISPATCHES * 3u * sizeof(uint32_t), 4096u);

@@ -126,6 +126,12 @@ int chonk_desk_set_active_slots(chonk_desk_t *desk, uint32_t new_active);
  * when at least one active decoding session is interleaved with prefill). */
 void chonk_desk_set_decode_protect(chonk_desk_t *desk, int enable);
 
+/* Pace first-time physical page faults on cold EMPTY slots to `mbps` MiB/s
+ * (0 = disabled, default). Once a slot has been faulted into RAM (until
+ * released via MADV_FREE on active-slot shrink), subsequent reloads run at
+ * full NVMe speed with zero throttling. */
+void chonk_desk_set_cold_fault_mbps(chonk_desk_t *desk, uint32_t mbps);
+
 /*
  * Desk-first split for one layer's router output. Under the desk mutex, for
  * each unique expert: READY -> pin + MRU + hit; LOADING -> pin + MRU + miss;

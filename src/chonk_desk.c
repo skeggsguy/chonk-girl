@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
@@ -51,6 +52,7 @@ typedef struct chonk_slot {
     int32_t lru_prev;    /* index or CHONK_DESK_LRU_NONE                   */
     int32_t lru_next;
     uint64_t last_decode_gen; /* decode generation when last used by decode */
+    uint8_t  faulted;    /* 1 once physical RAM pages have been faulted    */
 } chonk_slot_t;
 
 typedef struct chonk_job {
@@ -119,6 +121,10 @@ struct chonk_desk {
     pthread_t  *threads;
     _Atomic int quit;
     int         mtx_ready; /* mutex/conds initialized (for safe destroy) */
+
+    /* cold-start first-fault pacing (0 = disabled; protected by mtx) */
+    uint64_t cold_pace_bps;
+    uint64_t cold_pace_next_ns;
 };
 
 /* ------------------------------------------------------------------ */
@@ -270,6 +276,37 @@ static int pread_full(int fd, void *buf, size_t n, uint64_t off) {
     return 0;
 }
 
+/* Monotonic clock in nanoseconds for cold-fault pacing. */
+static uint64_t desk_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+/* Sleep up to `ns` nanoseconds in short slices so shutdown stays instant. */
+static void desk_sleep_ns(chonk_desk_t *desk, uint64_t ns) {
+    const uint64_t deadline = desk_now_ns() + ns;
+    for (;;) {
+        if (atomic_load_explicit(&desk->quit, memory_order_relaxed) != 0) {
+            break;
+        }
+        uint64_t now = desk_now_ns();
+        if (now >= deadline) {
+            break;
+        }
+        uint64_t rem = deadline - now;
+        if (rem > UINT64_C(20000000)) {
+            rem = UINT64_C(20000000); /* 20 ms max slice */
+        }
+        struct timespec req;
+        req.tv_sec = (time_t)(rem / UINT64_C(1000000000));
+        req.tv_nsec = (long)(rem % UINT64_C(1000000000));
+        (void)nanosleep(&req, NULL);
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* worker pool                                                         */
 
@@ -282,6 +319,7 @@ static void desk_run_job(chonk_desk_t *desk, chonk_job_t *job) {
     int dn_fds[2] = { -1, -1 };
     uint32_t n_drives;
     float bw_a, bw_b;
+    uint64_t cold_sleep_ns = 0;
 
     /* Snapshot everything the mutex protects before doing I/O. */
     pthread_mutex_lock(&desk->mtx);
@@ -297,7 +335,29 @@ static void desk_run_job(chonk_desk_t *desk, chonk_job_t *job) {
     n_drives = desk->n_drives;
     bw_a = desk->drive_bw[0];
     bw_b = desk->drive_bw[1];
+    if (desk->cold_pace_bps > 0 && !desk->slots[slot_idx].faulted) {
+        desk->slots[slot_idx].faulted = 1;
+        uint64_t now_ns = desk_now_ns();
+        uint64_t step_ns = (uint64_t)(((__uint128_t)desk->slot_stride_bytes *
+                                       UINT64_C(1000000000)) /
+                                      desk->cold_pace_bps);
+        if (step_ns == 0) {
+            step_ns = 1;
+        }
+        if (desk->cold_pace_next_ns < now_ns) {
+            desk->cold_pace_next_ns = now_ns;
+        }
+        uint64_t target_ns = desk->cold_pace_next_ns;
+        desk->cold_pace_next_ns = target_ns + step_ns;
+        if (target_ns > now_ns) {
+            cold_sleep_ns = target_ns - now_ns;
+        }
+    }
     pthread_mutex_unlock(&desk->mtx);
+
+    if (cold_sleep_ns > 0) {
+        desk_sleep_ns(desk, cold_sleep_ns);
+    }
 
     const uint32_t emode = job->extent_mode;
     int rc = 0;
@@ -671,6 +731,9 @@ int chonk_desk_set_active_slots(chonk_desk_t *desk, uint32_t new_active) {
 #endif
                         if (advice != 0) {
                             (void)madvise((void *)aligned_start, aligned_end - aligned_start, advice);
+                            for (uint32_t fi = first_clean_tail; fi < old_active; fi++) {
+                                desk->slots[fi].faulted = 0;
+                            }
                         }
                     }
                 }
@@ -686,6 +749,14 @@ void chonk_desk_set_decode_protect(chonk_desk_t *desk, int enable) {
     if (desk == NULL) return;
     pthread_mutex_lock(&desk->mtx);
     desk->decode_protect = enable ? 1 : 0;
+    pthread_mutex_unlock(&desk->mtx);
+}
+
+void chonk_desk_set_cold_fault_mbps(chonk_desk_t *desk, uint32_t mbps) {
+    if (desk == NULL) return;
+    pthread_mutex_lock(&desk->mtx);
+    desk->cold_pace_bps = (uint64_t)mbps * UINT64_C(1024) * UINT64_C(1024);
+    desk->cold_pace_next_ns = 0;
     pthread_mutex_unlock(&desk->mtx);
 }
 

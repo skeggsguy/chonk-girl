@@ -186,7 +186,7 @@ static void mock_slot_reset(void *ctx, uint32_t sl) {
     m->slot_mode[sl] = 0;
 }
 
-static void mock_fill_logits(mock_engine_t *m, uint32_t sl, float *out) {
+static int32_t mock_seq_tok(int mode, uint32_t st) {
     /* Scripted deterministic token sequences:
      *   mode 0 (default): [THINK] "Let " "me " "think" "." [/THINK] "Hello" " world" "!" </s>
      *   mode 1 (tool):    [THINK] "Let " "think" [/THINK] [TOOL_CALLS] "read_file" [ARGS] "{\"path\":" "\"main.c\"" "}" </s>
@@ -198,15 +198,21 @@ static void mock_fill_logits(mock_engine_t *m, uint32_t sl, float *out) {
     static const int32_t seq4[] = { 5, 16, 6, 17, 17, 17, 17, 17, 17, 17 };
     const int32_t *seq = seq0;
     uint32_t slen = (uint32_t)(sizeof(seq0) / sizeof(seq0[0]));
-    if (m->slot_mode[sl] == 1) { seq = seq1; slen = (uint32_t)(sizeof(seq1) / sizeof(seq1[0])); }
-    else if (m->slot_mode[sl] == 2) { seq = seq2; slen = (uint32_t)(sizeof(seq2) / sizeof(seq2[0])); }
-    else if (m->slot_mode[sl] == 4) { seq = seq4; slen = (uint32_t)(sizeof(seq4) / sizeof(seq4[0])); }
+    if (mode == 1) { seq = seq1; slen = (uint32_t)(sizeof(seq1) / sizeof(seq1[0])); }
+    else if (mode == 2) { seq = seq2; slen = (uint32_t)(sizeof(seq2) / sizeof(seq2[0])); }
+    else if (mode == 4) { seq = seq4; slen = (uint32_t)(sizeof(seq4) / sizeof(seq4[0])); }
+    if (mode == 3) return 8; /* emit a parser-visible token before decode failure */
+    return (st < slen) ? seq[st] : MOCK_EOS;
+}
 
-    uint32_t st = m->slot_step[sl]++;
-    int32_t want = (st < slen) ? seq[st] : MOCK_EOS;
-    if (m->slot_mode[sl] == 3) want = 8; /* emit a parser-visible token before decode failure */
+static void mock_fill_logits_for(int32_t want, float *out) {
     for (uint32_t v = 0; v < MOCK_VOCAB; v++) out[v] = -5.0f;
     out[want] = 20.0f;
+}
+
+static void mock_fill_logits(mock_engine_t *m, uint32_t sl, float *out) {
+    uint32_t st = m->slot_step[sl]++;
+    mock_fill_logits_for(mock_seq_tok(m->slot_mode[sl], st), out);
 }
 
 static int mock_ensure_pages(mock_engine_t *m, uint32_t sl, uint32_t end_pos) {
@@ -272,6 +278,52 @@ static int mock_decode_batch(void *ctx, const uint32_t *slot_ids,
         if (mock_ensure_pages(m, sl, m->slot_pos[sl]) != 0) return -1;
         mock_fill_logits(m, sl, out_logits + (size_t)b * MOCK_VOCAB);
     }
+    return 0;
+}
+
+static int mock_mtp_prefill(void *ctx, uint32_t sl, const int32_t *tokens,
+                            uint32_t n_tokens, float *out_logits) {
+    return mock_slot_prefill(ctx, sl, tokens, n_tokens, out_logits != NULL, out_logits);
+}
+
+static int mock_mtp_draft(void *ctx, uint32_t sl, int32_t id_last, uint32_t K,
+                          float temp, float p_min, uint64_t *rng_state,
+                          int32_t *out_ids, float *out_probs_flat) {
+    (void)id_last; (void)temp; (void)p_min; (void)rng_state; (void)out_probs_flat;
+    mock_engine_t *m = (mock_engine_t *)ctx;
+    uint32_t st = m->slot_step[sl];
+    for (uint32_t k = 0; k < K; k++) {
+        out_ids[k] = mock_seq_tok(m->slot_mode[sl], st + k);
+    }
+    return (int)K;
+}
+
+static int mock_mtp_verify(void *ctx, uint32_t sl, int32_t id_last,
+                           const int32_t *draft_ids, uint32_t n_draft,
+                           float *out_logits_all) {
+    (void)id_last; (void)draft_ids;
+    mock_engine_t *m = (mock_engine_t *)ctx;
+    uint32_t st = m->slot_step[sl];
+    for (uint32_t j = 0; j <= n_draft; j++) {
+        mock_fill_logits_for(mock_seq_tok(m->slot_mode[sl], st + j),
+                             out_logits_all + (size_t)j * MOCK_VOCAB);
+    }
+    return 0;
+}
+
+static int mock_mtp_commit(void *ctx, uint32_t sl, uint32_t n_acc,
+                           const int32_t *draft_ids) {
+    (void)draft_ids;
+    mock_engine_t *m = (mock_engine_t *)ctx;
+    m->slot_step[sl] += n_acc + 1u;
+    m->slot_pos[sl] += n_acc + 1u;
+    return mock_ensure_pages(m, sl, m->slot_pos[sl]);
+}
+
+static int mock_mtp_sync_after_batch(void *ctx, const uint32_t *slot_ids,
+                                     const int32_t *tokens, const uint8_t *sync_mask,
+                                     uint32_t B) {
+    (void)ctx; (void)slot_ids; (void)tokens; (void)sync_mask; (void)B;
     return 0;
 }
 
@@ -481,6 +533,7 @@ typedef struct chonk_server {
     char               cors_origin[256]; /* empty => CORS headers omitted */
     size_t             max_body_bytes;
     bool               mock_engine;
+    bool               mock_mtp;
     uint32_t           mock_delay_ms;
 
     int                kq;
@@ -2070,135 +2123,6 @@ static int srv_render_with_sentinels(chonk_server_t *srv, api_kind_t api,
     return -1;
 }
 
-static int extract_and_encode_images_legacy(chonk_server_t *srv, api_kind_t api,
-                                     json_object *req_obj,
-                                     encoded_img_t **out_imgs, uint32_t *out_n,
-                                     char *err_msg, size_t err_cap) __attribute__((unused));
-
-static int extract_and_encode_images_legacy(chonk_server_t *srv, api_kind_t api,
-                                     json_object *req_obj,
-                                     encoded_img_t **out_imgs, uint32_t *out_n,
-                                     char *err_msg, size_t err_cap) {
-    *out_imgs = NULL;
-    *out_n = 0;
-    json_object *msgs = NULL;
-    if (!json_object_object_get_ex(req_obj, "messages", &msgs) ||
-        !json_object_is_type(msgs, json_type_array)) {
-        return 0;
-    }
-
-    encoded_img_t *list = NULL;
-    uint32_t count = 0;
-    size_t n_msg = json_object_array_length(msgs);
-
-    for (size_t i = 0; i < n_msg; i++) {
-        json_object *m = json_object_array_get_idx(msgs, i);
-        json_object *content = NULL;
-        if (!json_object_object_get_ex(m, "content", &content) ||
-            !json_object_is_type(content, json_type_array)) {
-            continue;
-        }
-        size_t n_parts = json_object_array_length(content);
-        for (size_t j = 0; j < n_parts; j++) {
-            json_object *p = json_object_array_get_idx(content, j);
-            json_object *t_obj = NULL;
-            if (!json_object_object_get_ex(p, "type", &t_obj)) continue;
-            const char *ptype = json_object_get_string(t_obj);
-            if (!ptype) continue;
-
-            float *embds = NULL;
-            uint32_t ntok = 0, dim = 0;
-            uint64_t h1 = 0, h2 = 0;
-
-            if (api == API_OPENAI && strcmp(ptype, "image_url") == 0) {
-                json_object *iu = NULL, *u = NULL;
-                if (!json_object_object_get_ex(p, "image_url", &iu) ||
-                    !json_object_object_get_ex(iu, "url", &u)) {
-                    snprintf(err_msg, err_cap, "missing image_url.url");
-                    goto fail;
-                }
-                const char *uri = json_object_get_string(u);
-                if (!chonk_vision_uri_allowed(srv->vision, uri)) {
-                    snprintf(err_msg, err_cap, "image_url URI scheme rejected by policy");
-                    goto fail;
-                }
-                size_t ulen = strlen(uri);
-                srv_hash128(uri, ulen, &h1, &h2);
-                if (!srv_img_cache_lookup(srv, h1, h2, ulen, &embds, &ntok, &dim)) {
-                    if (srv->mock_engine) {
-                        ntok = 4; dim = 16;
-                        embds = (float *)calloc((size_t)ntok * dim, sizeof(float));
-                    } else {
-                        if (chonk_vision_encode_uri(srv->vision, uri, &embds, &ntok, &dim) != 0) {
-                            snprintf(err_msg, err_cap, "vision encoding failed (check --mmproj and image data)");
-                            goto fail;
-                        }
-                        srv->last_vision_use_ns = monotonic_ns();
-                    }
-                    srv_img_cache_store(srv, h1, h2, ulen, embds, ntok, dim);
-                }
-            } else if (api == API_ANTHROPIC && strcmp(ptype, "image") == 0) {
-                json_object *src = NULL, *st = NULL, *data = NULL;
-                if (!json_object_object_get_ex(p, "source", &src) ||
-                    !json_object_object_get_ex(src, "type", &st)) {
-                    snprintf(err_msg, err_cap, "missing image.source");
-                    goto fail;
-                }
-                if (strcmp(json_object_get_string(st), "base64") != 0 ||
-                    !json_object_object_get_ex(src, "data", &data)) {
-                    snprintf(err_msg, err_cap, "only base64 image source is permitted");
-                    goto fail;
-                }
-                const char *b64 = json_object_get_string(data);
-                size_t blen = strlen(b64);
-                srv_hash128(b64, blen, &h1, &h2);
-                if (!srv_img_cache_lookup(srv, h1, h2, blen, &embds, &ntok, &dim)) {
-                    uint8_t *raw = NULL;
-                    size_t raw_len = 0;
-                    if (chonk_vision_decode_base64(b64, blen, &raw, &raw_len) != 0) {
-                        snprintf(err_msg, err_cap, "invalid base64 image data");
-                        goto fail;
-                    }
-                    if (srv->mock_engine) {
-                        ntok = 4; dim = 16;
-                        embds = (float *)calloc((size_t)ntok * dim, sizeof(float));
-                    } else {
-                        int rc = chonk_vision_encode_bytes(srv->vision, raw, raw_len, &embds, &ntok, &dim);
-                        if (rc != 0) {
-                            free(raw);
-                            snprintf(err_msg, err_cap, "vision encoding failed (check --mmproj and image data)");
-                            goto fail;
-                        }
-                        srv->last_vision_use_ns = monotonic_ns();
-                    }
-                    free(raw);
-                    srv_img_cache_store(srv, h1, h2, blen, embds, ntok, dim);
-                }
-            } else {
-                continue;
-            }
-
-            encoded_img_t *nl = (encoded_img_t *)realloc(list, (size_t)(count + 1u) * sizeof(*nl));
-            if (!nl) { free(embds); snprintf(err_msg, err_cap, "oom"); goto fail; }
-            list = nl;
-            list[count].embds = embds;
-            list[count].n_tokens = ntok;
-            list[count].dim = dim;
-            list[count].hash1 = h1;
-            list[count].hash2 = h2;
-            count++;
-        }
-    }
-    *out_imgs = list;
-    *out_n = count;
-    return 0;
-
-fail:
-    for (uint32_t k = 0; k < count; k++) free(list[k].embds);
-    free(list);
-    return -1;
-}
-
 typedef struct {
     int32_t *ids;
     size_t   n;
@@ -2974,167 +2898,6 @@ oom_req:
     free(prompt_str);
     if (grammar) chonk_grammar_free(grammar);
     srv_image_inputs_free(images, n_images);
-    json_object_put(req_obj);
-    send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error",
-                   "out_of_memory", "out of memory");
-}
-
-static void handle_vision_inference(chonk_server_t *srv, int idx, api_kind_t api,
-                                    json_object *req_obj, srv_image_input_t *images,
-                                    uint32_t n_images, chonk_lane_t lane) __attribute__((unused));
-
-static void handle_vision_inference(chonk_server_t *srv, int idx, api_kind_t api,
-                                    json_object *req_obj, srv_image_input_t *images,
-                                    uint32_t n_images, chonk_lane_t lane) {
-    srv_pending_vision_t *job = (srv_pending_vision_t *)calloc(1, sizeof(*job));
-    if (!job) {
-        srv_image_inputs_free(images, n_images);
-        json_object_put(req_obj);
-        send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error",
-                       "out_of_memory", "out of memory");
-        return;
-    }
-    job->images = images;
-    job->n_images = n_images;
-    job->lane = lane;
-    job->lane_max = (lane == CHONK_LANE_UTILITY && srv->utility_max_ctx > 0u)
-                        ? srv->utility_max_ctx
-                        : (srv->main_max_ctx ? srv->main_max_ctx : 409600u);
-
-    char *prompt = NULL;
-    size_t prompt_len = 0;
-    bool thinking_enabled = false;
-    uint32_t thinking_budget = 0;
-    chonk_grammar_t *grammar = NULL;
-    chonk_chat_render_opts_t ro = {0};
-
-    if (api == API_OPENAI) {
-        json_object *msgs = NULL, *tools = NULL, *rf = NULL, *re = NULL;
-        if (!json_object_object_get_ex(req_obj, "messages", &msgs) ||
-            !json_object_is_type(msgs, json_type_array)) goto bad_req;
-        (void)json_object_object_get_ex(req_obj, "tools", &tools);
-        if (json_object_object_get_ex(req_obj, "reasoning_effort", &re) &&
-            json_object_is_type(re, json_type_string)) {
-            ro.reasoning_effort = json_object_get_string(re);
-        } else {
-            json_object *ctk = NULL, *ro_obj = NULL;
-            if (json_object_object_get_ex(req_obj, "chat_template_kwargs", &ctk) &&
-                json_object_is_type(ctk, json_type_object) &&
-                json_object_object_get_ex(ctk, "reasoning_effort", &re) &&
-                json_object_is_type(re, json_type_string)) {
-                ro.reasoning_effort = json_object_get_string(re);
-            } else if (json_object_object_get_ex(req_obj, "reasoning", &ro_obj) &&
-                       json_object_is_type(ro_obj, json_type_object) &&
-                       json_object_object_get_ex(ro_obj, "effort", &re) &&
-                       json_object_is_type(re, json_type_string)) {
-                ro.reasoning_effort = json_object_get_string(re);
-            }
-        }
-        if (json_object_object_get_ex(req_obj, "response_format", &rf) &&
-            json_object_is_type(rf, json_type_object)) {
-            json_object *rft = NULL;
-            if (json_object_object_get_ex(rf, "type", &rft) &&
-                json_object_is_type(rft, json_type_string)) {
-                const char *type = json_object_get_string(rft);
-                if (strcmp(type, "json_schema") == 0) {
-                    json_object *wrap = NULL, *schema = NULL;
-                    if (json_object_object_get_ex(rf, "json_schema", &wrap) &&
-                        json_object_object_get_ex(wrap, "schema", &schema)) {
-                        ro.json_schema = schema;
-                        grammar = chonk_grammar_compile(schema);
-                    }
-                } else if (strcmp(type, "json_object") == 0) {
-                    grammar = chonk_grammar_compile(NULL);
-                }
-            }
-        }
-    }
-
-    if (srv_render_with_sentinels(srv, api, req_obj, images, n_images, &ro,
-                                  &prompt, &prompt_len,
-                                  &thinking_enabled, &thinking_budget) != 0) {
-        goto bad_req;
-    }
-    job->prompt_str = prompt;
-    job->prompt_len = prompt_len;
-    prompt = NULL;
-
-    bool stream = false;
-    json_object *o = NULL;
-    if (json_object_object_get_ex(req_obj, "stream", &o)) stream = json_object_get_boolean(o);
-    char param_err[256] = {0};
-    if (srv_parse_generation_params(req_obj, api, srv->mock_engine, &job->max_tokens, &job->sampler,
-                                    param_err, sizeof(param_err)) != 0) {
-        if (grammar) chonk_grammar_free(grammar);
-        srv_pending_vision_free(job, true);
-        json_object_put(req_obj);
-        send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
-                       "invalid_request_error", param_err);
-        return;
-    }
-
-    job->rc = (srv_req_ctx_t *)calloc(1, sizeof(*job->rc));
-    if (!job->rc) goto oom_req;
-    srv_req_ctx_t *rc = job->rc;
-    rc->srv = srv;
-    rc->conn_idx = idx;
-    rc->api = api;
-    rc->lane = lane;
-    rc->slot_id = -1;
-    rc->submit_ns = monotonic_ns();
-    srv_parse_stop_sequences(req_obj, api, rc);
-    rc->stream = stream;
-    rc->created_ts = (int64_t)time(NULL);
-    rc->grammar = grammar;
-    grammar = NULL;
-    if (rc->grammar) chonk_grammar_init_state(rc->grammar, &rc->gram_state);
-    rc->thinking_enabled = thinking_enabled;
-    rc->thinking_budget = thinking_budget;
-    uint64_t seq = ++srv->next_resp_seq;
-    snprintf(rc->resp_id, sizeof(rc->resp_id), "%s%llu",
-             api == API_OPENAI ? "chatcmpl-" : "msg_", (unsigned long long)seq);
-    chonk_chat_stream_init(&rc->chat, on_chat_event, rc);
-    rc->req_id = chonk_sched_reserve_id(srv->sched);
-
-    pthread_mutex_lock(&srv->io_mu);
-    srv_conn_t *c = &srv->conns[idx];
-    if (!c->active) {
-        pthread_mutex_unlock(&srv->io_mu);
-        srv_pending_vision_free(job, true);
-        json_object_put(req_obj);
-        return;
-    }
-    rc->conn_gen = c->gen;
-    c->req_id = rc->req_id;
-    c->req_ctx = rc;
-    c->sse_headers_pending = stream;
-    c->vision_pending = true;
-    c->is_sse = false;
-    c->last_write_sec = monotonic_sec();
-    pthread_mutex_unlock(&srv->io_mu);
-
-    pthread_mutex_lock(&srv->vision_mu);
-    if (srv->vision_tail) srv->vision_tail->next = job;
-    else srv->vision_head = job;
-    srv->vision_tail = job;
-    pthread_mutex_unlock(&srv->vision_mu);
-    srv_wake_engine(srv);
-    json_object_put(req_obj);
-    return;
-
-bad_req:
-    free(prompt);
-    if (grammar) chonk_grammar_free(grammar);
-    srv_pending_vision_free(job, true);
-    json_object_put(req_obj);
-    send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
-                   "invalid_request_error", "malformed request");
-    return;
-
-oom_req:
-    free(prompt);
-    if (grammar) chonk_grammar_free(grammar);
-    srv_pending_vision_free(job, true);
     json_object_put(req_obj);
     send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error",
                    "out_of_memory", "out of memory");
@@ -3999,11 +3762,11 @@ static size_t auto_desk_mib(void) {
     if (sysctlbyname("hw.memsize", &mem, &sz, NULL, 0) != 0 || mem == 0) {
         return 16384u;
     }
-    /* Reserve 16 GiB free + ~14 GiB fixed (5.1G staff + 1.8G MTP + lazy KV + scratch + vision)
-     * -> desk gets remainder, clamped [4096, 32768] MiB (32 GiB on 64 GiB Mac). */
-    int64_t mib = (int64_t)(mem / (1024ULL * 1024ULL)) - 16384 - 14336;
+    /* Reserve 20 GiB free + ~14 GiB fixed (5.1G staff + 1.9G MTP + lazy KV + scratch + vision)
+     * -> desk gets remainder, clamped [4096, 30720] MiB (30 GiB on 64 GiB Mac). */
+    int64_t mib = (int64_t)(mem / (1024ULL * 1024ULL)) - 20480 - 14336;
     if (mib < 4096) mib = 4096;
-    if (mib > 32768) mib = 32768;
+    if (mib > 30720) mib = 30720;
     return (size_t)mib;
 }
 
@@ -4288,6 +4051,7 @@ int main(int argc, char **argv) {
             srv.max_body_bytes = (size_t)value * 1024u * 1024u;
         }
         else if (strcmp(arg, "--mock-engine") == 0) srv.mock_engine = true;
+        else if (strcmp(arg, "--mock-mtp") == 0) srv.mock_mtp = true;
         else if (strcmp(arg, "--mock-delay-ms") == 0) {
             REQUIRE_VAL(arg);
             if (!parse_u32_arg(argv[++i], 0, 60000, &srv.mock_delay_ms)) {
@@ -4373,7 +4137,7 @@ int main(int argc, char **argv) {
         .prefill_chunk_active = 256u,
         .prefill_chunk_idle  = 2048u,
         .max_ram_ckpts       = 10u,
-        .enable_mtp          = enable_mtp,
+        .enable_mtp          = enable_mtp || srv.mock_mtp,
         .mtp_k               = 2u,
         .mtp_p_min           = 0.4f,
         .shelf               = srv.shelf,
@@ -4396,7 +4160,7 @@ int main(int argc, char **argv) {
             .vocab_size = MOCK_VOCAB,
             .eos_token = MOCK_EOS,
             .n_slots = n_slots,
-            .has_mtp = false,
+            .has_mtp = srv.mock_mtp,
             .gdp_state_bytes = sizeof(uint32_t),
             .kv_page_bytes = 64u,
             .kv_pool = mock_kv_pool,
@@ -4411,6 +4175,11 @@ int main(int argc, char **argv) {
             .attach_pages = mock_attach_pages,
             .export_kv = mock_export_kv,
             .import_kv = mock_import_kv,
+            .mtp_prefill = srv.mock_mtp ? mock_mtp_prefill : NULL,
+            .mtp_draft = srv.mock_mtp ? mock_mtp_draft : NULL,
+            .mtp_verify = srv.mock_mtp ? mock_mtp_verify : NULL,
+            .mtp_commit = srv.mock_mtp ? mock_mtp_commit : NULL,
+            .mtp_sync_after_batch = srv.mock_mtp ? mock_mtp_sync_after_batch : NULL,
         };
         srv.sched = chonk_sched_create_with_backend(&be, &scfg);
     } else {

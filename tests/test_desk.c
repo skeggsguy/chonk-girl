@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define TEST_LAYERS   4u
@@ -91,6 +92,70 @@ static void *stress_worker(void *arg) {
     return NULL;
 }
 
+static double test_now_ms(void) {
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static void cold_fault_pacing_scenario(int fd) {
+    uint8_t *pool = NULL;
+    assert(posix_memalign((void **)&pool, 16384u, 4u * SLOT_STRIDE) == 0);
+    chonk_desk_t *desk = chonk_desk_init(pool, 4u, SLOT_STRIDE, TEST_LAYERS, TEST_EXPERTS, 4u);
+    assert(desk != NULL);
+    assert(chonk_desk_add_drive(desk, 0u, fd) == CHONK_DESK_OK);
+    register_all(desk);
+
+    /* Null-safe no-op, then pace cold faults to 1 MiB/s (~31.25 ms per 32 KiB slot). */
+    chonk_desk_set_cold_fault_mbps(NULL, 1u);
+    chonk_desk_set_cold_fault_mbps(desk, 1u);
+
+    /* 1) Cold load of 4 brand-new EMPTY slots: 3 inter-slot gaps = ~93.75 ms. */
+    uint32_t batch0[4] = { 0u, 1u, 2u, 3u };
+    chonk_desk_plan_t plan;
+    double t0 = test_now_ms();
+    assert(chonk_desk_lookup_and_fetch(desk, 0u, batch0, 4u, &plan) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &plan) == CHONK_DESK_OK);
+    double cold_ms = test_now_ms() - t0;
+    assert(plan.n_misses == 4u && plan.n_hits == 0u);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        verify_slot(pool, plan.miss_slots[i], 0u, plan.miss_experts[i]);
+    }
+    chonk_desk_unpin(desk, &plan);
+    assert(cold_ms >= 65.0);
+
+    /* 2) Evict + reload 4 different experts into already-faulted slots: unthrottled! */
+    uint32_t batch1[4] = { 4u, 5u, 6u, 7u };
+    double t1 = test_now_ms();
+    assert(chonk_desk_lookup_and_fetch(desk, 1u, batch1, 4u, &plan) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &plan) == CHONK_DESK_OK);
+    double warm_ms = test_now_ms() - t1;
+    assert(plan.n_misses == 4u && plan.n_hits == 0u);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        verify_slot(pool, plan.miss_slots[i], 1u, plan.miss_experts[i]);
+    }
+    chonk_desk_unpin(desk, &plan);
+    assert(warm_ms < 50.0);
+
+    /* 3) Shrink + MADV_FREE tail slots [2, 4), then regrow: those 2 slots re-pace (~31 ms). */
+    assert(chonk_desk_set_active_slots(desk, 2u) == CHONK_DESK_OK);
+    assert(chonk_desk_set_active_slots(desk, 4u) == CHONK_DESK_OK);
+    uint32_t batch2[2] = { 8u, 9u };
+    double t2 = test_now_ms();
+    assert(chonk_desk_lookup_and_fetch(desk, 2u, batch2, 2u, &plan) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &plan) == CHONK_DESK_OK);
+    double regrow_ms = test_now_ms() - t2;
+    assert(plan.n_misses == 2u);
+    for (uint32_t i = 0; i < 2u; ++i) {
+        verify_slot(pool, plan.miss_slots[i], 2u, plan.miss_experts[i]);
+    }
+    chonk_desk_unpin(desk, &plan);
+    assert(regrow_ms >= 20.0);
+
+    chonk_desk_destroy(desk);
+    free(pool);
+}
+
 static void shrink_regrow_scenario(int fd) {
     uint8_t *pool = NULL;
     assert(posix_memalign((void **)&pool, 16384u, 8u * SLOT_STRIDE) == 0);
@@ -156,6 +221,106 @@ static void shrink_regrow_scenario(int fd) {
         verify_slot(pool, plan.miss_slots[i], 3u, plan.miss_experts[i]);
     }
     chonk_desk_unpin(desk, &plan);
+    chonk_desk_destroy(desk);
+    free(pool);
+}
+
+static void gpu_offs_and_policy_scenarios(int fd0, int fd1) {
+    /* 9. chonk_desk_set_gpu_offs + chonk_desk_touch_gpu_hits */
+    uint8_t *pool = NULL;
+    assert(posix_memalign((void **)&pool, 16384u, 8u * SLOT_STRIDE) == 0);
+    chonk_desk_t *desk = chonk_desk_init(pool, 8u, SLOT_STRIDE, TEST_LAYERS, TEST_EXPERTS, 4u);
+    assert(desk != NULL);
+    assert(chonk_desk_add_drive(desk, 0u, fd0) == CHONK_DESK_OK);
+    register_all(desk);
+
+    uint64_t gpu_offs[TEST_LAYERS * TEST_EXPERTS];
+    memset(gpu_offs, 0, sizeof(gpu_offs));
+    /* Null-safe no-op */
+    chonk_desk_set_gpu_offs(NULL, gpu_offs);
+    chonk_desk_set_gpu_offs(desk, gpu_offs);
+    for (uint32_t i = 0; i < TEST_LAYERS * TEST_EXPERTS; ++i) {
+        assert(gpu_offs[i] == UINT64_MAX);
+    }
+
+    /* Load 8 experts across layer 0; gpu_offs must track exact slot byte offsets. */
+    uint32_t e0_7[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+    chonk_desk_plan_t p0;
+    assert(chonk_desk_lookup_and_fetch(desk, 0u, e0_7, 8u, &p0) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &p0) == CHONK_DESK_OK);
+    for (uint32_t i = 0; i < 8u; ++i) {
+        uint32_t e = p0.miss_experts[i];
+        uint32_t s = p0.miss_slots[i];
+        assert(gpu_offs[e] == (uint64_t)s * SLOT_STRIDE);
+    }
+    chonk_desk_unpin(desk, &p0);
+
+    /* Re-binding gpu_offs after load must populate existing READY entries immediately. */
+    uint64_t gpu_offs2[TEST_LAYERS * TEST_EXPERTS];
+    chonk_desk_set_gpu_offs(desk, gpu_offs2);
+    for (uint32_t e = 0; e < 8u; ++e) assert(gpu_offs2[e] == gpu_offs[e]);
+    for (uint32_t e = 8u; e < TEST_EXPERTS; ++e) assert(gpu_offs2[e] == UINT64_MAX);
+
+    /* Touch experts 0 and 1 via GPU-direct hit path (with duplicates & OOB IDs). */
+    chonk_desk_stats_t st_before, st_after;
+    assert(chonk_desk_get_stats(desk, &st_before) == CHONK_DESK_OK);
+    uint32_t touch_layers[2] = { 0u, TEST_LAYERS + 5u }; /* 2nd layer OOB -> skipped */
+    int32_t topk_ids[TEST_LAYERS * 6u];
+    memset(topk_ids, 0, sizeof(topk_ids));
+    /* Layer 0: dup 0, 1, OOB 99, non-resident 12 -> exactly 2 unique hits (0, 1). */
+    topk_ids[0] = 0; topk_ids[1] = 0; topk_ids[2] = 1;
+    topk_ids[3] = 99; topk_ids[4] = 12; topk_ids[5] = 1;
+    assert(chonk_desk_touch_gpu_hits(NULL, touch_layers, 1u, topk_ids, 6u) == 0u);
+    uint32_t hits = chonk_desk_touch_gpu_hits(desk, touch_layers, 2u, topk_ids, 6u);
+    assert(hits == 2u);
+    assert(chonk_desk_get_stats(desk, &st_after) == CHONK_DESK_OK);
+    assert(st_after.hits == st_before.hits + 2u);
+
+    /* Fetching 6 new experts must evict 2..7 (older LRU) while keeping GPU-touched 0 & 1! */
+    uint32_t e8_13[6] = { 8, 9, 10, 11, 12, 13 };
+    chonk_desk_plan_t p1;
+    assert(chonk_desk_lookup_and_fetch(desk, 0u, e8_13, 6u, &p1) == CHONK_DESK_OK);
+    assert(chonk_desk_wait(desk, &p1) == CHONK_DESK_OK);
+    chonk_desk_unpin(desk, &p1);
+    assert(gpu_offs2[0] != UINT64_MAX && gpu_offs2[1] != UINT64_MAX);
+    for (uint32_t e = 2u; e < 8u; ++e) assert(gpu_offs2[e] == UINT64_MAX);
+
+    /* Shrinking desk to 4 slots must invalidate evicted suffix entries in gpu_offs2. */
+    assert(chonk_desk_set_active_slots(desk, 4u) == CHONK_DESK_OK);
+    uint32_t live_cnt = 0;
+    for (uint32_t e = 0; e < TEST_EXPERTS; ++e) {
+        if (gpu_offs2[e] != UINT64_MAX) {
+            assert(gpu_offs2[e] < 4u * SLOT_STRIDE);
+            live_cnt++;
+        }
+    }
+    assert(live_cnt <= 4u);
+
+    /* 10. chonk_desk_set_decode_protect + chonk_desk_set_drive_bw */
+    chonk_desk_set_decode_protect(NULL, 1);
+    chonk_desk_set_decode_protect(desk, 0);
+    chonk_desk_set_decode_protect(desk, 1);
+    assert(chonk_desk_set_active_slots(desk, 8u) == CHONK_DESK_OK);
+    assert(chonk_desk_add_drive(desk, 1u, fd1) == CHONK_DESK_OK);
+
+    /* Invalid ratios are ignored safely; skewed 0.9 / 0.1 must favor drive 0. */
+    chonk_desk_set_drive_bw(NULL, 0.5f, 0.5f);
+    chonk_desk_set_drive_bw(desk, 0.0f, 0.5f);
+    chonk_desk_set_drive_bw(desk, 0.95f, 0.05f);
+    assert(chonk_desk_get_stats(desk, &st_before) == CHONK_DESK_OK);
+    for (uint32_t iter = 0; iter < 16u; ++iter) {
+        uint32_t one[1] = { iter % TEST_EXPERTS };
+        chonk_desk_plan_t pbw;
+        assert(chonk_desk_lookup_and_fetch(desk, (iter / 4u) % TEST_LAYERS, one, 1u, &pbw) == CHONK_DESK_OK);
+        assert(chonk_desk_wait(desk, &pbw) == CHONK_DESK_OK);
+        chonk_desk_unpin(desk, &pbw);
+    }
+    assert(chonk_desk_get_stats(desk, &st_after) == CHONK_DESK_OK);
+    uint64_t d0 = st_after.drive_reads[0] - st_before.drive_reads[0];
+    uint64_t d1 = st_after.drive_reads[1] - st_before.drive_reads[1];
+    assert(d0 > d1);
+
+    chonk_desk_set_gpu_offs(desk, NULL);
     chonk_desk_destroy(desk);
     free(pool);
 }
@@ -308,6 +473,12 @@ int main(void) {
 
     /* 8. Full-desk shrink evicts the suffix; regrow restores exact fresh data. */
     shrink_regrow_scenario(fd0);
+
+    /* 8b. Cold-start first-fault pacing throttles EMPTY faults, not warm reloads. */
+    cold_fault_pacing_scenario(fd0);
+
+    /* 9+10. GPU offset table, GPU hit touching, decode_protect, and drive_bw. */
+    gpu_offs_and_policy_scenarios(fd0, fd1);
 
     chonk_desk_stats_t st;
     assert(chonk_desk_get_stats(desk, &st) == CHONK_DESK_OK);

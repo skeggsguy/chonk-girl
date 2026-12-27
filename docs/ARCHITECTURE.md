@@ -1,6 +1,6 @@
 # Architecture — `chonk-girl`
 
-`chonk-girl` is a purpose-built C11 + Objective-C ARC + Metal 4 inference engine designed specifically to run **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL` + native `Q8_0` MTP head + lazy `BF16` Pixtral ViT) on **Apple Silicon M5-family Macs (Apple10 GPU, macOS 26+)** with strict memory discipline (**≥ 16 GiB RAM free, 0 MB swap**).
+`chonk-girl` is a purpose-built C11 + Objective-C ARC + Metal 4 inference engine designed specifically to run **NemoChonk-Nano-95B-A7B-Preview** (`UD-Q4_K_XL` + native `Q8_0` MTP head + lazy `BF16` Pixtral ViT) on **Apple Silicon M5-family Macs (Apple10 GPU, macOS 26+)** with strict memory discipline (**> 20 GiB RAM free**).
 
 ---
 
@@ -18,29 +18,29 @@
 
 ---
 
-## 2. Memory Layout & Zero-Swap Discipline (64 GiB M5 Pro)
+## 2. Memory Layout & Memory Discipline (64 GiB M5 Pro)
 
-On a 64 GiB unified-memory Mac, `chonk-girl` partitions wired memory to leave **≥ 16–18 GiB free** for macOS and local apps with **0.00 MB swap**:
+On a 64 GiB unified-memory Mac, `chonk-girl` partitions wired memory to leave **> 20 GiB free** for macOS and local apps:
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                       64 GiB Unified Memory (M5 Pro)                    │
 ├─────────────────────────────────────────────────────────────────────────┤
 │  Pinned Dense Staff + Embeddings + LM Head      ~5.1 GiB                │
-│  Pinned MTP Layer 40 (dense + all 512 experts)  ~1.8 GiB (optional)     │
-│  Hot MoE Expert Desk (auto: 32 GiB, 10,280 /    32.0 GiB (71.7% of all  │
+│  Pinned MTP Layer 40 (dense + all 512 experts)  ~1.9 GiB (optional)     │
+│  Hot MoE Expert Desk (auto: 30 GiB, 9,637 /     30.0 GiB (67.2% of all  │
 │    14,336 routed experts; 3.1875 MiB/slot)                routed exps)  │
-│  Unified Lazy-Slab Q8_0 KV Pool (1.4M tok cap)   0..7.1 GiB (on demand) │
+│  Unified Lazy-Slab Q8_0 KV Pool (1.4M tok cap)   0..7.3 GiB (on demand) │
 │  FP32 Recurrent GDP States (5 main + 1 util)    ~0.2 GiB (30.2 MiB/slot)│
-│  Aliased Metal Scratch Arena                    ~0.3 GiB                │
+│  Aliased Metal Scratch Arena                    ~0.5 GiB                │
 │  ─────────────────────────────────────────────────────────────────────  │
-│  Active Peak Wired Footprint                   ~39–41 GiB               │
-│  Free Headroom for macOS & Apps                ≥ 16–18 GiB (0 MB swap)  │
+│  Active Peak Wired Footprint                   ~37–41 GiB               │
+│  Free Headroom for macOS & Apps                > 20 GiB                 │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
 - **Startup RAM Gate (`[memplan]`):** Before loading weights, `chonky-server` checks static + dynamic footprint against `hw.memsize` and refuses unsafe configurations unless `--desk-mib` is lowered or `--force` is passed.
-- **Direct NVMe Expert Streaming (`chonk_desk`):** Cold routed experts stream from SSD via 8 pthreads using `pread()` with `fcntl(F_NOCACHE)` so macOS page cache bloat never triggers swap. Passing `--mirror <shard1_copy>` on a second SSD stripes reads across both drives (~1.6× cold streaming speedup).
+- **Direct NVMe Expert Streaming (`chonk_desk`):** Cold routed experts stream from SSD via 8 pthreads using `pread()` with `fcntl(F_NOCACHE)` so macOS page cache bloat never pressures RAM, with gentle first-fault cold-start pacing (`768 MiB/s` default) on initial desk fill. Passing `--mirror <shard1_copy>` on a second SSD stripes reads across both drives (~1.6× cold streaming speedup).
 - **Belady-Optimal MRU Eviction During Prefill:** Decode uses LRU; cyclic prefill sweeps (`n_unique >= 32`) switch eviction to MRU to prevent cyclic thrashing, while protecting decode-hot experts when active decode sessions are running.
 
 ---
@@ -63,7 +63,7 @@ On a 64 GiB unified-memory Mac, `chonk-girl` partitions wired memory to leave **
 - **Preemptible Prefill & Batched MTP:** Long prefills slice at layer boundaries (`budget_ms = 40 ms` pre-layer yield) so active decode sessions maintain low inter-token latency. Native MTP runs both solo (`B=1`) and ragged batched (`B=2..4`), with O(1) FP32 GDP state rollback on rejected draft tokens.
 - **Two-Tier Prefix Caching:**
   - **L1 RAM CoW Prefix Tree:** Shares immutable 64-token Q8_0 KV pages and page-aligned FP32 GDP checkpoints across sessions (including across vision image spans).
-  - **L2 External-SSD Session Shelf (`chonk_shelf`, opt-in `--shelf-dir`):** Spills evicted or `SIGTERM`-flushed checkpoints (`0700`/`0600` permissions, `F_NOCACHE`, atomic `fsync` + `rename`, IEEE CRC-32 verified) up to a hard LRU quota (`--shelf-gb`, default 20 GiB).
+  - **L2 SSD Session Shelf (`chonk_shelf`, opt-in `--shelf-dir`):** Spills evicted or `SIGTERM`-flushed checkpoints (`0700`/`0600` permissions, `F_NOCACHE`, atomic `fsync` + `rename`, IEEE CRC-32 verified) up to a hard LRU quota (`--shelf-gb`, default 20 GiB).
 
 ---
 

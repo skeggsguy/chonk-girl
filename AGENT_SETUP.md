@@ -2,7 +2,7 @@
 
 This file is designed to be read directly by an AI coding agent (or a human) to download the required **NemoChonk-Nano-95B-A7B-Preview** GGUF files, build **`chonk-girl`**, verify correctness, and start the server on Apple Silicon (M5 / Metal 4 / macOS 26+).
 
-> **Target hardware:** **Apple Silicon M5-family Mac only** (`Apple10` GPU) running **macOS 26.0+ (Tahoe / Metal 4)**. M1–M4 Macs and older macOS releases are rejected at deploy and startup time. Tested on Mac mini M5 Pro (64 GiB unified memory, external TB5/NVMe SSD); automatically sizes its RAM expert desk to keep **≥ 16 GiB RAM free** and **0 MB swap**.
+> **Target hardware:** **Apple Silicon M5-family Mac only** (`Apple10` GPU) running **macOS 26.0+ (Tahoe / Metal 4)**. M1–M4 Macs and older macOS releases are rejected at deploy and startup time. Tested on Mac mini M5 Pro (64 GiB unified memory, NVMe / Thunderbolt SSD); automatically sizes its RAM expert desk (`30 GiB` on 64 GiB) to keep **> 20 GiB RAM free**.
 
 ---
 
@@ -119,9 +119,9 @@ For a quick one-shot prompt without starting the HTTP server, use `chonky-cli`:
 | `--mtp <gguf>` | off | Native MTP Layer 40 head (supports both solo `B=1` and batched multi-slot `B>=2`) |
 | `--mmproj <gguf>` | off | Pixtral ViT vision encoder (**0 MiB GPU RAM** until first image) |
 | `--mirror <gguf>` | off | Byte-identical shard 1 copy on a 2nd SSD for ~1.6× striped expert streaming |
-| `--shelf-dir <dir>` | off | L2 external-SSD cold session cache (saves on RAM eviction & `SIGTERM`, `0700`/`0600` perms) |
+| `--shelf-dir <dir>` | off | L2 SSD cold session cache (internal or external; saves on RAM eviction & `SIGTERM`, `0700`/`0600` perms) |
 | `--shelf-gb <N>` | `20` | Hard LRU quota (GiB) for L2 SSD session shelf |
-| `--desk-mib <N>` | auto (`32768` on 64 GiB) | Expert RAM desk budget (auto-sized to keep ≥ 16 GiB RAM free) |
+| `--desk-mib <N>` | auto (`30720` on 64 GiB) | Expert RAM desk budget (auto-sized to keep > 20 GiB RAM free) |
 | `--no-utility-lane` | enabled | Disables the dedicated 6th slot (`60K` `X-Lane: utility`) |
 | `--cors-origin <orig>` | off | Opt-in `Access-Control-Allow-Origin` header for local browser UIs (disabled by default) |
 | `--model-id <name>` | `NemoChonk-Nano-95B-A7B-Preview` | Model ID advertised by `/v1/models` and responses |

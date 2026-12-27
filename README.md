@@ -4,7 +4,7 @@
 
 <h1 align="center">Chonk Girl</h1>
 
-Hi, I'm **Chonk Girl** — a custom C11 + Metal 4 inference engine built specifically to run **NemoChonk-Nano-95B-A7B-Preview** smoothly on an **Apple Silicon M5 Mac (64 GB recommended)** with **5 × 400K** sessions, a **60K** utility lane, **1.4M** unified Q8 KV cache, lazy Pixtral vision, and a **20 GB** external-SSD session shelf. I keep hot MoE experts cozy in unified memory, stream the rest straight out of my SSD backpack, and leave **≥ 16 GB RAM free** with **0 MB swap**.
+Hi, I'm **Chonk Girl** — a custom C11 + Metal 4 inference engine built specifically to run **NemoChonk-Nano-95B-A7B-Preview** smoothly on an **Apple Silicon M5 Mac (64 GB recommended)** with **5 × 400K** sessions, a **60K** utility lane, **1.4M** unified Q8 KV cache, lazy Pixtral vision, and a **20 GB** SSD session shelf. I keep hot MoE experts cozy in unified memory, stream the rest straight out of my SSD backpack, and leave **> 20 GB RAM free**.
 
 ---
 
@@ -66,24 +66,24 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 ## Speeds
 
-Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `UD-Q4_K_XL` (MXFP4 routed experts) + `Q8_0` Native MTP head + `Q8_0` KV cache, **`32 GiB` hot expert desk (`10,280` slots)**, **1× Thunderbolt 5 SSD**, **3-trial median** (`n_gen = 256`, `temp = 0`, non-repeating prompts), **0.00 MB swap delta** via `scripts/gate.sh`.
+Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `UD-Q4_K_XL` (MXFP4 routed experts) + `Q8_0` Native MTP head + `Q8_0` KV cache, **`30 GiB` hot expert desk (`9,637` slots)**, **1× Thunderbolt 5 SSD**, **3-trial median** (`n_gen = 256`, `temp = 0`, non-repeating prompts).
 
 ### Session Performance by Context Length (HTTP SSE, Native MTP K=2, Uncached)
 
 | Context Length | `chonk-girl` Prefill (`pp`) | `chonk-girl` Decode (`tg`) |
 |---:|---:|---:|
-| **512** | **624.5 tok/s** | **43.63 tok/s** |
-| **4K** | **1,002.6 tok/s** | **40.52 tok/s** |
-| **32K** | **1,125.0 tok/s** | **39.99 tok/s** |
-| **128K** | **957.1 tok/s** | **30.26 tok/s** |
+| **512** | **544.3 tok/s** | **43.41 tok/s** |
+| **4K** | **968.8 tok/s** | **38.02 tok/s** |
+| **32K** | **1,092.4 tok/s** | **36.91 tok/s** |
+| **128K** | **929.9 tok/s** | **26.86 tok/s** |
 
 ### Concurrent Sessions at 32K Context (Uncached)
 
 | Sessions | Total Active Context | Prefill (`pp` agg) | Decode (`tg` agg) | Per-User `tg` |
 |---:|---:|---:|---:|---:|
-| **1** | 36.4K tok | **1,125.0 tok/s** | **39.99 tok/s** | **39.99 tok/s** |
-| **2** | 74.7K tok | **1,148.7 tok/s** | **60.99 tok/s** | **30.50 tok/s** |
-| **4** | 149.4K tok | **1,161.0 tok/s** | **91.20 tok/s** | **22.80 tok/s** |
+| **1** | 36.4K tok | **1,092.4 tok/s** | **36.91 tok/s** | **36.91 tok/s** |
+| **2** | 74.6K tok | **1,108.8 tok/s** | **58.55 tok/s** | **29.27 tok/s** |
+| **4** | 149.3K tok | **1,118.9 tok/s** | **84.31 tok/s** | **21.08 tok/s** |
 
 ---
 
@@ -99,7 +99,7 @@ Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `
 | **Multi-session & cache determinism** | **`memcmp == 0`** | `B=4` forward/reversed vs solo `B=1`, CoW prefix attach, 40-slice preemptible PF, ragged PF, & L2 SSD shelf export/import (`max_diff = 0.00e+00`) |
 | **Tokenizer & Tekken v15 templates** | **100% EXACT** | `7/7` tokenizer probes exact, `5/5` chat template renders byte-exact vs reference |
 | **Multimodal vision (`mmproj-BF16.gguf`)** | **PASS (`0 MiB` idle)** | Lazy-loaded on first image, verified end-to-end color recognition, strict `data:image/*;base64` URI policy |
-| **Memory & swap discipline** | **`0.00 MB` swap** | `39.3 GiB` wired at `32 GiB` desk (`10,280` slots) + MTP (`~41.2 GiB` active w/ KV slabs, `≥ 18 GiB` free under load) |
+| **Memory discipline** | **`> 20 GiB` free** | `~37.2 GiB` wired at `30 GiB` desk (`9,637` slots) + MTP (`~39–41 GiB` active w/ KV slabs, `> 20 GiB` free for macOS & apps) |
 
 ---
 
