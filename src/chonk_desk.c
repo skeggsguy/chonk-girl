@@ -53,6 +53,7 @@ typedef struct chonk_slot {
     int32_t lru_next;
     uint64_t last_decode_gen; /* decode generation when last used by decode */
     uint8_t  faulted;    /* 1 once physical RAM pages have been faulted    */
+    uint8_t  reusable;   /* 1 after MADV_FREE_REUSABLE until next claim    */
 } chonk_slot_t;
 
 typedef struct chonk_job {
@@ -680,6 +681,44 @@ int chonk_desk_map_expert(chonk_desk_t *desk, uint32_t layer,
     return CHONK_DESK_OK;
 }
 
+/* Page-aligned madvise helper over [first_slot, end_slot). Returns 1 if an
+ * advise call was issued on at least one full OS page, 0 otherwise. */
+static int desk_advise_slot_range(const chonk_desk_t *desk, uint32_t first_slot,
+                                  uint32_t end_slot, int advice) {
+    if (desk == NULL || desk->pool_base == NULL || advice == 0 || first_slot >= end_slot) {
+        return 0;
+    }
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) {
+        return 0;
+    }
+    const size_t page = (size_t)page_size;
+    const size_t start_off = (size_t)first_slot * desk->slot_stride_bytes;
+    const size_t end_off = (size_t)end_slot * desk->slot_stride_bytes;
+    if (end_off > desk->pool_bytes) {
+        return 0;
+    }
+    const uintptr_t start = (uintptr_t)desk->pool_base + start_off;
+    const uintptr_t end = (uintptr_t)desk->pool_base + end_off;
+    const uintptr_t aligned_start = (start + page - 1) & ~((uintptr_t)page - 1);
+    const uintptr_t aligned_end = end & ~((uintptr_t)page - 1);
+    if (aligned_start >= aligned_end) {
+        return 0;
+    }
+    (void)madvise((void *)aligned_start, aligned_end - aligned_start, advice);
+    return 1;
+}
+
+static void desk_mark_slot_reuse(chonk_desk_t *desk, uint32_t slot_idx) {
+    if (!desk->slots[slot_idx].reusable) {
+        return;
+    }
+    desk->slots[slot_idx].reusable = 0;
+#if defined(MADV_FREE_REUSE)
+    (void)desk_advise_slot_range(desk, slot_idx, slot_idx + 1u, MADV_FREE_REUSE);
+#endif
+}
+
 int chonk_desk_set_active_slots(chonk_desk_t *desk, uint32_t new_active) {
     if (desk == NULL || new_active > desk->max_slots) {
         return CHONK_DESK_EINVAL;
@@ -710,32 +749,25 @@ int chonk_desk_set_active_slots(chonk_desk_t *desk, uint32_t new_active) {
             }
             first_clean_tail--;
         }
-        if (desk->pool_base != NULL && first_clean_tail < old_active) {
-            long page_size = sysconf(_SC_PAGESIZE);
-            if (page_size > 0) {
-                const size_t page = (size_t)page_size;
-                const size_t start_off = (size_t)first_clean_tail * desk->slot_stride_bytes;
-                const size_t end_off = (size_t)old_active * desk->slot_stride_bytes;
-                if (end_off <= desk->pool_bytes) {
-                    const uintptr_t start = (uintptr_t)desk->pool_base + start_off;
-                    const uintptr_t end = (uintptr_t)desk->pool_base + end_off;
-                    const uintptr_t aligned_start = (start + page - 1) & ~((uintptr_t)page - 1);
-                    const uintptr_t aligned_end = end & ~((uintptr_t)page - 1);
-                    if (aligned_start < aligned_end) {
-#if defined(MADV_FREE)
-                        const int advice = MADV_FREE;
+        if (first_clean_tail < old_active) {
+#if defined(MADV_FREE_REUSABLE)
+            /* macOS XNU: MADV_FREE is lazy (stays in phys_footprint until global
+             * pressure); MADV_FREE_REUSABLE drops phys_footprint immediately,
+             * even on live Metal newBufferWithBytesNoCopy buffers. */
+            const int advice = MADV_FREE_REUSABLE;
+#elif defined(MADV_FREE)
+            const int advice = MADV_FREE;
 #elif defined(MADV_DONTNEED)
-                        const int advice = MADV_DONTNEED;
+            const int advice = MADV_DONTNEED;
 #else
-                        const int advice = 0;
+            const int advice = 0;
 #endif
-                        if (advice != 0) {
-                            (void)madvise((void *)aligned_start, aligned_end - aligned_start, advice);
-                            for (uint32_t fi = first_clean_tail; fi < old_active; fi++) {
-                                desk->slots[fi].faulted = 0;
-                            }
-                        }
-                    }
+            if (desk_advise_slot_range(desk, first_clean_tail, old_active, advice)) {
+                for (uint32_t fi = first_clean_tail; fi < old_active; fi++) {
+                    desk->slots[fi].faulted = 0;
+#if defined(MADV_FREE_REUSABLE)
+                    desk->slots[fi].reusable = 1;
+#endif
                 }
             }
         }
@@ -830,6 +862,7 @@ int chonk_desk_lookup_and_fetch(chonk_desk_t *desk, uint32_t layer,
             slot_release(desk, victim, 1); /* evict the old mapping */
         }
         if (desk->empty_slots > 0) desk->empty_slots--;
+        desk_mark_slot_reuse(desk, (uint32_t)victim);
         v->layer = (int32_t)layer;
         v->expert_id = (int32_t)expert;
         v->state = CHONK_SLOT_LOADING;
@@ -946,6 +979,7 @@ int chonk_desk_prefetch_carousel(chonk_desk_t *desk, uint32_t layer,
         }
         chonk_slot_t *v = &desk->slots[victim];
         if (desk->empty_slots > 0) desk->empty_slots--;
+        desk_mark_slot_reuse(desk, (uint32_t)victim);
         v->layer = (int32_t)layer;
         v->expert_id = (int32_t)expert;
         v->state = CHONK_SLOT_LOADING;

@@ -6,8 +6,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #define TEST_LAYERS   4u
 #define TEST_EXPERTS  16u
@@ -473,6 +478,71 @@ int main(void) {
 
     /* 8. Full-desk shrink evicts the suffix; regrow restores exact fresh data. */
     shrink_regrow_scenario(fd0);
+
+    /* 8a. Shrink via MADV_FREE_REUSABLE immediately drops macOS phys_footprint. */
+    {
+        const uint32_t n_slots = 16u;
+        const size_t big_stride = 1024u * 1024u; /* 1 MiB/slot -> 16 MiB pool */
+        const size_t pool_bytes = (size_t)n_slots * big_stride;
+        uint8_t *mpool = (uint8_t *)mmap(NULL, pool_bytes, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANON, -1, 0);
+        assert(mpool != MAP_FAILED);
+        /* Fault all 16 MiB of pages first. */
+        memset(mpool, 0x5Au, pool_bytes);
+
+        chonk_desk_t *mdesk = chonk_desk_init(mpool, n_slots, big_stride,
+                                              TEST_LAYERS, TEST_EXPERTS, 2u);
+        assert(mdesk != NULL);
+        assert(chonk_desk_add_drive(mdesk, 0u, fd0) == CHONK_DESK_OK);
+        register_all(mdesk);
+
+        /* Load all 16 slots so suffix [8..15] holds real resident expert data. */
+        uint32_t all16[16];
+        for (uint32_t e = 0; e < 16u; ++e) all16[e] = e;
+        chonk_desk_plan_t mp;
+        assert(chonk_desk_lookup_and_fetch(mdesk, 0u, all16, 16u, &mp) == CHONK_DESK_OK);
+        assert(chonk_desk_wait(mdesk, &mp) == CHONK_DESK_OK);
+        chonk_desk_unpin(mdesk, &mp);
+
+#if defined(__APPLE__) && !defined(__SANITIZE_ADDRESS__)
+        bool is_asan = false;
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+        is_asan = true;
+#endif
+#endif
+        task_vm_info_data_t before_vm = {0}, after_vm = {0};
+        mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+        kern_return_t kr0 = task_info(mach_task_self(), TASK_VM_INFO,
+                                      (task_info_t)&before_vm, &cnt);
+        assert(chonk_desk_set_active_slots(mdesk, 8u) == CHONK_DESK_OK);
+        cnt = TASK_VM_INFO_COUNT;
+        kern_return_t kr1 = task_info(mach_task_self(), TASK_VM_INFO,
+                                      (task_info_t)&after_vm, &cnt);
+        if (!is_asan && kr0 == KERN_SUCCESS && kr1 == KERN_SUCCESS) {
+            /* Shrinking 8 MiB must drop phys_footprint immediately (>= 6 MiB slack). */
+            assert(before_vm.phys_footprint > after_vm.phys_footprint);
+            assert(before_vm.phys_footprint - after_vm.phys_footprint >= 6u * 1024u * 1024u);
+        }
+#else
+        assert(chonk_desk_set_active_slots(mdesk, 8u) == CHONK_DESK_OK);
+#endif
+        /* Regrow back to 16 slots and verify freshly loaded tail slots match byte-for-byte. */
+        assert(chonk_desk_set_active_slots(mdesk, 16u) == CHONK_DESK_OK);
+        assert(chonk_desk_lookup_and_fetch(mdesk, 1u, all16, 16u, &mp) == CHONK_DESK_OK);
+        assert(chonk_desk_wait(mdesk, &mp) == CHONK_DESK_OK);
+        for (uint32_t i = 0; i < mp.n_misses; ++i) {
+            uint8_t exp_buf[EXT_BYTES];
+            const uint8_t *slot_p = mpool + (size_t)mp.miss_slots[i] * big_stride;
+            fill_pattern(exp_buf, 1u, mp.miss_experts[i], 0u);
+            assert(memcmp(slot_p, exp_buf, EXT_BYTES) == 0);
+            fill_pattern(exp_buf, 1u, mp.miss_experts[i], 1u);
+            assert(memcmp(slot_p + EXT_BYTES, exp_buf, EXT_BYTES) == 0);
+        }
+        chonk_desk_unpin(mdesk, &mp);
+        chonk_desk_destroy(mdesk);
+        munmap(mpool, pool_bytes);
+    }
 
     /* 8b. Cold-start first-fault pacing throttles EMPTY faults, not warm reloads. */
     cold_fault_pacing_scenario(fd0);
