@@ -1059,6 +1059,26 @@ static bool on_sched_mask(uint64_t req_id, uint8_t *mask, int32_t vocab, void *u
     return false;
 }
 
+static bool on_sched_mtp_allow(uint64_t req_id, void *user) {
+    (void)req_id;
+    const srv_req_ctx_t *rc = (const srv_req_ctx_t *)user;
+    if (rc->grammar) return false;
+    if (rc->force_close_think) return false;
+    if (rc->thinking_enabled && rc->thinking_budget > 0u) {
+        /* Keep CHONK_MTP_MAX_K + 1 headroom before thinking_budget so a single
+         * MTP round can never overshoot the budget; once thinking closes, MTP
+         * runs at full speed for the entire answer and tool calls. */
+        bool think_active_or_pending =
+            (rc->chat.state == CHONK_PSTATE_THINK) ||
+            (rc->thinking_tokens_used == 0u && rc->completion_tokens == 0u);
+        if (think_active_or_pending &&
+            rc->thinking_tokens_used + 5u >= rc->thinking_budget) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* ------------------------------------------------------------------ */
 /* Scheduler Token Callback (runs on engine thread)                    */
 /* ------------------------------------------------------------------ */
@@ -2494,6 +2514,7 @@ static void srv_process_pending_visions(chonk_server_t *srv) {
             .n_stop_tokens = 0,
             .mask_fn = (rc->grammar || (rc->thinking_enabled && rc->thinking_budget > 0))
                            ? on_sched_mask : NULL,
+            .mtp_allow_fn = on_sched_mtp_allow,
             .on_token = on_sched_token,
             .user = rc,
         };
@@ -3369,6 +3390,7 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
         .lane           = lane,
         .sampler        = sp,
         .mask_fn        = (rc->grammar || (thinking_enabled && thinking_budget > 0)) ? on_sched_mask : NULL,
+        .mtp_allow_fn   = on_sched_mtp_allow,
         .on_token       = on_sched_token,
         .user           = rc,
     };
@@ -4346,8 +4368,8 @@ int main(int argc, char **argv) {
         .utility_max_ctx     = utility_max_ctx,
         .max_queue_main      = srv.mock_engine ? 2u : 16u,
         .max_queue_utility   = srv.mock_engine ? 2u : 32u,
-        .utility_prefill_stride = 8u,
-        .utility_decode_stride = 4u,
+        .utility_prefill_stride = 16u,
+        .utility_decode_stride = 6u,
         .prefill_chunk_active = 256u,
         .prefill_chunk_idle  = 2048u,
         .max_ram_ckpts       = 10u,

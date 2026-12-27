@@ -85,8 +85,9 @@ typedef struct sched_req_item {
     uint32_t               parent_ckpt_pages;  /* page count of parent_ckpt_id     */
     uint8_t                client_style;       /* 0=unknown, 1=keeps_reply, 2=strips_reply */
     _Atomic bool           cancelled;
-    chonk_sched_mask_fn    mask_fn;
-    chonk_sched_token_cb   on_token;
+    chonk_sched_mask_fn      mask_fn;
+    chonk_sched_mtp_allow_fn mtp_allow_fn;
+    chonk_sched_token_cb     on_token;
     void                  *user;
 } sched_req_item_t;
 
@@ -1605,8 +1606,9 @@ int chonk_sched_submit(chonk_sched_t *s, const chonk_sched_req_t *req,
     item->mtp_cooldown   = 0u;
     item->n_stop_tokens = req->n_stop_tokens > 8u ? 8u : req->n_stop_tokens;
     for (uint32_t i = 0; i < item->n_stop_tokens; i++) item->stop_tokens[i] = req->stop_tokens[i];
-    item->mask_fn  = req->mask_fn;
-    item->on_token = req->on_token;
+    item->mask_fn      = req->mask_fn;
+    item->mtp_allow_fn = req->mtp_allow_fn;
+    item->on_token     = req->on_token;
     item->user     = req->user;
 
     if (lane == CHONK_LANE_UTILITY) s->q_util[s->q_util_len++] = item;
@@ -2164,11 +2166,16 @@ static int32_t sample_for_req(chonk_sched_t *s, sched_req_item_t *r, const float
                                 &r->sampler, r->hist, r->n_hist, mask, &r->rng);
 }
 
+static inline bool req_mtp_mask_ok(const sched_req_item_t *r) {
+    if (r->mtp_allow_fn) return r->mtp_allow_fn(r->req_id, r->user);
+    return r->mask_fn == NULL;
+}
+
 static int32_t sample_for_req_row(chonk_sched_t *s, sched_req_item_t *r,
                                   const float *logits_base, uint32_t row,
                                   bool has_gpu_argmax) {
     if (has_gpu_argmax && s->be.logit_argmax &&
-        !(r->sampler.temp > 0.0f) && !r->mask_fn &&
+        !(r->sampler.temp > 0.0f) && req_mtp_mask_ok(r) &&
         r->sampler.repeat_penalty == 1.0f &&
         r->sampler.frequency_penalty == 0.0f &&
         r->sampler.presence_penalty == 0.0f) {
@@ -2326,7 +2333,7 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
         bool try_mtp = (n_dec == 1u &&
                         sl0->lane == CHONK_LANE_MAIN &&
                         s->cfg.enable_mtp && s->be.has_mtp &&
-                        sl0->req->mtp_synced && !sl0->req->mask_fn &&
+                        sl0->req->mtp_synced && req_mtp_mask_ok(sl0->req) &&
                         s->be.mtp_draft && s->be.mtp_verify && s->be.mtp_commit &&
                         req_mtp_ready(sl0->req));
 
@@ -2341,7 +2348,7 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                 sched_slot_t *sl = &s->slots[dec_slots[b]];
                 uint32_t rem = sl->req->max_tokens - sl->req->generated;
                 if (sl->lane == CHONK_LANE_MAIN && sl->req->mtp_synced &&
-                    !sl->req->mask_fn && rem > 1u && req_mtp_ready(sl->req)) {
+                    req_mtp_mask_ok(sl->req) && rem > 1u && req_mtp_ready(sl->req)) {
                     elig[n_elig++] = b;
                 }
             }
@@ -2740,7 +2747,7 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
     uint32_t pick_idx = 0;
 
     if (resuming_util) {
-        if (any_main_pf || !any_main_dec) {
+        if (!any_main_dec) {
             run_prefill = true;
             run_util_pf = true;
             s->util_pf_wait = 0u;
@@ -3019,8 +3026,16 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
         } else {
             uint32_t cap;
             if (run_util_pf) {
-                cap = (any_main_dec || any_main_pf) ? s->cfg.prefill_chunk_active
-                                                    : s->cfg.prefill_chunk_idle;
+                if (any_main_dec) {
+                    /* Keep background utility prefill micro-chunked (<= 64 tok) while
+                     * interactive MAIN sessions are decoding so cold SSD MoE misses
+                     * never cause multi-hundred-ms decode stutters. */
+                    cap = s->cfg.prefill_chunk_active < 64u ? s->cfg.prefill_chunk_active : 64u;
+                } else if (any_main_pf) {
+                    cap = s->cfg.prefill_chunk_active;
+                } else {
+                    cap = s->cfg.prefill_chunk_idle;
+                }
             } else {
                 cap = (can_preempt || !any_main_dec) ? s->cfg.prefill_chunk_idle
                                                      : s->cfg.prefill_chunk_active;
@@ -3058,7 +3073,9 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
         double t_pf0 = sched_now_ms();
         uint32_t solo_need_p = (chunk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
         if (can_preempt) {
-            double budget_ms = (any_main_dec || (run_util_pf && any_main_pf)) ? 40.0 : 0.0;
+            double budget_ms = 0.0;
+            if (run_util_pf && any_main_dec) budget_ms = 20.0;
+            else if (any_main_dec || (run_util_pf && any_main_pf)) budget_ms = 40.0;
             prc = s->be.slot_prefill_slice(s->be.ctx, sl->slot_id,
                                            r->tokens + r->prefill_done, chunk,
                                            is_last, use_mtp_pf, budget_ms,
@@ -3072,6 +3089,8 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                                                is_last ? s->logits_buf : NULL);
             }
             double dt_pf = sched_now_ms() - t_pf0;
+            double debt_scale = run_util_pf ? 2.0 : 1.25;
+            double debt_cap   = run_util_pf ? 300.0 : 200.0;
             if (prc == 1) {
                 /* Yielded cleanly mid-layer-stack; resume after decode burst! */
                 s->pf_active_n         = 1u;
@@ -3081,8 +3100,8 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                 s->pf_active_last[0]   = is_last ? 1u : 0u;
                 s->pf_active_mtp[0]    = use_mtp_pf ? 1u : 0u;
                 if (any_main_dec) {
-                    double debt = dt_pf * 1.25;
-                    if (debt > 200.0) debt = 200.0;
+                    double debt = dt_pf * debt_scale;
+                    if (debt > debt_cap) debt = debt_cap;
                     s->pf_debt_ms = debt;
                 }
                 return 1;
@@ -3092,8 +3111,8 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
             if (prc == 0) {
                 if (use_mtp_pf) r->mtp_synced = true;
                 if (any_main_dec) {
-                    double debt = dt_pf * 1.25;
-                    if (debt > 200.0) debt = 200.0;
+                    double debt = dt_pf * debt_scale;
+                    if (debt > debt_cap) debt = debt_cap;
                     s->pf_debt_ms = debt;
                 }
             }

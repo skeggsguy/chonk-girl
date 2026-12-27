@@ -509,6 +509,40 @@ static void *s19_worker_fn(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    rec_t    rec;
+    uint32_t budget;
+    bool     closed;
+    int32_t  forced_tok;
+} s21_ctx_t;
+
+static bool s21_mask_fn(uint64_t req_id, uint8_t *mask, int32_t vocab, void *user) {
+    (void)req_id;
+    s21_ctx_t *c = (s21_ctx_t *)user;
+    if (!c->closed && c->rec.n_toks >= c->budget && c->forced_tok < vocab) {
+        memset(mask, 0, (size_t)vocab);
+        mask[c->forced_tok] = 1u;
+        return true;
+    }
+    return false;
+}
+
+static bool s21_mtp_allow_fn(uint64_t req_id, void *user) {
+    (void)req_id;
+    const s21_ctx_t *c = (const s21_ctx_t *)user;
+    if (c->closed) return true;
+    return c->rec.n_toks + 5u < c->budget;
+}
+
+static void s21_on_tok(uint64_t req_id, int32_t tok_id, bool is_done,
+                       chonk_finish_reason_t reason, uint32_t prompt_tokens,
+                       uint32_t cache_read_tokens, chonk_cache_source_t cache_source,
+                       void *user) {
+    s21_ctx_t *c = (s21_ctx_t *)user;
+    if (tok_id == c->forced_tok) c->closed = true;
+    on_tok(req_id, tok_id, is_done, reason, prompt_tokens, cache_read_tokens, cache_source, &c->rec);
+}
+
 int main(void) {
     int32_t prompt_a[512];
     for (int i = 0; i < 512; i++) prompt_a[i] = 100 + i;
@@ -2189,6 +2223,39 @@ int main(void) {
         printf("  [PASS] S20: max_tokens=UINT32_MAX clamped safely without wraparound or OOM\n");
     }
 
-    printf("test_scheduler: ALL 20 SCENARIOS PASSED\n");
+    /* ---- S21: Dynamic mtp_allow_fn enables MTP with conditional mask_fn ---- */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 2u, true);
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 1u, .enable_mtp = true, .mtp_k = 2u,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        s21_ctx_t ctx = { .budget = 10u, .closed = false, .forced_tok = 42 };
+        int32_t p[16];
+        for (int i = 0; i < 16; i++) p[i] = 500 + i;
+        chonk_sched_req_t rq = {
+            .prompt_tokens = p, .n_prompt = 16u, .max_tokens = 24u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .mask_fn = s21_mask_fn, .mtp_allow_fn = s21_mtp_allow_fn,
+            .on_token = s21_on_tok, .user = &ctx,
+        };
+        rq.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(ctx.rec.done && ctx.rec.n_toks == 24u);
+        assert(ctx.closed && ctx.rec.toks[10] == 42);
+        chonk_sched_stats_t st;
+        chonk_sched_get_stats(sc, &st);
+        assert(st.mtp_rounds >= 5u);
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+        printf("  [PASS] S21: dynamic mtp_allow_fn ran MTP (rounds=%llu) and enforced budget exact at tok[10]\n",
+               (unsigned long long)st.mtp_rounds);
+    }
+
+    printf("test_scheduler: ALL 21 SCENARIOS PASSED\n");
     return 0;
 }

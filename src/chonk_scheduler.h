@@ -77,6 +77,11 @@ enum {
 typedef bool (*chonk_sched_mask_fn)(uint64_t req_id, uint8_t *mask,
                                     int32_t vocab, void *user);
 
+/* Optional dynamic MTP eligibility hook. When set, overrides the default
+ * (mask_fn == NULL) gate so requests with conditional masks (e.g. Anthropic
+ * thinking.budget_tokens) still run Native MTP whenever no mask is imminent. */
+typedef bool (*chonk_sched_mtp_allow_fn)(uint64_t req_id, void *user);
+
 /* Called for every generated token (tok_id >= 0) and once on terminal event
  * (is_done = true, tok_id may be -1 if finished without emitting a new token). */
 typedef void (*chonk_sched_token_cb)(uint64_t              req_id,
@@ -234,8 +239,9 @@ typedef struct chonk_sched_req {
     chonk_sampler_params_t sampler;
     int32_t                stop_tokens[8];
     uint32_t               n_stop_tokens;
-    chonk_sched_mask_fn    mask_fn;        /* optional grammar mask hook */
-    chonk_sched_token_cb   on_token;       /* required callback          */
+    chonk_sched_mask_fn      mask_fn;        /* optional grammar/budget mask hook */
+    chonk_sched_mtp_allow_fn mtp_allow_fn;   /* optional dynamic MTP gate (NULL => mask_fn == NULL) */
+    chonk_sched_token_cb     on_token;       /* required callback          */
     void                  *user;
 } chonk_sched_req_t;
 
