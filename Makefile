@@ -68,19 +68,20 @@ GRAM_OBJ    := $(BUILD)/obj/chonk_grammar.o
 GRAM_BIN    := $(BUILD)/bin/test_grammar
 VISION_OBJ  := $(BUILD)/obj/chonk_vision.o
 VISION_BIN  := $(BUILD)/bin/test_vision
+MODEL_TEST_BIN := $(BUILD)/bin/test_model
 CLI_BIN     := $(BUILD)/bin/chonky-cli
 SRV_BIN     := $(BUILD)/bin/chonky-server
 
-.PHONY: all test test-asan test-tsan clean
+.PHONY: all test test-asan test-tsan coverage clean
 
 all: $(LIB_OBJ) $(CLI_BIN) $(SRV_BIN)
 
 clean:
-	rm -rf $(BUILD) build-asan build-tsan build-grammar
+	rm -rf $(BUILD) build-asan build-tsan build-cov build-grammar
 
 # Tier 1 tests: build then run (must stay < 256 MiB RAM and exit 0).
 # hw-bench and chonky-cli are BUILT here; only Tier 1 tests run here.
-test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CONTRACT_BIN) $(CHAT_BIN) $(GRAM_BIN) $(VISION_BIN) $(CLI_BIN) $(SRV_BIN)
+test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) $(DESK_BIN) $(KV_BIN) $(TOK_BIN) $(OPS_BIN) $(SCHED_BIN) $(CONTRACT_BIN) $(CHAT_BIN) $(GRAM_BIN) $(VISION_BIN) $(MODEL_TEST_BIN) $(CLI_BIN) $(SRV_BIN)
 	./$(TEST_BIN)
 	./$(TEST_METAL_BIN)
 	./$(SHELF_BIN)
@@ -94,18 +95,20 @@ test: $(TEST_BIN) $(TEST_METAL_BIN) $(HW_BENCH_BIN) $(SHELF_BIN) $(SAMPLER_BIN) 
 	./$(CHAT_BIN)
 	./$(GRAM_BIN)
 	./$(VISION_BIN)
+	./$(MODEL_TEST_BIN)
 	python3 tests/test_server.py
 	bash tests/test_gate.sh
 
 ASAN_FLAGS := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 TSAN_FLAGS := -g -O1 -fsanitize=thread -fno-omit-frame-pointer
+COV_FLAGS  := -O1 -g -fprofile-instr-generate -fcoverage-mapping
 
 test-asan:
 	$(MAKE) BUILD=build-asan SAN_FLAGS="$(ASAN_FLAGS)" \
 		build-asan/bin/test_gguf build-asan/bin/test_shelf build-asan/bin/test_sampler \
 		build-asan/bin/test_desk build-asan/bin/test_kv_pool build-asan/bin/test_tokenizer \
 		build-asan/bin/test_scheduler build-asan/bin/test_contract build-asan/bin/test_chat \
-		build-asan/bin/test_grammar
+		build-asan/bin/test_grammar build-asan/bin/chonky-server
 	./build-asan/bin/test_gguf
 	./build-asan/bin/test_shelf
 	./build-asan/bin/test_sampler
@@ -116,17 +119,53 @@ test-asan:
 	./build-asan/bin/test_contract
 	./build-asan/bin/test_chat
 	./build-asan/bin/test_grammar
+	CHONK_SERVER_BIN=./build-asan/bin/chonky-server python3 tests/test_server.py
 
 test-tsan:
 	$(MAKE) BUILD=build-tsan SAN_FLAGS="$(TSAN_FLAGS)" \
 		build-tsan/bin/test_shelf build-tsan/bin/test_desk \
 		build-tsan/bin/test_tokenizer build-tsan/bin/test_scheduler \
-		build-tsan/bin/test_contract
+		build-tsan/bin/test_contract build-tsan/bin/chonky-server
 	./build-tsan/bin/test_shelf
 	./build-tsan/bin/test_desk
 	./build-tsan/bin/test_tokenizer
 	./build-tsan/bin/test_scheduler
 	./build-tsan/bin/test_contract
+	CHONK_SERVER_BIN=./build-tsan/bin/chonky-server python3 tests/test_server.py
+
+coverage:
+	rm -rf build-cov/prof && mkdir -p build-cov/prof
+	$(MAKE) BUILD=build-cov SAN_FLAGS="$(COV_FLAGS)" \
+		build-cov/bin/test_gguf build-cov/bin/test_metal_smoke build-cov/bin/test_shelf \
+		build-cov/bin/test_sampler build-cov/bin/test_desk build-cov/bin/test_kv_pool \
+		build-cov/bin/test_tokenizer build-cov/bin/test_ops build-cov/bin/test_scheduler \
+		build-cov/bin/test_contract build-cov/bin/test_chat build-cov/bin/test_grammar \
+		build-cov/bin/test_vision build-cov/bin/test_model build-cov/bin/chonky-server
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_gguf
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_metal_smoke
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_shelf
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_sampler
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_desk
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_kv_pool
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_tokenizer
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_ops
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_scheduler
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_contract
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_chat
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_grammar
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_vision
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" ./build-cov/bin/test_model
+	LLVM_PROFILE_FILE="build-cov/prof/%p-%m.profraw" CHONK_SERVER_BIN=./build-cov/bin/chonky-server python3 tests/test_server.py
+	xcrun llvm-profdata merge -sparse build-cov/prof/*.profraw -o build-cov/all.profdata
+	xcrun llvm-cov report ./build-cov/bin/chonky-server \
+		-object ./build-cov/bin/test_gguf -object ./build-cov/bin/test_metal_smoke \
+		-object ./build-cov/bin/test_shelf -object ./build-cov/bin/test_sampler \
+		-object ./build-cov/bin/test_desk -object ./build-cov/bin/test_kv_pool \
+		-object ./build-cov/bin/test_tokenizer -object ./build-cov/bin/test_ops \
+		-object ./build-cov/bin/test_scheduler -object ./build-cov/bin/test_contract \
+		-object ./build-cov/bin/test_chat -object ./build-cov/bin/test_grammar \
+		-object ./build-cov/bin/test_vision -object ./build-cov/bin/test_model \
+		-instr-profile=build-cov/all.profdata --ignore-filename-regex='tests/|/opt/homebrew'
 
 $(LIB_OBJ): $(LIB_SRC) $(HEADERS) | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -222,6 +261,9 @@ $(VISION_BIN): $(VISION_OBJ) $(LIB_OBJ) tests/test_vision.c | $(BUILD)/bin
 
 $(MODEL_OBJ): src/chonk_model.c src/chonk_model.h src/chonk_ops.h src/chonk_metal.h src/chonk_desk.h src/chonk_gguf.h src/chonk_kv_pool.h src/chonk_sampler.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(MODEL_TEST_BIN): $(MODEL_OBJ) $(SCHED_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) tests/test_model.c | $(BUILD)/bin
+	$(CC) $(CFLAGS) $^ -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
 
 $(CLI_BIN): tools/chonky_cli.c $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) | $(BUILD)/bin
 	$(CC) $(CFLAGS) $^ $(PCRE2_LDFLAGS) $(JSONC_LDFLAGS) -lpthread -lm -o $@ $(METAL_FRAMEWORKS)

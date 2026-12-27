@@ -40,6 +40,16 @@ typedef struct {
     bool             fail_slab1;
     bool             fail_decode_batch2;
     int32_t          fail_decode_slot; /* >= 0: fail solo decode on this slot */
+    /* S22 streaming L2 shelf restore hooks & fault injection */
+    size_t           stream_kv_page_bytes;
+    uint32_t         stream_kv_writes;
+    uint32_t         stream_mtp_writes;
+    uint32_t         stream_alloc_kv_calls;
+    uint32_t         stream_set_ph_calls;
+    float            stream_last_ph[4];
+    bool             fail_alloc_kv_once;
+    int32_t          fail_write_kv_at_page; /* >= 0: fail write_kv_pages when page matches */
+    bool             fail_alloc_mtp_kv;
 } mock_be_t;
 
 static int mock_slab_alloc(uint32_t slab_idx, void *ctx) {
@@ -387,9 +397,91 @@ static int mb_mtp_commit_batch(void *ctx, const uint32_t *sids, const int32_t *i
     return 0;
 }
 
+static int mb_alloc_kv(void *ctx, uint32_t s, uint32_t np) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    m->stream_alloc_kv_calls++;
+    if (m->fail_alloc_kv_once) {
+        m->fail_alloc_kv_once = false;
+        return -1;
+    }
+    mb_reset(ctx, s);
+    if (chonk_kv_pool_alloc_pages(m->kv_pool, np, m->ptab[s]) != CHONK_KV_OK) return -1;
+    m->pages_alloc[s] = np;
+    m->seq_pos[s] = np * CHONK_KV_PAGE_TOKENS;
+    return 0;
+}
+
+static int mb_write_kv_pages(void *ctx, uint32_t s, uint32_t start_page,
+                             uint32_t np, const void *kv_buf) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    size_t pb = m->stream_kv_page_bytes ? m->stream_kv_page_bytes : MOCK_KV_BYTES;
+    if (start_page + np > m->pages_alloc[s]) return -1;
+    const uint8_t *src = (const uint8_t *)kv_buf;
+    for (uint32_t p = 0; p < np; p++) {
+        uint32_t idx = start_page + p;
+        if (m->fail_write_kv_at_page >= 0 && (int32_t)idx == m->fail_write_kv_at_page) {
+            return -1;
+        }
+        uint32_t val = 0;
+        memcpy(&val, src, sizeof(uint32_t));
+        /* Verify tail sentinel matches head value for large unaligned pages */
+        if (pb >= 2u * sizeof(uint32_t)) {
+            uint32_t tail = 0;
+            memcpy(&tail, src + pb - sizeof(uint32_t), sizeof(uint32_t));
+            if (tail != (val ^ 0xA5A55A5Au)) return -1;
+        }
+        m->kv_page_val[m->ptab[s][idx]] = val;
+        src += pb;
+        m->stream_kv_writes++;
+    }
+    return 0;
+}
+
+static int mb_export_kv_pages_stream(void *ctx, const uint32_t *ppages, uint32_t np, void *out) {
+    mock_be_t *m = (mock_be_t *)ctx;
+    size_t pb = m->stream_kv_page_bytes ? m->stream_kv_page_bytes : MOCK_KV_BYTES;
+    uint8_t *dst = (uint8_t *)out;
+    for (uint32_t p = 0; p < np; p++) {
+        uint32_t val = m->kv_page_val[ppages[p]];
+        uint32_t tail = val ^ 0xA5A55A5Au;
+        memset(dst, 0, pb);
+        memcpy(dst, &val, sizeof(uint32_t));
+        if (pb >= 2u * sizeof(uint32_t)) {
+            memcpy(dst + pb - sizeof(uint32_t), &tail, sizeof(uint32_t));
+        }
+        dst += pb;
+    }
+    g_lazy_kv_exports++;
+    return 0;
+}
+
+static int mb_alloc_mtp_kv(void *ctx, uint32_t s, uint32_t np) {
+    (void)s; (void)np;
+    mock_be_t *m = (mock_be_t *)ctx;
+    if (m->fail_alloc_mtp_kv) return -1;
+    return 0;
+}
+
+static int mb_write_mtp_kv_pages(void *ctx, uint32_t s, uint32_t start_page,
+                                 uint32_t np, const void *kv_buf) {
+    (void)s; (void)start_page; (void)kv_buf;
+    mock_be_t *m = (mock_be_t *)ctx;
+    m->stream_mtp_writes += np;
+    return 0;
+}
+
+static int mb_set_mtp_pending_h(void *ctx, uint32_t s, const float *ph) {
+    (void)s;
+    mock_be_t *m = (mock_be_t *)ctx;
+    m->stream_set_ph_calls++;
+    m->stream_last_ph[0] = ph[0];
+    return 0;
+}
+
 static void init_mock(mock_be_t *m, chonk_sched_backend_t *be, uint32_t n_slots, bool has_mtp) {
     memset(m, 0, sizeof(*m));
     m->fail_decode_slot = -1;
+    m->fail_write_kv_at_page = -1;
     chonk_kv_slab_callbacks_t cbs = { mock_slab_alloc, mock_slab_free, m };
     m->kv_pool = chonk_kv_pool_create(&cbs, 1u);
     chonk_kv_pool_set_max_slabs(m->kv_pool, 2u);
@@ -2256,6 +2348,180 @@ int main(void) {
                (unsigned long long)st.mtp_rounds);
     }
 
-    printf("test_scheduler: ALL 21 SCENARIOS PASSED\n");
+    /* ---- S22: Streaming L2 shelf restore (KV + MTP + >8MiB remainder + discard + faults) ---- */
+    {
+        char sdir[] = "/tmp/chonk_s22_shelf_XXXXXX";
+        assert(mkdtemp(sdir) != NULL);
+        chonk_shelf *sh = chonk_shelf_open(sdir, 64ULL * 1024ULL * 1024ULL, 0x522ULL, 1u);
+        assert(sh != NULL);
+
+        /* 3 pages * (3 MiB + 64 B) = 9 MiB + 192 B > 8 MiB CHONK_SHELF_CHUNK:
+         * forces chunk 1 = 8 MiB (2 direct pages + remainder) and chunk 2 = 1 MiB + 192 B
+         * (stitching partial remainder into page 2)! */
+        const size_t BIG_PB = 3u * 1024u * 1024u + 64u;
+        int32_t p[196];
+        for (int i = 0; i < 196; i++) p[i] = 900 + i;
+
+        /* Phase A: Populate & spill to L2 shelf via streaming-compatible exporter */
+        rec_t base_rec = {0};
+        {
+            mock_be_t mb; chonk_sched_backend_t be;
+            init_mock(&mb, &be, 2u, true);
+            mb.stream_kv_page_bytes = BIG_PB;
+            be.kv_page_bytes        = BIG_PB;
+            be.mtp_h_dim            = 1u;
+            be.mtp_kv_page_bytes    = 16u;
+            be.mtp_kv_pool          = mb_kv_pool;
+            be.export_kv_pages      = mb_export_kv_pages_stream;
+            be.get_mtp_ckpt         = mb_get_mtp_ckpt;
+            be.attach_mtp_ckpt      = mb_attach_mtp_ckpt;
+            be.export_mtp_kv_pages  = mb_export_mtp_kv_pages;
+            be.alloc_kv             = mb_alloc_kv;
+            be.write_kv_pages       = mb_write_kv_pages;
+            be.alloc_mtp_kv         = mb_alloc_mtp_kv;
+            be.write_mtp_kv_pages   = mb_write_mtp_kv_pages;
+            be.set_mtp_pending_h    = mb_set_mtp_pending_h;
+
+            chonk_sched_cfg_t cfg = {
+                .n_main_slots = 1u, .enable_mtp = true, .mtp_k = 2u, .shelf = sh,
+            };
+            chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+            assert(sc != NULL);
+            chonk_sched_req_t rq = {
+                .prompt_tokens = p, .n_prompt = 196u, .max_tokens = 8u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &base_rec,
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &rq, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(sc) > 0) {}
+            assert(base_rec.done && base_rec.n_toks == 8u);
+            /* SIGTERM flush spills L1 checkpoint + MTP state to L2 shelf! */
+            assert(chonk_sched_flush_shelf(sc) >= 1u);
+            chonk_sched_destroy(sc);
+            chonk_kv_pool_destroy(mb.kv_pool);
+        }
+
+        /* Phase B: Cold reboot -> streaming KV+MTP restore with alloc_kv retry on 1st call! */
+        {
+            mock_be_t mb; chonk_sched_backend_t be;
+            init_mock(&mb, &be, 3u, true);
+            mb.stream_kv_page_bytes = BIG_PB;
+            mb.fail_alloc_kv_once   = true; /* exercises retry via ensure_kv_free_pages_ex */
+            be.kv_page_bytes        = BIG_PB;
+            be.mtp_h_dim            = 1u;
+            be.mtp_kv_page_bytes    = 16u;
+            be.mtp_kv_pool          = mb_kv_pool;
+            be.export_kv_pages      = mb_export_kv_pages_stream;
+            be.get_mtp_ckpt         = mb_get_mtp_ckpt;
+            be.attach_mtp_ckpt      = mb_attach_mtp_ckpt;
+            be.export_mtp_kv_pages  = mb_export_mtp_kv_pages;
+            be.alloc_kv             = mb_alloc_kv;
+            be.write_kv_pages       = mb_write_kv_pages;
+            be.alloc_mtp_kv         = mb_alloc_mtp_kv;
+            be.write_mtp_kv_pages   = mb_write_mtp_kv_pages;
+            be.set_mtp_pending_h    = mb_set_mtp_pending_h;
+
+            chonk_sched_cfg_t cfg = {
+                .n_main_slots = 1u, .enable_mtp = true, .mtp_k = 2u, .shelf = sh,
+            };
+            chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+            assert(sc != NULL);
+
+            rec_t r_hit = {0};
+            chonk_sched_req_t rq = {
+                .prompt_tokens = p, .n_prompt = 196u, .max_tokens = 8u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &r_hit,
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &rq, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(sc) > 0) {}
+            assert(r_hit.done && r_hit.n_toks == 8u);
+            assert(r_hit.cache_src == CHONK_CACHE_L2_SHELF);
+            assert(r_hit.cache_read == 192u);
+            assert(mb.stream_alloc_kv_calls == 2u); /* 1 failed + 1 retry succeeded */
+            assert(mb.stream_kv_writes == 3u);
+            assert(mb.stream_mtp_writes == 3u);
+            assert(mb.stream_set_ph_calls == 1u);
+            assert(memcmp(r_hit.toks, base_rec.toks, 8u * sizeof(int32_t)) == 0);
+            chonk_sched_destroy(sc);
+            chonk_kv_pool_destroy(mb.kv_pool);
+        }
+
+        /* Phase C: Streaming KV restore WITHOUT MTP hooks -> exercises sched_shelf_discard_write! */
+        {
+            mock_be_t mb; chonk_sched_backend_t be;
+            init_mock(&mb, &be, 2u, false);
+            mb.stream_kv_page_bytes = BIG_PB;
+            be.kv_page_bytes        = BIG_PB;
+            be.alloc_kv             = mb_alloc_kv;
+            be.write_kv_pages       = mb_write_kv_pages;
+
+            chonk_sched_cfg_t cfg = { .n_main_slots = 1u, .shelf = sh };
+            chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+            assert(sc != NULL);
+
+            rec_t r_disc = {0};
+            chonk_sched_req_t rq = {
+                .prompt_tokens = p, .n_prompt = 196u, .max_tokens = 8u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &r_disc,
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &rq, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(sc) > 0) {}
+            assert(r_disc.done && r_disc.cache_src == CHONK_CACHE_L2_SHELF && r_disc.cache_read == 192u);
+            assert(memcmp(r_disc.toks, base_rec.toks, 8u * sizeof(int32_t)) == 0);
+            chonk_sched_destroy(sc);
+            chonk_kv_pool_destroy(mb.kv_pool);
+        }
+
+        /* Phase D: Mid-stream write_kv_pages error -> clean slot_reset + fallback to fresh prefill! */
+        {
+            mock_be_t mb; chonk_sched_backend_t be;
+            init_mock(&mb, &be, 2u, true);
+            mb.stream_kv_page_bytes  = BIG_PB;
+            mb.fail_write_kv_at_page = 2; /* fail on the remainder-stitched 3rd page! */
+            be.kv_page_bytes         = BIG_PB;
+            be.mtp_h_dim             = 1u;
+            be.mtp_kv_page_bytes     = 16u;
+            be.mtp_kv_pool           = mb_kv_pool;
+            be.alloc_kv              = mb_alloc_kv;
+            be.write_kv_pages        = mb_write_kv_pages;
+            be.alloc_mtp_kv          = mb_alloc_mtp_kv;
+            be.write_mtp_kv_pages    = mb_write_mtp_kv_pages;
+            be.set_mtp_pending_h     = mb_set_mtp_pending_h;
+
+            chonk_sched_cfg_t cfg = {
+                .n_main_slots = 1u, .enable_mtp = true, .mtp_k = 2u, .shelf = sh,
+            };
+            chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+            assert(sc != NULL);
+
+            rec_t r_err = {0};
+            chonk_sched_req_t rq = {
+                .prompt_tokens = p, .n_prompt = 196u, .max_tokens = 8u,
+                .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+                .on_token = on_tok, .user = &r_err,
+            };
+            rq.sampler.temp = 0.0f;
+            assert(chonk_sched_submit(sc, &rq, NULL) == CHONK_SCHED_OK);
+            while (chonk_sched_step(sc) > 0) {}
+            assert(r_err.done && r_err.n_toks == 8u);
+            assert(r_err.cache_src == CHONK_CACHE_MISS && r_err.cache_read == 0u);
+            assert(memcmp(r_err.toks, base_rec.toks, 8u * sizeof(int32_t)) == 0);
+            chonk_sched_destroy(sc);
+            chonk_kv_pool_destroy(mb.kv_pool);
+        }
+
+        chonk_shelf_close(sh);
+        char rm_cmd[256];
+        snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", sdir);
+        assert(system(rm_cmd) == 0);
+        printf("  [PASS] S22: streaming L2 shelf restore (>8MiB remainder + MTP + discard + alloc retry + fault fallback)\n");
+    }
+
+    printf("test_scheduler: ALL 22 SCENARIOS PASSED\n");
     return 0;
 }

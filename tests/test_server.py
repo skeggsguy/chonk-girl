@@ -806,7 +806,76 @@ def main():
                     vsrv.kill()
             shutil.rmtree(vision_shelf_dir, ignore_errors=True)
 
-        print("test_server.py: ALL 26 CONTRACT SCENARIOS PASSED")
+        # 27+28. CLI --help (usage), penalty clamping, vision error/overflow paths,
+        #        and --mock-mtp exercising on_sched_mtp_allow (thinking budget + grammar).
+        help_res = subprocess.run([BIN, "--help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert help_res.returncode == 0 and b"Usage:" in help_res.stdout + help_res.stderr
+
+        mtp_port = free_port()
+        mtp_shelf = tempfile.mkdtemp(prefix="chonk_test_mtp_srv_")
+        msrv = None
+        try:
+            msrv = start_server(mtp_port, mtp_shelf, extra=["--mock-mtp", "--utility-lane", "128"])
+
+            # Out-of-range frequency/presence penalties clamp safely to [-2.0, 2.0]
+            st, p_ok = req_json(mtp_port, "POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "hi"}],
+                "frequency_penalty": 5.0,
+                "presence_penalty": -5.0,
+                "max_tokens": 16,
+            })
+            assert st == 200 and p_ok["choices"][0]["message"]["content"] == "Hello world!"
+
+            # Async vision invalid base64 payload -> clean 400 via srv_pending_vision_fail
+            st, v_bad_b64 = req_json(mtp_port, "POST", "/v1/messages", {
+                "model": "nemochonk-nano",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "not$$valid=b64"}},
+                    {"type": "text", "text": "describe"},
+                ]}],
+            })
+            assert st == 400 and v_bad_b64["type"] == "error", (st, v_bad_b64)
+
+            # Async vision context overflow on utility lane -> 400 via srv_pending_vision_context_fail
+            st, v_over = req_json(mtp_port, "POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "overflow " * 200},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{TINY_PNG_B64}"}},
+                ]}],
+                "max_tokens": 8,
+            }, headers={"X-Lane": "utility"})
+            assert st == 400 and v_over["error"]["code"] == "context_length_exceeded", (st, v_over)
+
+            # Anthropic thinking with small budget_tokens exercises thinking_budget gate in on_sched_mtp_allow
+            st, mr1 = req_json(mtp_port, "POST", "/v1/messages", {
+                "model": "nemochonk-nano",
+                "max_tokens": 32,
+                "thinking": {"type": "enabled", "budget_tokens": 2},
+                "messages": [{"role": "user", "content": "think briefly"}],
+            })
+            assert st == 200, (st, mr1)
+
+            # Grammar request exercises rc->grammar -> false gate in on_sched_mtp_allow
+            st, mr2 = req_json(mtp_port, "POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "json_mode"}],
+                "response_format": {"type": "json_object"},
+                "max_tokens": 16,
+            })
+            assert st == 200 and json.loads(mr2["choices"][0]["message"]["content"]) == {"a": 1}
+
+            st, mh = req_json(mtp_port, "GET", "/health")
+            assert st == 200 and mh.get("mtp_rounds", 0) >= 1, mh
+        finally:
+            if msrv is not None and msrv.poll() is None:
+                msrv.send_signal(signal.SIGTERM)
+                try:
+                    msrv.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    msrv.kill()
+            shutil.rmtree(mtp_shelf, ignore_errors=True)
+
+        print("test_server.py: ALL 28 CONTRACT SCENARIOS PASSED")
     finally:
         if srv is not None and srv.poll() is None:
             srv.send_signal(signal.SIGTERM)

@@ -225,12 +225,54 @@ static void t_evict_refcount1(void) {
     chonk_kv_pool_destroy(p);
 }
 
+/* 6. chonk_prefix_retain_match pins every matched page in the pool so
+ * eviction cannot reclaim them until the caller releases them. */
+static void t_retain_match(void) {
+    chonk_kv_pool_t *p = chonk_kv_pool_create(&CB, CHONK_KV_MIN_WARM_SLABS);
+    chonk_prefix_tree_t *t = chonk_prefix_tree_create(p);
+
+    static int32_t toks[129];
+    for (int i = 0; i < 128; i++) toks[i] = 500 + i;
+    toks[128] = 9999;
+
+    uint32_t pp[2];
+    CHECK(chonk_kv_pool_alloc_pages(p, 2, pp) == CHONK_KV_OK, "alloc 2");
+    CHECK(chonk_prefix_insert(t, toks, 2, pp, NULL, true, 123) == CHONK_KV_OK, "ins 2");
+    chonk_kv_pool_release(p, pp[0]);
+    chonk_kv_pool_release(p, pp[1]);
+    CHECK(chonk_kv_pool_page_refcount(p, pp[0]) == 1 &&
+          chonk_kv_pool_page_refcount(p, pp[1]) == 1, "tree holds refcount 1");
+
+    chonk_prefix_match_t m;
+    CHECK(chonk_prefix_match(t, toks, 129, NULL, &m) == CHONK_KV_OK, "match 129");
+    CHECK(m.matched_pages == 2 && m.n_ppages == 2, "matched 2 pages");
+
+    /* Null-safe edge calls must be no-ops. */
+    chonk_prefix_retain_match(NULL, &m);
+    chonk_prefix_retain_match(t, NULL);
+
+    /* Retaining the match raises refcount to 2 and blocks eviction. */
+    chonk_prefix_retain_match(t, &m);
+    CHECK(chonk_kv_pool_page_refcount(p, pp[0]) == 2 &&
+          chonk_kv_pool_page_refcount(p, pp[1]) == 2, "retained refcount 2");
+    CHECK(chonk_prefix_evict_pages(t, 2, NULL, NULL) == 0, "pinned pages not evicted");
+
+    /* Releasing caller refs allows full eviction again. */
+    for (uint32_t i = 0; i < m.n_ppages; i++) chonk_kv_pool_release(p, m.ppages[i]);
+    chonk_prefix_match_free(&m);
+    CHECK(chonk_prefix_evict_pages(t, 2, NULL, NULL) == 2, "evicted after release");
+
+    chonk_prefix_tree_destroy(t);
+    chonk_kv_pool_destroy(p);
+}
+
 int main(void) {
     t_lazy_slabs();
     t_rollback();
     t_ckpt_match();
     t_image_exclusion();
     t_evict_refcount1();
+    t_retain_match();
     if (failures == 0) {
         printf("test_kv_pool: ALL PASS\n");
         return 0;

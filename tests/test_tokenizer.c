@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static int failures = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { \
@@ -268,6 +269,130 @@ static void t_concurrent_encode(void)
     chonk_tok_destroy(tok);
 }
 
+/* Minimal GGUF v3 binary write helpers for testing chonk_tok_load_gguf(). */
+static void wr_u32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static void wr_u64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
+static void wr_str(FILE *f, const char *s) {
+    uint64_t l = (uint64_t)strlen(s);
+    wr_u64(f, l);
+    if (l > 0) fwrite(s, 1, (size_t)l, f);
+}
+
+/* 8. chonk_tok_load_gguf() round-trip, bos/eos getters, gguf_skip_val coverage,
+ *    duplicate-key handling, and malformed GGUF rejection. */
+static void t_load_gguf(void)
+{
+    for (int i = 0; i < 256; i++) tok_list[i] = base_tok[i];
+    for (int i = 0; i < 20; i++) tok_list[256 + i] = piece_tok[i];
+    tok_list[ID_CTRL_A] = "[CTRL_A]";
+    tok_list[ID_CTRL_B] = "[CTRL_B]";
+    memset(tok_types, 0, sizeof(tok_types));
+    tok_types[ID_CTRL_A] = 3;
+    tok_types[ID_CTRL_B] = 3;
+
+    char path[] = "/tmp/chonk_test_tok_XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0, "mkstemp valid gguf");
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "wb");
+    CHECK(f != NULL, "fdopen valid gguf");
+    if (!f) { close(fd); unlink(path); return; }
+
+    /* Write header: magic="GGUF", version=3, n_tensors=0, n_kv=12 (includes
+     * extra scalar/string/array/nested-array keys for gguf_skip_val + dup tokens). */
+    wr_u32(f, 0x46554747u);
+    wr_u32(f, 3u);
+    wr_u64(f, 0u);
+    wr_u64(f, 12u);
+
+    /* KV 1: extra uint8 scalar to skip */
+    wr_str(f, "general.extra_u8"); wr_u32(f, 0u);
+    uint8_t b1 = 7; fwrite(&b1, 1, 1, f);
+    /* KV 2: extra string to skip */
+    wr_str(f, "general.architecture"); wr_u32(f, 8u); wr_str(f, "nemochonk");
+    /* KV 3: extra scalar array (uint32[2]) to skip */
+    wr_str(f, "general.extra_u32_arr"); wr_u32(f, 9u); wr_u32(f, 4u); wr_u64(f, 2u);
+    wr_u32(f, 11u); wr_u32(f, 22u);
+    /* KV 4: extra string array (str[2]) to skip (recursive gguf_skip_val) */
+    wr_str(f, "general.extra_str_arr"); wr_u32(f, 9u); wr_u32(f, 8u); wr_u64(f, 2u);
+    wr_str(f, "skip_a"); wr_str(f, "skip_b");
+    /* KV 5: first tokenizer.ggml.tokens (will be replaced by KV 6 to test dup free) */
+    wr_str(f, "tokenizer.ggml.tokens"); wr_u32(f, 9u); wr_u32(f, 8u); wr_u64(f, 1u);
+    wr_str(f, "stale");
+    /* KV 6: real tokenizer.ggml.tokens */
+    wr_str(f, "tokenizer.ggml.tokens"); wr_u32(f, 9u); wr_u32(f, 8u); wr_u64(f, NVOCAB);
+    for (uint32_t i = 0; i < NVOCAB; i++) wr_str(f, tok_list[i]);
+    /* KV 7: tokenizer.ggml.token_type */
+    wr_str(f, "tokenizer.ggml.token_type"); wr_u32(f, 9u); wr_u32(f, 5u); wr_u64(f, NVOCAB);
+    fwrite(tok_types, sizeof(int32_t), NVOCAB, f);
+    /* KV 8: first merges (replaced by KV 9 to test dup free) */
+    wr_str(f, "tokenizer.ggml.merges"); wr_u32(f, 9u); wr_u32(f, 8u); wr_u64(f, 1u);
+    wr_str(f, "a b");
+    /* KV 9: real merges */
+    wr_str(f, "tokenizer.ggml.merges"); wr_u32(f, 9u); wr_u32(f, 8u); wr_u64(f, 20u);
+    for (uint32_t i = 0; i < 20u; i++) wr_str(f, merge_tab[i]);
+    /* KV 10: pre */
+    wr_str(f, "tokenizer.ggml.pre"); wr_u32(f, 8u); wr_str(f, "tekken-num3");
+    /* KV 11: bos_token_id */
+    wr_str(f, "tokenizer.ggml.bos_token_id"); wr_u32(f, 4u); wr_u32(f, (uint32_t)ID_CTRL_A);
+    /* KV 12: eos_token_id */
+    wr_str(f, "tokenizer.ggml.eos_token_id"); wr_u32(f, 4u); wr_u32(f, (uint32_t)ID_CTRL_B);
+    fclose(f);
+
+    chonk_tokenizer_t *tok = chonk_tok_load_gguf(path);
+    CHECK(tok != NULL, "chonk_tok_load_gguf succeeded");
+    if (tok) {
+        CHECK(chonk_tok_bos_id(tok) == ID_CTRL_A, "bos_id=%d want %d", chonk_tok_bos_id(tok), ID_CTRL_A);
+        CHECK(chonk_tok_eos_id(tok) == ID_CTRL_B, "eos_id=%d want %d", chonk_tok_eos_id(tok), ID_CTRL_B);
+        int32_t ids[16]; size_t n = 0;
+        CHECK(chonk_tok_encode(tok, "theand", 6, true, false, ids, 16, &n) == 0
+              && n == 3 && ids[0] == ID_CTRL_A && ids[1] == ID_THE && ids[2] == ID_AND,
+              "gguf tok encode with add_bos: n=%zu ids=[%d,%d,%d]", n, ids[0], ids[1], ids[2]);
+        chonk_tok_destroy(tok);
+    }
+    unlink(path);
+
+    /* NULL & nonexistent paths */
+    CHECK(chonk_tok_load_gguf(NULL) == NULL, "null path rejected");
+    CHECK(chonk_tok_load_gguf("/tmp/chonk_nonexistent_tok_999.gguf") == NULL, "missing file rejected");
+    CHECK(chonk_tok_bos_id(NULL) == -1 && chonk_tok_eos_id(NULL) == -1, "null bos/eos == -1");
+
+    /* Malformed GGUF 1: bad magic */
+    char bad1[] = "/tmp/chonk_test_tok_bad1_XXXXXX";
+    fd = mkstemp(bad1);
+    if (fd >= 0) {
+        f = fdopen(fd, "wb");
+        wr_u32(f, 0xDEADBEEFu); wr_u32(f, 3u); wr_u64(f, 0u); wr_u64(f, 0u);
+        fclose(f);
+        CHECK(chonk_tok_load_gguf(bad1) == NULL, "bad magic rejected");
+        unlink(bad1);
+    }
+
+    /* Malformed GGUF 2: truncated tokens array / oversized count */
+    char bad2[] = "/tmp/chonk_test_tok_bad2_XXXXXX";
+    fd = mkstemp(bad2);
+    if (fd >= 0) {
+        f = fdopen(fd, "wb");
+        wr_u32(f, 0x46554747u); wr_u32(f, 3u); wr_u64(f, 0u); wr_u64(f, 1u);
+        wr_str(f, "tokenizer.ggml.tokens"); wr_u32(f, 9u); wr_u32(f, 8u); wr_u64(f, (1u << 23));
+        fclose(f);
+        CHECK(chonk_tok_load_gguf(bad2) == NULL, "oversized tokens array rejected");
+        unlink(bad2);
+    }
+
+    /* Malformed GGUF 3: truncated skip_val string past EOF */
+    char bad3[] = "/tmp/chonk_test_tok_bad3_XXXXXX";
+    fd = mkstemp(bad3);
+    if (fd >= 0) {
+        f = fdopen(fd, "wb");
+        wr_u32(f, 0x46554747u); wr_u32(f, 3u); wr_u64(f, 0u); wr_u64(f, 1u);
+        wr_str(f, "general.trunc"); wr_u32(f, 8u); wr_u64(f, 999999u);
+        fclose(f);
+        CHECK(chonk_tok_load_gguf(bad3) == NULL, "truncated skip string rejected");
+        unlink(bad3);
+    }
+}
+
 int main(void)
 {
     build_base_tokens();
@@ -277,6 +402,7 @@ int main(void)
     t_utf8_stream();
     t_invalid_utf8_encode();
     t_concurrent_encode();
+    t_load_gguf();
     if (failures == 0) { printf("test_tokenizer: ALL PASSED\n"); return 0; }
     printf("test_tokenizer: %d FAILURES\n", failures);
     return 1;

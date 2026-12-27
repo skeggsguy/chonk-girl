@@ -1762,7 +1762,33 @@ int main(void) {
         chonk_buf_free(bqi); chonk_buf_free(bwi); chonk_buf_free(bsc); chonk_buf_free(btk);
     }
 
-    printf("test_ops: ALL 37 KERNELS PASSED\n");
+    /* chonk_ops_concat2: [T, D] + [T, D] -> [T, 2D] exact parity vs CPU ref */
+    {
+        const uint32_t CT = 19u, CD = 73u;
+        chonk_metal_buffer *ba = chonk_buf_new(ctx, (size_t)CT * CD * sizeof(float));
+        chonk_metal_buffer *bb = chonk_buf_new(ctx, (size_t)CT * CD * sizeof(float));
+        chonk_metal_buffer *bo = chonk_buf_new(ctx, (size_t)CT * 2u * CD * sizeof(float));
+        assert(ba && bb && bo);
+        float *pa = (float *)chonk_buf_ptr(ba);
+        float *pb = (float *)chonk_buf_ptr(bb);
+        for (size_t i = 0; i < (size_t)CT * CD; i++) {
+            pa[i] = frand();
+            pb[i] = frand();
+        }
+        chonk_metal_cmd *ccmd = chonk_metal_cmd_begin(ctx, true);
+        assert(chonk_ops_concat2(ops, ccmd, arg(ba), arg(bb), arg(bo), CT, CD));
+        assert(chonk_metal_cmd_commit_sync(ccmd, NULL));
+        chonk_metal_cmd_free(ccmd);
+        const float *po = (const float *)chonk_buf_ptr(bo);
+        for (uint32_t t = 0; t < CT; t++) {
+            assert(memcmp(po + (size_t)t * (2u * CD),      pa + (size_t)t * CD, CD * sizeof(float)) == 0);
+            assert(memcmp(po + (size_t)t * (2u * CD) + CD, pb + (size_t)t * CD, CD * sizeof(float)) == 0);
+        }
+        chonk_buf_free(ba); chonk_buf_free(bb); chonk_buf_free(bo);
+        printf("  concat2 (T=%u D=%u memcmp==0)\n", CT, CD);
+    }
+
+    printf("test_ops: ALL 38 KERNELS PASSED\n");
 
     chonk_ops_free(ops);
     chonk_metal_free(ctx);

@@ -65,6 +65,12 @@ struct chonk_vision {
     bool   allow_remote_urls;
     bool   loaded;
     size_t gpu_bytes;
+    uint32_t dim;
+    uint32_t ff_dim;
+    uint32_t n_layers;
+    uint32_t n_heads;
+    uint32_t head_dim;
+    uint32_t proj_dim;
 
     /* Dedicated Metal objects (allocated lazily on first encode). */
     id<MTLDevice>               device;
@@ -526,7 +532,19 @@ static int vis_ensure_loaded(chonk_vision_t *v) {
             "v.blk.%u.ffn_gate.weight", "v.blk.%u.ffn_up.weight",
             "v.blk.%u.ffn_down.weight"
         };
+        uint32_t n_layers = 0u;
         for (uint32_t l = 0; l < VIS_LAYERS; l++) {
+            char probe[64];
+            snprintf(probe, sizeof(probe), blk_names[0], l);
+            if (!chonk_gguf_find_tensor(g, probe)) break;
+            n_layers = l + 1u;
+        }
+        if (n_layers == 0u) {
+            fprintf(stderr, "chonk_vision: missing tensor v.blk.0.ln1.weight\n");
+            chonk_gguf_free(g);
+            return -1;
+        }
+        for (uint32_t l = 0; l < n_layers; l++) {
             size_t *offs[9] = {
                 &v->blk[l].ln1, &v->blk[l].ln2,
                 &v->blk[l].q, &v->blk[l].k, &v->blk[l].v, &v->blk[l].o,
@@ -550,6 +568,24 @@ static int vis_ensure_loaded(chonk_vision_t *v) {
                 total = align256(total + (size_t)blk_t[l][k]->nbytes);
             }
         }
+
+        uint32_t dim = (uint32_t)fixed[1].t->ne[0];
+        uint32_t proj_dim = (uint32_t)fixed[6].t->ne[0];
+        uint32_t ff_dim = (uint32_t)blk_t[0][6]->ne[1];
+        if (dim == 0u || (dim % VIS_HEAD_DIM) != 0u ||
+            ff_dim == 0u || (ff_dim % 4u) != 0u ||
+            proj_dim == 0u || (proj_dim % 4u) != 0u) {
+            fprintf(stderr, "chonk_vision: unsupported tensor dims D=%u FF=%u PROJ=%u\n",
+                    dim, ff_dim, proj_dim);
+            chonk_gguf_free(g);
+            return -1;
+        }
+        v->dim = dim;
+        v->ff_dim = ff_dim;
+        v->n_layers = n_layers;
+        v->head_dim = VIS_HEAD_DIM;
+        v->n_heads = dim / VIS_HEAD_DIM;
+        v->proj_dim = proj_dim;
 
         /* Initialize dedicated Metal device, queue, and shaders. */
         v->device = MTLCreateSystemDefaultDevice();
@@ -607,7 +643,7 @@ static int vis_ensure_loaded(chonk_vision_t *v) {
                             (size_t)fixed[i].t->nbytes, fixed[i].t->file_offset) != 0)
                 ok = false;
         }
-        for (uint32_t l = 0; l < VIS_LAYERS && ok; l++) {
+        for (uint32_t l = 0; l < v->n_layers && ok; l++) {
             size_t offs[9] = {
                 v->blk[l].ln1, v->blk[l].ln2,
                 v->blk[l].q, v->blk[l].k, v->blk[l].v, v->blk[l].o,
@@ -693,24 +729,29 @@ int chonk_vision_encode_bytes(chonk_vision_t *v,
         const uint32_t py = ny / VIS_MERGE_SIZE;
         const uint32_t N_m = px * py;
 
+        const uint32_t D = v->dim ? v->dim : VIS_D;
+        const uint32_t FF = v->ff_dim ? v->ff_dim : VIS_FF;
+        const uint32_t NL = v->n_layers ? v->n_layers : VIS_LAYERS;
+        const uint32_t NH = v->n_heads ? v->n_heads : VIS_HEADS;
+        const uint32_t HD = v->head_dim ? v->head_dim : VIS_HEAD_DIM;
+        const uint32_t PD = v->proj_dim ? v->proj_dim : VIS_PROJ_DIM;
+
         /* Scratch GPU buffers (scoped to this encode call -> freed immediately after!). */
-        id<MTLBuffer> buf_x    = [v->device newBufferWithLength:(size_t)N * VIS_D * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_norm = [v->device newBufferWithLength:(size_t)N * VIS_D * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_q    = [v->device newBufferWithLength:(size_t)N * VIS_D * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_k    = [v->device newBufferWithLength:(size_t)N * VIS_D * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_v    = [v->device newBufferWithLength:(size_t)N * VIS_D * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_att  = [v->device newBufferWithLength:(size_t)N * VIS_D * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_gate = [v->device newBufferWithLength:(size_t)N * VIS_FF * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_up   = [v->device newBufferWithLength:(size_t)N * VIS_FF * sizeof(float) options:MTLResourceStorageModeShared];
-        /* Patch extraction input: [N, 3*14*14=588] F32; padded to 608 for float4 alignment?
-         * Actually do exact patch conv on CPU (588 * 2048 per patch is fast for small/medium,
-         * or pad kernel to 588? Notice 588 % 4 == 0! 588 / 4 = 147 exact float4s!). */
+        id<MTLBuffer> buf_x    = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_norm = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_q    = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_k    = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_v    = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_att  = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_gate = [v->device newBufferWithLength:(size_t)N * FF * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_up   = [v->device newBufferWithLength:(size_t)N * FF * sizeof(float) options:MTLResourceStorageModeShared];
+        /* Patch extraction input: [N, 3*14*14=588] F32 (588 % 4 == 0). */
         const uint32_t P_IN = 3u * VIS_PATCH_SIZE * VIS_PATCH_SIZE; /* 588, divisible by 4! */
         id<MTLBuffer> buf_pin  = [v->device newBufferWithLength:(size_t)N * P_IN * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_unf  = [v->device newBufferWithLength:(size_t)N_m * (VIS_D * 4u) * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_mrg  = [v->device newBufferWithLength:(size_t)N_m * VIS_D * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_p1   = [v->device newBufferWithLength:(size_t)N_m * VIS_PROJ_DIM * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_p2   = [v->device newBufferWithLength:(size_t)N_m * VIS_PROJ_DIM * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_unf  = [v->device newBufferWithLength:(size_t)N_m * (D * 4u) * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_mrg  = [v->device newBufferWithLength:(size_t)N_m * D * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_p1   = [v->device newBufferWithLength:(size_t)N_m * PD * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_p2   = [v->device newBufferWithLength:(size_t)N_m * PD * sizeof(float) options:MTLResourceStorageModeShared];
 
         if (!buf_x || !buf_norm || !buf_q || !buf_k || !buf_v || !buf_att ||
             !buf_gate || !buf_up || !buf_pin || !buf_unf || !buf_mrg || !buf_p1 || !buf_p2) {
@@ -718,7 +759,7 @@ int chonk_vision_encode_bytes(chonk_vision_t *v,
             return -1;
         }
 
-        /* Pack patches [N, 3, 14, 14] into buf_pin so v.patch_embd.weight [2048, 588] F32
+        /* Pack patches [N, 3, 14, 14] into buf_pin so v.patch_embd.weight [D, 588] F32
          * runs directly through vis_linear_f32 on GPU! */
         float *pin = (float *)[buf_pin contents];
         const size_t hw = (size_t)w * h;
@@ -741,28 +782,28 @@ int chonk_vision_encode_bytes(chonk_vision_t *v,
         id<MTLCommandBuffer> cb = [v->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-        /* 1. Patch embedding linear [N, 588] -> [N, 2048] + pre_ln */
+        /* 1. Patch embedding linear [N, 588] -> [N, D] + pre_ln */
         enc_linear(enc, v, true, buf_pin, v->weights_buf, v->off_patch_embd,
-                   buf_norm, N, P_IN, VIS_D);
-        enc_rms(enc, v, buf_norm, v->weights_buf, v->off_pre_ln, buf_x, N, VIS_D);
+                   buf_norm, N, P_IN, D);
+        enc_rms(enc, v, buf_norm, v->weights_buf, v->off_pre_ln, buf_x, N, D);
 
-        /* 2. 30 Pixtral Transformer blocks */
-        const float freq_scale_odd = powf(VIS_ROPE_THETA, -2.0f / (float)VIS_HEAD_DIM);
-        const uint32_t rope_pairs = VIS_HEADS * (VIS_HEAD_DIM / 2u);
+        /* 2. Pixtral Transformer blocks */
+        const float freq_scale_odd = powf(VIS_ROPE_THETA, -2.0f / (float)HD);
+        const uint32_t rope_pairs = NH * (HD / 2u);
         const vis_args_rope_t a_rope = {
-            N, VIS_HEADS, VIS_HEAD_DIM, nx, VIS_ROPE_THETA, freq_scale_odd, 0, 0
+            N, NH, HD, nx, VIS_ROPE_THETA, freq_scale_odd, 0, 0
         };
         const vis_args_mha_t a_mha = {
-            N, VIS_HEADS, VIS_HEAD_DIM, 1.0f / sqrtf((float)VIS_HEAD_DIM)
+            N, NH, HD, 1.0f / sqrtf((float)HD)
         };
-        const vis_args_elem_t a_add = { N * VIS_D, 0, 0, 0 };
-        const vis_args_elem_t a_silu = { N * VIS_FF, 0, 0, 0 };
+        const vis_args_elem_t a_add = { N * D, 0, 0, 0 };
+        const vis_args_elem_t a_silu = { N * FF, 0, 0, 0 };
 
-        for (uint32_t l = 0; l < VIS_LAYERS; l++) {
-            enc_rms(enc, v, buf_x, v->weights_buf, v->blk[l].ln1, buf_norm, N, VIS_D);
-            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].q, buf_q, N, VIS_D, VIS_D);
-            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].k, buf_k, N, VIS_D, VIS_D);
-            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].v, buf_v, N, VIS_D, VIS_D);
+        for (uint32_t l = 0; l < NL; l++) {
+            enc_rms(enc, v, buf_x, v->weights_buf, v->blk[l].ln1, buf_norm, N, D);
+            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].q, buf_q, N, D, D);
+            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].k, buf_k, N, D, D);
+            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].v, buf_v, N, D, D);
 
             /* 2D RoPE on Q and K */
             [enc setComputePipelineState:v->pso_rope_2d];
@@ -780,61 +821,61 @@ int chonk_vision_encode_bytes(chonk_vision_t *v,
             [enc setBuffer:buf_v offset:0 atIndex:2];
             [enc setBuffer:buf_att offset:0 atIndex:3];
             [enc setBytes:&a_mha length:sizeof(a_mha) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(VIS_HEADS, N, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(NH, N, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
             /* attn_out + residual */
-            enc_linear(enc, v, false, buf_att, v->weights_buf, v->blk[l].o, buf_norm, N, VIS_D, VIS_D);
+            enc_linear(enc, v, false, buf_att, v->weights_buf, v->blk[l].o, buf_norm, N, D, D);
             [enc setComputePipelineState:v->pso_add];
             [enc setBuffer:buf_x offset:0 atIndex:0];
             [enc setBuffer:buf_norm offset:0 atIndex:1];
             [enc setBytes:&a_add length:sizeof(a_add) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(N * VIS_D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreads:MTLSizeMake(N * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             /* SwiGLU FFN + residual */
-            enc_rms(enc, v, buf_x, v->weights_buf, v->blk[l].ln2, buf_norm, N, VIS_D);
-            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].gate, buf_gate, N, VIS_D, VIS_FF);
-            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].up,   buf_up,   N, VIS_D, VIS_FF);
+            enc_rms(enc, v, buf_x, v->weights_buf, v->blk[l].ln2, buf_norm, N, D);
+            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].gate, buf_gate, N, D, FF);
+            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].up,   buf_up,   N, D, FF);
 
             [enc setComputePipelineState:v->pso_silu_mul];
             [enc setBuffer:buf_gate offset:0 atIndex:0];
             [enc setBuffer:buf_up   offset:0 atIndex:1];
             [enc setBuffer:buf_gate offset:0 atIndex:2];
             [enc setBytes:&a_silu length:sizeof(a_silu) atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(N * VIS_FF, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreads:MTLSizeMake(N * FF, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            enc_linear(enc, v, false, buf_gate, v->weights_buf, v->blk[l].down, buf_norm, N, VIS_FF, VIS_D);
+            enc_linear(enc, v, false, buf_gate, v->weights_buf, v->blk[l].down, buf_norm, N, FF, D);
             [enc setComputePipelineState:v->pso_add];
             [enc setBuffer:buf_x offset:0 atIndex:0];
             [enc setBuffer:buf_norm offset:0 atIndex:1];
             [enc setBytes:&a_add length:sizeof(a_add) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(N * VIS_D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreads:MTLSizeMake(N * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
-        /* 3. mm.input_norm -> 2x2 patch merger unfold -> mm.patch_merger.weight [2048, 8192] F32 */
-        enc_rms(enc, v, buf_x, v->weights_buf, v->off_mm_input_norm, buf_norm, N, VIS_D);
+        /* 3. mm.input_norm -> 2x2 patch merger unfold -> mm.patch_merger.weight [D, 4*D] F32 */
+        enc_rms(enc, v, buf_x, v->weights_buf, v->off_mm_input_norm, buf_norm, N, D);
 
-        vis_args_unfold_t a_unf = { nx, ny, VIS_D, 0 };
+        vis_args_unfold_t a_unf = { nx, ny, D, 0 };
         [enc setComputePipelineState:v->pso_unfold];
         [enc setBuffer:buf_norm offset:0 atIndex:0];
         [enc setBuffer:buf_unf  offset:0 atIndex:1];
         [enc setBytes:&a_unf length:sizeof(a_unf) atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(VIS_D, N_m, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc dispatchThreads:MTLSizeMake(D, N_m, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
         enc_linear(enc, v, true, buf_unf, v->weights_buf, v->off_mm_merger,
-                   buf_mrg, N_m, VIS_D * 4u, VIS_D);
+                   buf_mrg, N_m, D * 4u, D);
 
         /* 4. Projector: mm.1 (BF16) -> GELU -> mm.2 (BF16) */
         enc_linear(enc, v, false, buf_mrg, v->weights_buf, v->off_mm_1,
-                   buf_p1, N_m, VIS_D, VIS_PROJ_DIM);
+                   buf_p1, N_m, D, PD);
 
-        vis_args_elem_t a_gelu = { N_m * VIS_PROJ_DIM, 0, 0, 0 };
+        vis_args_elem_t a_gelu = { N_m * PD, 0, 0, 0 };
         [enc setComputePipelineState:v->pso_gelu];
         [enc setBuffer:buf_p1 offset:0 atIndex:0];
         [enc setBytes:&a_gelu length:sizeof(a_gelu) atIndex:1];
-        [enc dispatchThreads:MTLSizeMake(N_m * VIS_PROJ_DIM, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc dispatchThreads:MTLSizeMake(N_m * PD, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         enc_linear(enc, v, false, buf_p1, v->weights_buf, v->off_mm_2,
-                   buf_p2, N_m, VIS_PROJ_DIM, VIS_PROJ_DIM);
+                   buf_p2, N_m, PD, PD);
 
         [enc endEncoding];
         [cb commit];
@@ -846,28 +887,28 @@ int chonk_vision_encode_bytes(chonk_vision_t *v,
 
         /* 5. Insert [IMG_BREAK] token after each merged row 0 .. py-2. */
         const uint32_t n_out = N_m + (py > 0u ? (py - 1u) : 0u);
-        float *out = (float *)malloc((size_t)n_out * VIS_PROJ_DIM * sizeof(float));
+        float *out = (float *)malloc((size_t)n_out * PD * sizeof(float));
         if (!out) return -1;
 
         const float *p2 = (const float *)[buf_p2 contents];
         const float *img_break = (const float *)((const uint8_t *)[v->weights_buf contents] + v->off_img_break);
         uint32_t dst_row = 0;
         for (uint32_t r = 0; r < py; r++) {
-            memcpy(out + (size_t)dst_row * VIS_PROJ_DIM,
-                   p2 + (size_t)(r * px) * VIS_PROJ_DIM,
-                   (size_t)px * VIS_PROJ_DIM * sizeof(float));
+            memcpy(out + (size_t)dst_row * PD,
+                   p2 + (size_t)(r * px) * PD,
+                   (size_t)px * PD * sizeof(float));
             dst_row += px;
             if (r + 1u < py) {
-                memcpy(out + (size_t)dst_row * VIS_PROJ_DIM,
+                memcpy(out + (size_t)dst_row * PD,
                        img_break,
-                       VIS_PROJ_DIM * sizeof(float));
+                       PD * sizeof(float));
                 dst_row += 1u;
             }
         }
 
         *out_embds = out;
         *out_n_tokens = n_out;
-        *out_dim = VIS_PROJ_DIM;
+        *out_dim = PD;
         return 0;
     }
 }

@@ -251,12 +251,132 @@ static void t_262k_latency(void) {
     CHECK(sp_mismatch == 0, "R6-7 sparse vs dense spec_verify mismatches: %d", sp_mismatch);
 }
 
+/* 6. 30-bucket linear-time top_p fallback (high-entropy > stack_cap distribution)
+ *    + exact parity vs naive full-sort CPU reference. */
+typedef struct { float p; int32_t id; } ref_pair_t;
+static int ref_pair_desc(const void *a, const void *b) {
+    const ref_pair_t *pa = (const ref_pair_t *)a, *pb = (const ref_pair_t *)b;
+    if (pa->p != pb->p) return (pa->p < pb->p) ? 1 : -1;
+    return (pa->id > pb->id) ? 1 : -1;
+}
+
+static void t_top_p_bucket_fallback(void) {
+    enum { V = 8192 };
+    static float logits[V], probs[V];
+    static ref_pair_t ref[V];
+    /* 4096 near-equal top logits spread slightly across [10.0, 9.0] plus tail:
+     * forces fast-pass sparse candidate overflow (> CHONK_SPARSE_PROB_CAP=2048)
+     * into the 30-bucket linear-time exact top_p fallback! */
+    for (int i = 0; i < V; i++) {
+        if (i < 4096) logits[i] = 10.0f - (float)i * (1.0f / 4096.0f);
+        else          logits[i] = 5.0f - (float)(i - 4096) * 0.002f;
+    }
+    chonk_sampler_params_t p = chonk_sampler_params_default();
+    p.temp = 1.0f; p.top_k = 0; p.min_p = 0.0f; p.top_p = 0.85f;
+    CHECK(chonk_sampler_probs(logits, V, &p, NULL, 0, NULL, probs) == 0, "bucket top_p rc");
+
+    /* Naive exact reference */
+    double z = 0.0;
+    for (int i = 0; i < V; i++) {
+        ref[i].p = expf(logits[i] - 10.0f);
+        ref[i].id = i;
+        z += (double)ref[i].p;
+    }
+    for (int i = 0; i < V; i++) ref[i].p = (float)((double)ref[i].p / z);
+    qsort(ref, V, sizeof(ref[0]), ref_pair_desc);
+    double cum = 0.0;
+    int cut = V;
+    for (int i = 0; i < V; i++) {
+        cum += (double)ref[i].p;
+        if (cum >= 0.85) { cut = i + 1; break; }
+    }
+    static float ref_probs[V];
+    memset(ref_probs, 0, sizeof(ref_probs));
+    double z_cut = 0.0;
+    for (int i = 0; i < cut; i++) z_cut += (double)ref[i].p;
+    for (int i = 0; i < cut; i++) ref_probs[ref[i].id] = (float)((double)ref[i].p / z_cut);
+
+    double sum_p = 0.0, max_diff = 0.0;
+    int surv_diff = 0;
+    for (int i = 0; i < V; i++) {
+        sum_p += (double)probs[i];
+        double d = fabs((double)probs[i] - (double)ref_probs[i]);
+        if (d > max_diff) max_diff = d;
+        if ((probs[i] > 0.0f) != (ref_probs[i] > 0.0f)) surv_diff++;
+    }
+    CHECK(fabs(sum_p - 1.0) < 1e-4, "bucket top_p sum=%f", sum_p);
+    CHECK(surv_diff <= 1, "bucket top_p survivor boundary diff=%d", surv_diff);
+    CHECK(max_diff < 1e-4, "bucket top_p max_diff=%e", max_diff);
+
+    /* Also exercise sampling directly through the 30-bucket fallback. */
+    chonk_rng_t rng = chonk_rng_init(0x777ULL);
+    for (int rep = 0; rep < 20; rep++) {
+        int32_t tok = chonk_sampler_sample(logits, V, &p, NULL, 0, NULL, &rng);
+        CHECK(tok >= 0 && tok < V && probs[tok] > 0.0f, "bucket sample tok=%d p=%f", tok,
+              (tok >= 0 && tok < V) ? probs[tok] : -1.0f);
+    }
+}
+
+/* 7. need_full fallback (min_p=0, top_p=1, masked), uniform all-NaN/-Inf
+ *    fallback, and penalized greedy chonk_sampler_probs(). */
+static void t_fallbacks_and_penalized_greedy(void) {
+    /* need_full with mask (min_p=0, top_p=1, top_k=0) */
+    enum { V = 3000 };
+    static float logits[V], probs[V];
+    static uint8_t mask[V];
+    for (int i = 0; i < V; i++) {
+        logits[i] = 2.0f - (float)(i % 10) * 0.1f;
+        mask[i] = (uint8_t)((i % 3) != 0); /* 2000 allowed, overflows or triggers need_full */
+    }
+    chonk_sampler_params_t p = chonk_sampler_params_default();
+    p.temp = 1.0f; p.top_k = 0; p.top_p = 1.0f; p.min_p = 0.0f;
+    CHECK(chonk_sampler_probs(logits, V, &p, NULL, 0, mask, probs) == 0, "need_full rc");
+    double s = 0.0;
+    for (int i = 0; i < V; i++) {
+        if (!mask[i]) CHECK(probs[i] == 0.0f, "need_full mask leak at %d", i);
+        s += (double)probs[i];
+    }
+    CHECK(fabs(s - 1.0) < 1e-4, "need_full sum=%f", s);
+
+    /* Uniform fallback when all logits are -INFINITY / NaN (both masked & unmasked). */
+    float bad_lg[6] = { -INFINITY, NAN, -INFINITY, NAN, -INFINITY, -INFINITY };
+    uint8_t bad_mask[6] = { 0, 1, 0, 1, 0, 0 };
+    float bad_p[6];
+    chonk_rng_t rng = chonk_rng_init(0x555ULL);
+    CHECK(chonk_sampler_probs(bad_lg, 6, &p, NULL, 0, bad_mask, bad_p) == 0, "uniform masked rc");
+    CHECK(NEAR(bad_p[1], 0.5, 1e-5) && NEAR(bad_p[3], 0.5, 1e-5) && bad_p[0] == 0.0f,
+          "uniform masked probs %f %f", bad_p[1], bad_p[3]);
+    for (int rep = 0; rep < 20; rep++) {
+        int32_t tok = chonk_sampler_sample(bad_lg, 6, &p, NULL, 0, bad_mask, &rng);
+        CHECK(tok == 1 || tok == 3, "uniform masked sample tok=%d", tok);
+    }
+    int32_t utok = chonk_sampler_sample(bad_lg, 6, &p, NULL, 0, NULL, &rng);
+    CHECK(utok >= 0 && utok < 6, "uniform unmasked sample tok=%d", utok);
+
+    /* Penalized greedy in chonk_sampler_probs (temp=0 + repeat/freq/presence + mask). */
+    const float glg[5] = { 4.0f, 3.5f, -1.0f, 3.0f, 10.0f };
+    const uint8_t gmask[5] = { 1, 1, 1, 1, 0 }; /* token 4 masked out */
+    const int32_t ghist[4] = { 0, 0, 1, 2 };    /* 0 repeated twice -> heavily penalized */
+    float gprobs[5];
+    chonk_sampler_params_t gp = chonk_sampler_params_default();
+    gp.temp = 0.0f;
+    gp.repeat_penalty = 2.0f;    /* 0: 4/2=2.0, 1: 3.5/2=1.75, 2: -1*2=-2.0, 3: 3.0 */
+    gp.frequency_penalty = 0.5f; /* 0: 2.0-1.0=1.0, 1: 1.75-0.5=1.25 */
+    gp.presence_penalty = 0.25f; /* 0: 0.75, 1: 1.0, 3: 3.0 -> argmax must be 3! */
+    CHECK(chonk_sampler_probs(glg, 5, &gp, ghist, 4, gmask, gprobs) == 0, "pen greedy rc");
+    for (int i = 0; i < 5; i++) {
+        CHECK(gprobs[i] == (i == 3 ? 1.0f : 0.0f), "pen greedy [%d]=%f", i, gprobs[i]);
+    }
+}
+
 int main(void) {
     t_greedy_mask();
     t_penalties();
     t_filters_defaults();
     t_spec_parity_200k();
     t_262k_latency();
+    t_top_p_bucket_fallback();
+    t_fallbacks_and_penalized_greedy();
     if (failures == 0) { printf("test_sampler: ALL PASSED\n"); return 0; }
     printf("test_sampler: %d FAILURES\n", failures);
     return 1;
