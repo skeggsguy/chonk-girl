@@ -135,6 +135,7 @@ struct chonk_sched {
 
     /* Round-robin prefill/MTP cursors, layer-preemptible prefill state & stats. */
     uint32_t               prefill_rr;
+    uint32_t               tiny_express_streak;
     uint32_t               mtp_rr;
     double                 pf_debt_ms;
     uint32_t               util_pf_wait;  /* main-active steps elapsed while utility waiting to prefill */
@@ -2800,9 +2801,49 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
         uint8_t  bat_last[CHONK_MAX_SLOTS];
         uint8_t  bat_mtp[CHONK_MAX_SLOTS];
 
-        const bool pick_is_vision =
+        const uint32_t tiny_express_max_tok   = 256u;
+        const uint32_t tiny_express_max_burst = 4u;
+        const uint32_t preempt_active_cap     = 1024u;
+
+        bool pick_is_vision =
             (pick_idx < s->n_slots && s->slots[pick_idx].req &&
              req_has_remaining_images(s->slots[pick_idx].req));
+        bool tiny_express = false;
+
+        /* Tiny-Prefill Express Pass: when hot-cache follow-ups (<= 256 new tok)
+         * coexist with large (> 256 tok) prefills, run the tiny follow-up solo
+         * right away (~150-400 ms, ~100% RAM desk hits) instead of strapping it
+         * onto a giant ragged SSD-streaming chunk. Never preempts a vision slot
+         * and caps consecutive express turns so large prefills cannot starve. */
+        if (!resuming_pf && !run_util_pf && !pick_is_vision && n_pf >= 2u) {
+            bool has_large_pf = false;
+            int32_t best_tiny = -1;
+            uint32_t best_tiny_rem = UINT32_MAX;
+            for (uint32_t i = 0; i < n_pf; i++) {
+                uint32_t sid = pf_slots[i];
+                sched_req_item_t *ri = s->slots[sid].req;
+                if (!ri) continue;
+                uint32_t rem_i = ri->n_prompt - ri->prefill_done;
+                if (rem_i > tiny_express_max_tok) {
+                    has_large_pf = true;
+                } else if (rem_i > 0u && !req_has_remaining_images(ri) &&
+                           rem_i < best_tiny_rem) {
+                    best_tiny = (int32_t)sid;
+                    best_tiny_rem = rem_i;
+                }
+            }
+            if (best_tiny >= 0 && has_large_pf &&
+                s->tiny_express_streak < tiny_express_max_burst) {
+                pick_idx = (uint32_t)best_tiny;
+                pick_is_vision = false;
+                tiny_express = true;
+                s->tiny_express_streak++;
+            } else {
+                s->tiny_express_streak = 0u;
+            }
+        } else if (!resuming_pf && !run_util_pf) {
+            s->tiny_express_streak = 0u;
+        }
 
         if (resuming_pf && s->pf_active_n > 1u && s->be.prefill_batch_slice) {
             do_batch_pf = true;
@@ -2813,13 +2854,16 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                 bat_last[b]   = s->pf_active_last[b];
                 bat_mtp[b]    = s->pf_active_mtp[b];
             }
-        } else if (!resuming_pf && !run_util_pf && !pick_is_vision && n_pf >= 2u &&
-                   s->be.prefill_batch_slice != NULL) {
+        } else if (!resuming_pf && !run_util_pf && !pick_is_vision && !tiny_express &&
+                   n_pf >= 2u && s->be.prefill_batch_slice != NULL) {
             uint32_t cands[CHONK_MAX_SLOTS];
             uint32_t cmax[CHONK_MAX_SLOTS];
             uint32_t n_cand = 0;
             uint32_t sum_cmax = 0;
-            const uint32_t cap_tot = s->cfg.prefill_chunk_idle;
+            uint32_t cap_tot = s->cfg.prefill_chunk_idle;
+            if (any_main_dec && cap_tot > preempt_active_cap) {
+                cap_tot = preempt_active_cap;
+            }
 
             for (uint32_t i = 0; i < n_pf; i++) {
                 uint32_t sid = pf_slots[i];
@@ -3010,7 +3054,7 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
             }
         }
 
-        if (!resuming_pf && !run_util_pf) {
+        if (!resuming_pf && !run_util_pf && !tiny_express) {
             s->prefill_rr++;
         }
 
@@ -3040,9 +3084,13 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                 } else {
                     cap = s->cfg.prefill_chunk_idle;
                 }
+            } else if (can_preempt) {
+                cap = (any_main_dec && s->cfg.prefill_chunk_idle > preempt_active_cap)
+                          ? preempt_active_cap
+                          : s->cfg.prefill_chunk_idle;
             } else {
-                cap = (can_preempt || !any_main_dec) ? s->cfg.prefill_chunk_idle
-                                                     : s->cfg.prefill_chunk_active;
+                cap = any_main_dec ? s->cfg.prefill_chunk_active
+                                   : s->cfg.prefill_chunk_idle;
             }
             chunk = rem < cap ? rem : cap;
 

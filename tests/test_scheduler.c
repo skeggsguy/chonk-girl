@@ -274,6 +274,7 @@ static int mb_prefill_slice(void *ctx, uint32_t s, const int32_t *toks, uint32_t
     g_slice_progress = 0u;
     return mb_prefill(ctx, s, toks, n, compute_lg, out_lg);
 }
+static uint32_t g_batch_pf_max_toks = 0;
 static int mb_prefill_batch_slice(void *ctx, const uint32_t *sids, const int32_t *toks_flat,
                                   const uint32_t *rcnt, uint32_t B, const uint8_t *comp_lg,
                                   const uint8_t *with_mtp, double budget_ms, float *out_lg) {
@@ -288,6 +289,7 @@ static int mb_prefill_batch_slice(void *ctx, const uint32_t *sids, const int32_t
         }
         off += rcnt[b];
     }
+    if (off > g_batch_pf_max_toks) g_batch_pf_max_toks = off;
     return 0;
 }
 static int mb_mtp_draft(void *ctx, uint32_t slot, int32_t id_last, uint32_t K, float temp,
@@ -2587,6 +2589,81 @@ int main(void) {
         chonk_kv_pool_destroy(mb.kv_pool);
     }
 
-    printf("test_scheduler: ALL 23 SCENARIOS PASSED\n");
+    /* ---- S24: Tiny-Prefill Express Pass (<=256 tok) + 1024 active chunk cap while decoding ---- */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 4u, false);
+        be.prefill_batch_slice = mb_prefill_batch_slice;
+        g_batch_pf_calls    = 0u;
+        g_batch_pf_max_b    = 0u;
+        g_batch_pf_max_toks = 0u;
+
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u,
+            .enable_utility_lane = false,
+            .prefill_chunk_active = 256u,
+            .prefill_chunk_idle   = 2048u,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        int32_t big0[3072], big1[3072], tiny[42];
+        for (int i = 0; i < 3072; i++) { big0[i] = 1000 + i; big1[i] = 9000 + i; }
+        for (int i = 0; i < 42; i++)   { tiny[i] = 20000 + i; }
+
+        rec_t r_big0 = {0}, r_big1 = {0}, r_tiny = {0};
+        chonk_sched_req_t q0 = {
+            .prompt_tokens = big0, .n_prompt = 3072u, .max_tokens = 2u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r_big0,
+        };
+        chonk_sched_req_t q1 = {
+            .prompt_tokens = big1, .n_prompt = 3072u, .max_tokens = 2u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r_big1,
+        };
+        chonk_sched_req_t qt = {
+            .prompt_tokens = tiny, .n_prompt = 42u, .max_tokens = 4u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r_tiny,
+        };
+        q0.sampler.temp = 0.0f; q1.sampler.temp = 0.0f; qt.sampler.temp = 0.0f;
+
+        assert(chonk_sched_submit(sc, &q0, NULL) == CHONK_SCHED_OK);
+        assert(chonk_sched_submit(sc, &q1, NULL) == CHONK_SCHED_OK);
+        assert(chonk_sched_submit(sc, &qt, NULL) == CHONK_SCHED_OK);
+
+        /* Step 1 MUST run the 42-tok tiny express pass solo (emitting its 1st token immediately
+         * with 0 ragged batch calls yet!). */
+        assert(chonk_sched_step(sc) > 0);
+        assert(r_tiny.n_toks == 1u);
+        assert(g_batch_pf_calls == 0u);
+
+        /* While r_tiny is decoding (max_tokens=4), ragged batches MUST cap at <= 1024 tok! */
+        uint32_t max_toks_while_dec = 0u;
+        while (!r_tiny.done) {
+            uint32_t prev_max = g_batch_pf_max_toks;
+            g_batch_pf_max_toks = 0u;
+            assert(chonk_sched_step(sc) > 0);
+            if (g_batch_pf_max_toks > max_toks_while_dec) {
+                max_toks_while_dec = g_batch_pf_max_toks;
+            }
+            if (prev_max > g_batch_pf_max_toks) g_batch_pf_max_toks = prev_max;
+        }
+        assert(max_toks_while_dec > 0u && max_toks_while_dec <= 1024u);
+
+        /* Once r_tiny finishes decoding, ragged batches return to full 2048 tok! */
+        g_batch_pf_max_toks = 0u;
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r_big0.done && r_big1.done && r_tiny.done);
+        assert(g_batch_pf_max_toks == 2048u);
+        printf("  [PASS] S24: tiny express pass (42 tok solo on step 1) + 1024 active cap (dec=%u idle=%u)\n",
+               max_toks_while_dec, g_batch_pf_max_toks);
+
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+    }
+
+    printf("test_scheduler: ALL 24 SCENARIOS PASSED\n");
     return 0;
 }
