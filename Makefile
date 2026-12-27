@@ -235,22 +235,22 @@ $(SCHED_OBJ): src/chonk_scheduler.c src/chonk_scheduler.h src/chonk_contract.h s
 $(CONTRACT_OBJ): src/chonk_contract.c src/chonk_contract.h src/chonk_scheduler.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(CONTRACT_BIN): $(CONTRACT_OBJ) tests/test_contract.c | $(BUILD)/bin
+$(CONTRACT_BIN): $(CONTRACT_OBJ) tests/test_contract.c src/chonk_json.h | $(BUILD)/bin
 	$(CC) $(CFLAGS) $(CONTRACT_OBJ) tests/test_contract.c $(JSONC_LDFLAGS) -o $@
 
 $(SCHED_BIN): $(SCHED_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) tests/test_scheduler.c | $(BUILD)/bin
 	$(CC) $(CFLAGS) $(SCHED_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) tests/test_scheduler.c -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
 
-$(CHAT_OBJ): src/chonk_chat.c src/chonk_chat.h src/chonk_chat_tokens.h | $(BUILD)/obj
+$(CHAT_OBJ): src/chonk_chat.c src/chonk_chat.h src/chonk_chat_tokens.h src/chonk_json.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(CHAT_BIN): $(CHAT_OBJ) tests/test_chat.c | $(BUILD)/bin
+$(CHAT_BIN): $(CHAT_OBJ) tests/test_chat.c src/chonk_json.h | $(BUILD)/bin
 	$(CC) $(CFLAGS) $(CHAT_OBJ) tests/test_chat.c $(JSONC_LDFLAGS) -o $@
 
-$(GRAM_OBJ): src/chonk_grammar.c src/chonk_grammar.h | $(BUILD)/obj
+$(GRAM_OBJ): src/chonk_grammar.c src/chonk_grammar.h src/chonk_json.h | $(BUILD)/obj
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(GRAM_BIN): $(GRAM_OBJ) tests/test_grammar.c | $(BUILD)/bin
+$(GRAM_BIN): $(GRAM_OBJ) tests/test_grammar.c src/chonk_json.h | $(BUILD)/bin
 	$(CC) $(CFLAGS) $(GRAM_OBJ) tests/test_grammar.c $(JSONC_LDFLAGS) -o $@
 
 $(VISION_OBJ): src/chonk_vision.m src/chonk_vision.h src/chonk_gguf.h src/chonk_types.h shaders/chonk_vision.metal | $(BUILD)/obj
@@ -265,11 +265,11 @@ $(MODEL_OBJ): src/chonk_model.c src/chonk_model.h src/chonk_ops.h src/chonk_meta
 $(MODEL_TEST_BIN): $(MODEL_OBJ) $(SCHED_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) tests/test_model.c | $(BUILD)/bin
 	$(CC) $(CFLAGS) $^ -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
 
-$(CLI_BIN): tools/chonky_cli.c $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) | $(BUILD)/bin
-	$(CC) $(CFLAGS) $^ $(PCRE2_LDFLAGS) $(JSONC_LDFLAGS) -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
+$(CLI_BIN): tools/chonky_cli.c src/chonk_json.h $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) | $(BUILD)/bin
+	$(CC) $(CFLAGS) tools/chonky_cli.c $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) $(PCRE2_LDFLAGS) $(JSONC_LDFLAGS) -lpthread -lm -o $@ $(METAL_FRAMEWORKS)
 
-$(SRV_BIN): tools/chonky_server.c $(SCHED_OBJ) $(CONTRACT_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) $(CHAT_OBJ) $(GRAM_OBJ) $(VISION_OBJ) | $(BUILD)/bin
-	$(CC) $(CFLAGS) $^ $(PCRE2_LDFLAGS) $(JSONC_LDFLAGS) -lpthread -lm -o $@ $(VISION_FRAMEWORKS)
+$(SRV_BIN): tools/chonky_server.c src/chonk_json.h $(SCHED_OBJ) $(CONTRACT_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) $(CHAT_OBJ) $(GRAM_OBJ) $(VISION_OBJ) | $(BUILD)/bin
+	$(CC) $(CFLAGS) tools/chonky_server.c $(SCHED_OBJ) $(CONTRACT_OBJ) $(MODEL_OBJ) $(OPS_OBJ) $(METAL_OBJ) $(LIB_OBJ) $(DESK_OBJ) $(KV_OBJ) $(TOK_OBJ) $(SAMPLER_OBJ) $(SHELF_OBJ) $(CHAT_OBJ) $(GRAM_OBJ) $(VISION_OBJ) $(PCRE2_LDFLAGS) $(JSONC_LDFLAGS) -lpthread -lm -o $@ $(VISION_FRAMEWORKS)
 
 $(BUILD)/obj:
 	mkdir -p $@

@@ -42,7 +42,7 @@
 #include <ctype.h>
 #include <limits.h>
 
-#include <json-c/json.h>
+#include "chonk_json.h"
 
 #include "chonk_chat.h"
 #include "chonk_chat_tokens.h"
@@ -833,7 +833,7 @@ static void anth_ensure_started(srv_req_ctx_t *rc) {
     json_object_object_add(msg, "usage", usage);
     json_object_object_add(root, "message", msg);
     anth_emit_event(rc, "message_start", root);
-    json_object_put(root);
+    chonk_json_put(root);
 }
 
 static void anth_close_block(srv_req_ctx_t *rc) {
@@ -842,7 +842,7 @@ static void anth_close_block(srv_req_ctx_t *rc) {
     json_object_object_add(root, "type", json_object_new_string("content_block_stop"));
     json_object_object_add(root, "index", json_object_new_int((int)rc->anth_blk_idx));
     anth_emit_event(rc, "content_block_stop", root);
-    json_object_put(root);
+    chonk_json_put(root);
     rc->anth_blk = ANTH_BLK_NONE;
     rc->anth_blk_idx++;
 }
@@ -871,7 +871,7 @@ static void anth_open_block(srv_req_ctx_t *rc, anth_blk_kind_t kind,
     }
     json_object_object_add(root, "content_block", cb);
     anth_emit_event(rc, "content_block_start", root);
-    json_object_put(root);
+    chonk_json_put(root);
     rc->anth_blk = kind;
 }
 
@@ -897,7 +897,7 @@ static void openai_emit_delta(srv_req_ctx_t *rc, json_object *delta, const char 
     sbuf_append_str(&frame, "\n\n");
     conn_enqueue_from_engine(rc->srv, rc->conn_idx, rc->conn_gen, frame.data, frame.len, false);
     sbuf_free(&frame);
-    json_object_put(root);
+    chonk_json_put(root);
 }
 
 static void srv_emit_text(srv_req_ctx_t *rc, const char *data, size_t len) {
@@ -920,7 +920,7 @@ static void srv_emit_text(srv_req_ctx_t *rc, const char *data, size_t len) {
         json_object_object_add(d, "text", json_object_new_string_len(data, (int)len));
         json_object_object_add(root, "delta", d);
         anth_emit_event(rc, "content_block_delta", root);
-        json_object_put(root);
+        chonk_json_put(root);
     }
 }
 
@@ -1061,7 +1061,7 @@ static void on_chat_event(chonk_chat_evt_type_t type, uint32_t tool_idx,
             json_object_object_add(d, "thinking", json_object_new_string_len(data, (int)len));
             json_object_object_add(root, "delta", d);
             anth_emit_event(rc, "content_block_delta", root);
-            json_object_put(root);
+            chonk_json_put(root);
         } else if (type == CHONK_EVT_TEXT) {
             anth_open_block(rc, ANTH_BLK_TEXT, NULL, NULL);
             json_object *root = json_object_new_object();
@@ -1072,7 +1072,7 @@ static void on_chat_event(chonk_chat_evt_type_t type, uint32_t tool_idx,
             json_object_object_add(d, "text", json_object_new_string_len(data, (int)len));
             json_object_object_add(root, "delta", d);
             anth_emit_event(rc, "content_block_delta", root);
-            json_object_put(root);
+            chonk_json_put(root);
         } else if (type == CHONK_EVT_TOOL_START) {
             anth_open_block(rc, ANTH_BLK_TOOL, tool_id, tool_name);
         } else if (type == CHONK_EVT_TOOL_ARGS_DELTA) {
@@ -1084,7 +1084,7 @@ static void on_chat_event(chonk_chat_evt_type_t type, uint32_t tool_idx,
             json_object_object_add(d, "partial_json", json_object_new_string_len(data, (int)len));
             json_object_object_add(root, "delta", d);
             anth_emit_event(rc, "content_block_delta", root);
-            json_object_put(root);
+            chonk_json_put(root);
         }
     }
 }
@@ -1147,7 +1147,7 @@ static json_object *srv_parse_tool_args(const srv_tool_accum_t *tool) {
     bool valid = (err == json_tokener_success && obj != NULL && end == tool->args.len);
     json_tokener_free(tok);
     if (!valid) {
-        if (obj) json_object_put(obj);
+        if (obj) chonk_json_put(obj);
         return NULL;
     }
     return obj;
@@ -1204,9 +1204,9 @@ static uint32_t srv_prepare_tools(srv_req_ctx_t *rc, chonk_finish_reason_t reaso
         if (args && !cut_off) {
             keep[i] = true;
             valid++;
-            json_object_put(args);
+            chonk_json_put(args);
         } else {
-            if (args) json_object_put(args);
+            if (args) chonk_json_put(args);
             srv_log_dropped_tool(rc, reason);
         }
     }
@@ -1325,7 +1325,7 @@ static void finish_non_streaming(srv_req_ctx_t *rc, chonk_finish_reason_t reason
             json_object_object_add(b, "name", json_object_new_string(rc->acc_tools[i].name));
             json_object *inp = srv_parse_tool_args(&rc->acc_tools[i]);
             if (!inp) {
-                json_object_put(b);
+                chonk_json_put(b);
                 continue;
             }
             json_object_object_add(b, "input", inp);
@@ -1348,7 +1348,7 @@ static void finish_non_streaming(srv_req_ctx_t *rc, chonk_finish_reason_t reason
 
     const char *body = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
     send_http_json_gen(rc->srv, rc->conn_idx, rc->conn_gen, 200, "OK", body);
-    json_object_put(root);
+    chonk_json_put(root);
 }
 
 static void finish_with_error(srv_req_ctx_t *rc) {
@@ -1530,7 +1530,7 @@ static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
                     sbuf_append_str(&fin, "\n\ndata: [DONE]\n\n");
                     (void)conn_enqueue_from_engine(rc->srv, rc->conn_idx, rc->conn_gen, fin.data, fin.len, true);
                     sbuf_free(&fin);
-                    json_object_put(u_root);
+                    chonk_json_put(u_root);
                 } else {
                     anth_ensure_started(rc);
                     anth_close_block(rc);
@@ -1551,7 +1551,7 @@ static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
                     json_object_object_add(u, "output_tokens", json_object_new_int64((int64_t)rc->completion_tokens));
                     json_object_object_add(md, "usage", u);
                     anth_emit_event(rc, "message_delta", md);
-                    json_object_put(md);
+                    chonk_json_put(md);
 
                     static const char kStop[] = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
                     (void)conn_enqueue_from_engine(rc->srv, rc->conn_idx, rc->conn_gen, kStop, sizeof(kStop) - 1, true);
@@ -1872,8 +1872,8 @@ static void srv_mark_image_sentinels(json_object *req_obj, api_kind_t api,
                      (unsigned long long)generation, image_idx);
             free(images[image_idx].sentinel);
             images[image_idx].sentinel = strdup(sentinel);
-            json_object_object_add(p, "type", json_object_new_string("media_marker"));
-            json_object_object_add(p, "text", json_object_new_string(sentinel));
+            chonk_json_object_set(p, "type", json_object_new_string("media_marker"));
+            chonk_json_object_set(p, "text", json_object_new_string(sentinel));
             image_idx++;
         }
     }
@@ -1941,7 +1941,10 @@ static int srv_anthropic_render_sentinel(json_object *req_obj,
             json_object *fn = json_object_new_object();
             json_object_object_add(fn, "name", json_object_new_string(name ? name : ""));
             json_object_object_add(fn, "description", json_object_new_string(desc ? desc : ""));
-            json_object_object_add(fn, "parameters", schema ? json_object_get(schema) : json_object_new_object());
+            json_object *params_copy = NULL;
+            if (schema) (void)json_object_deep_copy(schema, &params_copy, NULL);
+            json_object_object_add(fn, "parameters",
+                                   params_copy ? params_copy : json_object_new_object());
             json_object *tc = json_object_new_object();
             json_object_object_add(tc, "type", json_object_new_string("function"));
             json_object_object_add(tc, "function", fn);
@@ -1978,10 +1981,16 @@ static int srv_anthropic_render_sentinel(json_object *req_obj,
             const char *bt = srv_json_str(blk, "type");
             if (!bt) continue;
             if (strcmp(bt, "text") == 0) {
-                json_object_array_add(parts, json_object_get(blk));
+                json_object *blk_copy = NULL;
+                if (json_object_deep_copy(blk, &blk_copy, NULL) == 0 && blk_copy) {
+                    json_object_array_add(parts, blk_copy);
+                }
             } else if (strcmp(bt, "image") == 0 || strcmp(bt, "media_marker") == 0) {
                 if (strcmp(bt, "media_marker") == 0) {
-                    json_object_array_add(parts, json_object_get(blk));
+                    json_object *blk_copy = NULL;
+                    if (json_object_deep_copy(blk, &blk_copy, NULL) == 0 && blk_copy) {
+                        json_object_array_add(parts, blk_copy);
+                    }
                 } else {
                     json_object *im = json_object_new_object();
                     json_object_object_add(im, "type", json_object_new_string("image"));
@@ -2002,9 +2011,9 @@ static int srv_anthropic_render_sentinel(json_object *req_obj,
                 json_object *fn = json_object_new_object();
                 json_object_object_add(fn, "name", json_object_new_string(tname ? tname : ""));
                 json_object_object_add(fn, "description", json_object_new_string(""));
-                json_object *parameters = input ? json_object_get(input) : json_object_new_object();
-                json_object_object_add(fn, "parameters", parameters);
-                const char *args = json_object_to_json_string_ext(parameters, JSON_C_TO_STRING_PLAIN);
+                const char *args = input
+                    ? json_object_to_json_string_ext(input, JSON_C_TO_STRING_PLAIN)
+                    : "{}";
                 json_object_object_add(fn, "arguments", json_object_new_string(args ? args : "{}"));
                 json_object_object_add(tc, "function", fn);
                 json_object_array_add(tcalls, tc);
@@ -2038,7 +2047,7 @@ static int srv_anthropic_render_sentinel(json_object *req_obj,
             if (json_object_array_length(parts) > 0) {
                 json_object_object_add(om, "content", parts);
             } else {
-                json_object_put(parts);
+                chonk_json_put(parts);
                 json_object_object_add(om, "content", NULL);
             }
             if (think_sb.len > 0) {
@@ -2047,7 +2056,7 @@ static int srv_anthropic_render_sentinel(json_object *req_obj,
             if (tcalls) json_object_object_add(om, "tool_calls", tcalls);
             json_object_array_add(oai_msgs, om);
         } else {
-            json_object_put(parts);
+            chonk_json_put(parts);
         }
         free(think_sb.data);
         think_sb.data = NULL;
@@ -2065,16 +2074,16 @@ static int srv_anthropic_render_sentinel(json_object *req_obj,
     };
     int rc = chonk_chat_render_openai(oai_msgs, oai_tools, &ropts,
                                       out_prompt, out_len);
-    json_object_put(oai_msgs);
-    if (oai_tools) json_object_put(oai_tools);
+    chonk_json_put(oai_msgs);
+    if (oai_tools) chonk_json_put(oai_tools);
     free(think_sb.data);
     if (out_thinking_enabled) *out_thinking_enabled = think_on;
     if (out_thinking_budget) *out_thinking_budget = budget;
     return rc;
 
 fail:
-    json_object_put(oai_msgs);
-    if (oai_tools) json_object_put(oai_tools);
+    chonk_json_put(oai_msgs);
+    if (oai_tools) chonk_json_put(oai_tools);
     free(think_sb.data);
     return -1;
 }
@@ -2097,7 +2106,7 @@ static int srv_render_with_sentinels(chonk_server_t *srv, api_kind_t api,
             json_object *msgs = NULL, *tools = NULL;
             if (!json_object_object_get_ex(copy, "messages", &msgs) ||
                 !json_object_is_type(msgs, json_type_array)) {
-                json_object_put(copy);
+                chonk_json_put(copy);
                 return -1;
             }
             (void)json_object_object_get_ex(copy, "tools", &tools);
@@ -2106,7 +2115,7 @@ static int srv_render_with_sentinels(chonk_server_t *srv, api_kind_t api,
             rc = srv_anthropic_render_sentinel(copy, out_prompt, out_len,
                                                thinking_enabled, thinking_budget);
         }
-        json_object_put(copy);
+        chonk_json_put(copy);
         if (rc != 0) { free(*out_prompt); *out_prompt = NULL; return -1; }
         bool unique = true;
         for (uint32_t i = 0; i < n_images; i++) {
@@ -2576,7 +2585,7 @@ static void handle_health(chonk_server_t *srv, int idx) {
     }
     const char *s = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
     send_http_json(srv, idx, 200, "OK", s);
-    json_object_put(root);
+    chonk_json_put(root);
 }
 
 static void handle_slots(chonk_server_t *srv, int idx) {
@@ -2622,7 +2631,7 @@ static void handle_slots(chonk_server_t *srv, int idx) {
     }
     const char *s = json_object_to_json_string_ext(arr, JSON_C_TO_STRING_PLAIN);
     send_http_json(srv, idx, 200, "OK", s);
-    json_object_put(arr);
+    chonk_json_put(arr);
 }
 
 static void handle_models(chonk_server_t *srv, int idx) {
@@ -2637,7 +2646,7 @@ static void handle_models(chonk_server_t *srv, int idx) {
     json_object_object_add(root, "data", arr);
     const char *s = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
     send_http_json(srv, idx, 200, "OK", s);
-    json_object_put(root);
+    chonk_json_put(root);
 }
 
 static float srv_clamp_penalty(double value) {
@@ -2809,7 +2818,7 @@ static void handle_inference_vision(chonk_server_t *srv, int idx, api_kind_t api
         free(prompt_str);
         if (grammar) chonk_grammar_free(grammar);
         srv_image_inputs_free(images, n_images);
-        json_object_put(req_obj);
+        chonk_json_put(req_obj);
         send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
                        "invalid_request_error", param_err);
         return;
@@ -2866,7 +2875,7 @@ static void handle_inference_vision(chonk_server_t *srv, int idx, api_kind_t api
     if (!c->active || c->gen != rc->conn_gen) {
         pthread_mutex_unlock(&srv->io_mu);
         srv_pending_vision_free(job, true);
-        json_object_put(req_obj);
+        chonk_json_put(req_obj);
         return;
     }
     c->req_id = rc->req_id;
@@ -2881,7 +2890,7 @@ static void handle_inference_vision(chonk_server_t *srv, int idx, api_kind_t api
     else srv->vision_head = job;
     srv->vision_tail = job;
     pthread_mutex_unlock(&srv->vision_mu);
-    json_object_put(req_obj);
+    chonk_json_put(req_obj);
     srv_wake_engine(srv);
     return;
 
@@ -2889,7 +2898,7 @@ bad_req:
     free(prompt_str);
     if (grammar) chonk_grammar_free(grammar);
     srv_image_inputs_free(images, n_images);
-    json_object_put(req_obj);
+    chonk_json_put(req_obj);
     send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
                    "invalid_request_error", "malformed request");
     return;
@@ -2898,7 +2907,7 @@ oom_req:
     free(prompt_str);
     if (grammar) chonk_grammar_free(grammar);
     srv_image_inputs_free(images, n_images);
-    json_object_put(req_obj);
+    chonk_json_put(req_obj);
     send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error",
                    "out_of_memory", "out of memory");
 }
@@ -2910,7 +2919,7 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
     json_object *req_obj = json_tokener_parse_ex(tok, body, (int)body_len);
     json_tokener_free(tok);
     if (!req_obj || !json_object_is_type(req_obj, json_type_object)) {
-        if (req_obj) json_object_put(req_obj);
+        if (req_obj) chonk_json_put(req_obj);
         send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error", "invalid_request_error", "invalid JSON body");
         return;
     }
@@ -2930,7 +2939,7 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
     char img_err[256] = {0};
     if (srv_collect_image_inputs(srv, api, req_obj, &vision_inputs, &n_vision_inputs,
                                  img_err, sizeof(img_err)) != 0) {
-        json_object_put(req_obj);
+        chonk_json_put(req_obj);
         send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
                        "invalid_request_error", img_err);
         return;
@@ -3082,7 +3091,7 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
         for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
         free(imgs);
         if (grammar) chonk_grammar_free(grammar);
-        json_object_put(req_obj);
+        chonk_json_put(req_obj);
         char ctx_buf[512];
         size_t ctx_len = (api == API_ANTHROPIC)
             ? chonk_contract_format_anthropic_ctx_error(ctx_buf, sizeof(ctx_buf), n_final, lane_max)
@@ -3107,7 +3116,7 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
         for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
         free(imgs);
         if (grammar) chonk_grammar_free(grammar);
-        json_object_put(req_obj);
+        chonk_json_put(req_obj);
         send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error",
                        "invalid_request_error", param_err);
         return;
@@ -3169,7 +3178,7 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
         free(spans);
         for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
         free(imgs);
-        json_object_put(req_obj);
+        chonk_json_put(req_obj);
         return;
     }
     c->req_id = req_id;
@@ -3185,7 +3194,7 @@ static void handle_inference(chonk_server_t *srv, int idx, api_kind_t api,
     free(spans);
     for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
     free(imgs);
-    json_object_put(req_obj);
+    chonk_json_put(req_obj);
 
     if (sub_rc != CHONK_SCHED_OK) {
         pthread_mutex_lock(&srv->io_mu);
@@ -3222,7 +3231,7 @@ bad_req:
     if (grammar) chonk_grammar_free(grammar);
     for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
     free(imgs);
-    json_object_put(req_obj);
+    chonk_json_put(req_obj);
     send_api_error(srv, idx, api, 400, "Bad Request", "invalid_request_error", "invalid_request_error", "malformed request");
     return;
 
@@ -3231,7 +3240,7 @@ oom_req:
     if (grammar) chonk_grammar_free(grammar);
     for (uint32_t k = 0; k < n_imgs; k++) free(imgs[k].embds);
     free(imgs);
-    json_object_put(req_obj);
+    chonk_json_put(req_obj);
     send_api_error(srv, idx, api, 500, "Internal Server Error", "server_error", "out_of_memory", "out of memory");
 }
 
@@ -3241,7 +3250,7 @@ static void handle_count_tokens(chonk_server_t *srv, int idx,
     json_object *req_obj = tok ? json_tokener_parse_ex(tok, body, (int)body_len) : NULL;
     if (tok) json_tokener_free(tok);
     if (!req_obj || !json_object_is_type(req_obj, json_type_object)) {
-        if (req_obj) json_object_put(req_obj);
+        if (req_obj) chonk_json_put(req_obj);
         send_api_error(srv, idx, API_ANTHROPIC, 400, "Bad Request", "invalid_request_error",
                        "invalid_request_error", "invalid JSON body");
         return;
@@ -3249,7 +3258,7 @@ static void handle_count_tokens(chonk_server_t *srv, int idx,
     char *prompt = NULL;
     size_t prompt_len = 0;
     if (chonk_chat_render_anthropic(req_obj, &prompt, &prompt_len, NULL, NULL) != 0) {
-        json_object_put(req_obj);
+        chonk_json_put(req_obj);
         send_api_error(srv, idx, API_ANTHROPIC, 400, "Bad Request", "invalid_request_error",
                        "invalid_request_error", "malformed request");
         return;
@@ -3262,7 +3271,7 @@ static void handle_count_tokens(chonk_server_t *srv, int idx,
         ids = (int32_t *)malloc(cap * sizeof(*ids));
         if (!ids) {
             free(prompt);
-            json_object_put(req_obj);
+            chonk_json_put(req_obj);
             send_api_error(srv, idx, API_ANTHROPIC, 500, "Internal Server Error", "server_error",
                            "out_of_memory", "out of memory");
             return;
@@ -3273,7 +3282,7 @@ static void handle_count_tokens(chonk_server_t *srv, int idx,
         if (n_ids <= cap) {
             free(ids);
             free(prompt);
-            json_object_put(req_obj);
+            chonk_json_put(req_obj);
             send_api_error(srv, idx, API_ANTHROPIC, 400, "Bad Request", "invalid_request_error",
                            "invalid_request_error", "could not tokenize prompt");
             return;
@@ -3284,10 +3293,10 @@ static void handle_count_tokens(chonk_server_t *srv, int idx,
     json_object_object_add(root, "input_tokens", json_object_new_int64((int64_t)n_ids));
     const char *out = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
     send_http_json(srv, idx, 200, "OK", out);
-    json_object_put(root);
+    chonk_json_put(root);
     free(ids);
     free(prompt);
-    json_object_put(req_obj);
+    chonk_json_put(req_obj);
 }
 
 static void dispatch_http_request(chonk_server_t *srv, int idx) {

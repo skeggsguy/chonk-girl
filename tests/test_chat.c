@@ -83,7 +83,7 @@ int main(void) {
                     json_object *go = json_tokener_parse(gj);
                     json_object *eo = json_tokener_parse(ej);
                     int eq = (go && eo && json_object_equal(go, eo));
-                    json_object_put(go); json_object_put(eo);
+                    chonk_json_put(go); chonk_json_put(eo);
                     free(gj); free(ej);
                     if (!eq) {
                         fprintf(stderr, "TOOL JSON MISMATCH on '%s'\n", id);
@@ -99,7 +99,7 @@ int main(void) {
             checked++;
         }
     }
-    json_object_put(root);
+    chonk_json_put(root);
     printf("  [PASS] goldens/chat_templates.json: %d/%d renders byte-exact\n", checked, checked);
 
     /* 2) Anthropic /v1/messages conversion (system + thinking + tool_use + tool_result). */
@@ -132,7 +132,7 @@ int main(void) {
     assert(strstr(aprompt, CHONK_TOK_TOOL_CALLS "read_file" CHONK_TOK_ARGS "{\"path\": \"main.c\"}") != NULL);
     assert(strstr(aprompt, CHONK_TOK_TRES_OPEN "int main(){}" CHONK_TOK_TRES_CLOSE) != NULL);
     free(aprompt);
-    json_object_put(areq);
+    chonk_json_put(areq);
     printf("  [PASS] Anthropic /v1/messages render + thinking budget + tool_use/result\n");
 
     /* 2b) Anthropic explicit effort resolution + precedence + budget fallback. */
@@ -249,7 +249,7 @@ int main(void) {
             return 1;
         }
         free(ep);
-        json_object_put(er);
+        chonk_json_put(er);
     }
     printf("  [PASS] Anthropic explicit effort resolution + precedence + budget fallback (%zu cases)\n",
            sizeof(effort_cases) / sizeof(effort_cases[0]));
@@ -290,6 +290,35 @@ int main(void) {
     }
     assert(strcmp(fresh_cap[0].tool_id[0], fresh_cap[1].tool_id[0]) != 0);
     printf("  [PASS] Fresh streams use unique CSPRNG tool_call_id values\n");
+
+    /* 5) chonk_json_put / chonk_json_object_set + Anthropic caller preservation
+     *    (guards against upstream json-c 0.19 non-empty container leak). */
+    for (int iter = 0; iter < 256; iter++) {
+        json_object *obj = json_tokener_parse(
+            "{\"a\":{\"b\":[1,null,\"x\",{},[]]},\"replace\":{\"nested\":[1,2,3]}}");
+        assert(obj != NULL);
+        assert(chonk_json_object_set(obj, "replace", json_object_new_string("done")) == 0);
+        chonk_json_put(obj);
+    }
+    {
+        const char *anth_preserve =
+            "{\"system\":\"sys\","
+            "\"tools\":[{\"name\":\"t\",\"description\":\"d\","
+            "\"input_schema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}}],"
+            "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}";
+        json_object *req = json_tokener_parse(anth_preserve);
+        assert(req != NULL);
+        char *p1 = NULL, *p2 = NULL;
+        size_t l1 = 0, l2 = 0;
+        assert(chonk_chat_render_anthropic(req, &p1, &l1, NULL, NULL) == 0);
+        /* Rendering a second time proves req was neither mutated nor drained. */
+        assert(chonk_chat_render_anthropic(req, &p2, &l2, NULL, NULL) == 0);
+        assert(l1 == l2 && strcmp(p1, p2) == 0);
+        free(p1);
+        free(p2);
+        chonk_json_put(req);
+    }
+    printf("  [PASS] chonk_json_put / chonk_json_object_set + Anthropic caller immutability\n");
 
     printf("test_chat: ALL PASSED\n");
     return 0;

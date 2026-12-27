@@ -34,12 +34,12 @@ On a 64 GiB unified-memory Mac, `chonk-girl` partitions wired memory to leave **
 │  FP32 Recurrent GDP States (5 main + 1 util)    ~0.2 GiB (30.2 MiB/slot)│
 │  Aliased Metal Scratch Arena                    ~0.5 GiB                │
 │  ─────────────────────────────────────────────────────────────────────  │
-│  Active Peak Wired Footprint                   ~37–41 GiB               │
+│  Active Peak Wired Footprint                   ~37–42 GiB               │
 │  Free Headroom for macOS & Apps                > 20 GiB                 │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Startup RAM Gate (`[memplan]`):** Before loading weights, `chonky-server` checks static + dynamic footprint against `hw.memsize` and refuses unsafe configurations unless `--desk-mib` is lowered or `--force` is passed.
+- **Startup RAM Gate (`[memplan]`) & Dynamic Desk Lending:** Before loading weights, `chonky-server` checks static + dynamic footprint against `hw.memsize` and refuses unsafe configurations unless `--desk-mib` is lowered or `--force` is passed. At runtime, `kv_update_desk_lending()` enforces a **`22 GiB` host reserve** (`42 GiB` wired ceiling on 64 GiB Macs): the desk stays at the full `30.0 GiB` through 11 KV slabs (~720K tokens), dynamically trims tail slots via `MADV_FREE` if KV grows beyond that, and regrows back to `30.0 GiB` as upper slabs free.
 - **Direct NVMe Expert Streaming (`chonk_desk`):** Cold routed experts stream from SSD via 8 pthreads using `pread()` with `fcntl(F_NOCACHE)` so macOS page cache bloat never pressures RAM, with gentle first-fault cold-start pacing (`768 MiB/s` default) on initial desk fill. Passing `--mirror <shard1_copy>` on a second SSD stripes reads across both drives (~1.6× cold streaming speedup).
 - **Belady-Optimal MRU Eviction During Prefill:** Decode uses LRU; cyclic prefill sweeps (`n_unique >= 32`) switch eviction to MRU to prevent cyclic thrashing, while protecting decode-hot experts when active decode sessions are running.
 

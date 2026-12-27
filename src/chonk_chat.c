@@ -595,7 +595,10 @@ int chonk_chat_render_anthropic(json_object *req_obj,
             json_object_object_get_ex(at, "input_schema", &inp);
             json_object_object_add(fn, "name", json_object_new_string(name ? name : ""));
             json_object_object_add(fn, "description", json_object_new_string(desc ? desc : ""));
-            json_object_object_add(fn, "parameters", inp ? json_object_get(inp) : json_object_new_object());
+            json_object *params_copy = NULL;
+            if (inp) (void)json_object_deep_copy(inp, &params_copy, NULL);
+            json_object_object_add(fn, "parameters",
+                                   params_copy ? params_copy : json_object_new_object());
             json_object_object_add(ot, "type", json_object_new_string("function"));
             json_object_object_add(ot, "function", fn);
             json_object_array_add(oai_tools, ot);
@@ -607,8 +610,8 @@ int chonk_chat_render_anthropic(json_object *req_obj,
     json_object *amsgs = NULL;
     if (!json_object_object_get_ex(req_obj, "messages", &amsgs) ||
         !amsgs || !json_object_is_type(amsgs, json_type_array)) {
-        json_object_put(oai_msgs);
-        if (oai_tools) json_object_put(oai_tools);
+        chonk_json_put(oai_msgs);
+        if (oai_tools) chonk_json_put(oai_tools);
         return -1;
     }
 
@@ -640,7 +643,10 @@ int chonk_chat_render_anthropic(json_object *req_obj,
             const char *bt = obj_str(blk, "type");
             if (!bt) continue;
             if (strcmp(bt, "text") == 0) {
-                json_object_array_add(parts, json_object_get(blk));
+                json_object *blk_copy = NULL;
+                if (json_object_deep_copy(blk, &blk_copy, NULL) == 0 && blk_copy) {
+                    json_object_array_add(parts, blk_copy);
+                }
             } else if (strcmp(bt, "image") == 0) {
                 json_object *im = json_object_new_object();
                 json_object_object_add(im, "type", json_object_new_string("image"));
@@ -696,7 +702,7 @@ int chonk_chat_render_anthropic(json_object *req_obj,
             if (json_object_array_length(parts) > 0) {
                 json_object_object_add(om, "content", parts);
             } else {
-                json_object_put(parts);
+                chonk_json_put(parts);
                 json_object_object_add(om, "content", NULL);
             }
             if (think_sb.len > 0) {
@@ -705,7 +711,7 @@ int chonk_chat_render_anthropic(json_object *req_obj,
             if (tcalls) json_object_object_add(om, "tool_calls", tcalls);
             json_object_array_add(oai_msgs, om);
         } else {
-            json_object_put(parts);
+            chonk_json_put(parts);
         }
         free(think_sb.data);
     }
@@ -724,8 +730,8 @@ int chonk_chat_render_anthropic(json_object *req_obj,
         .add_bos          = false,
     };
     int rc = chonk_chat_render_openai(oai_msgs, oai_tools, &ropts, out_prompt, out_len);
-    json_object_put(oai_msgs);
-    if (oai_tools) json_object_put(oai_tools);
+    chonk_json_put(oai_msgs);
+    if (oai_tools) chonk_json_put(oai_tools);
     return rc;
 }
 

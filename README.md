@@ -99,7 +99,7 @@ Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `
 | **Multi-session & cache determinism** | **`memcmp == 0`** | `B=4` forward/reversed vs solo `B=1`, CoW prefix attach, 40-slice preemptible PF, ragged PF, & L2 SSD shelf export/import (`max_diff = 0.00e+00`) |
 | **Tokenizer & Tekken v15 templates** | **100% EXACT** | `7/7` tokenizer probes exact, `5/5` chat template renders byte-exact vs reference |
 | **Multimodal vision (`mmproj-BF16.gguf`)** | **PASS (`0 MiB` idle)** | Lazy-loaded on first image, verified end-to-end color recognition, strict `data:image/*;base64` URI policy |
-| **Memory discipline** | **`> 20 GiB` free** | `~37.2 GiB` wired at `30 GiB` desk (`9,637` slots) + MTP (`~39–41 GiB` active w/ KV slabs, `> 20 GiB` free for macOS & apps) |
+| **Memory discipline** | **`> 20 GiB` free** | `~37.2 GiB` wired at `30 GiB` desk (`9,637` slots) + MTP (`~38–42 GiB` active w/ `22 GiB` dynamic KV-lending reserve, `> 20 GiB` free for macOS & apps) |
 
 ---
 

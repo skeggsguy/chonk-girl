@@ -16,7 +16,7 @@
 #include "chonk_sampler.h"
 #include "chonk_tokenizer.h"
 
-#include <json-c/json.h>
+#include "chonk_json.h"
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -113,7 +113,7 @@ static int verify_tokenizer(const char *model_path, const char *goldens_dir) {
             }
         }
     }
-    json_object_put(root);
+    chonk_json_put(root);
 
     /* Also check prompt_tokens.json. */
     snprintf(path, sizeof(path), "%s/prompt_tokens.json", goldens_dir);
@@ -143,7 +143,7 @@ static int verify_tokenizer(const char *model_path, const char *goldens_dir) {
         printf("  [%s] prompt_tokens.json     (got=%zu ref=%zu)\n",
                match ? "PASS" : "FAIL", got_n, ref_n);
         if (!match) failures++;
-        json_object_put(root);
+        chonk_json_put(root);
     }
 
     chonk_tok_destroy(tok);
@@ -344,7 +344,7 @@ static int load_json_token_ids(const char *path, int32_t **out_ids, uint32_t *ou
     if (!root) return -1;
     struct json_object *jtoks = NULL;
     if (!json_object_object_get_ex(root, "tokens", &jtoks)) {
-        json_object_put(root);
+        chonk_json_put(root);
         return -1;
     }
     size_t n = json_object_array_length(jtoks);
@@ -355,7 +355,7 @@ static int load_json_token_ids(const char *path, int32_t **out_ids, uint32_t *ou
         json_object_object_get_ex(t, "id", &tid);
         ids[i] = json_object_get_int(tid);
     }
-    json_object_put(root);
+    chonk_json_put(root);
     *out_ids = ids;
     *out_n = (uint32_t)n;
     return 0;

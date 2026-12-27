@@ -1,7 +1,7 @@
 #include "chonk_contract.h"
 
 #include <assert.h>
-#include <json-c/json.h>
+#include "chonk_json.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -124,7 +124,7 @@ static void test_ctx_error_payloads(void) {
                         "prompt is too long: 205000 tokens > 200000 maximum");
     assert_int_field(error, "n_prompt_tokens", 205000);
     assert_int_field(error, "n_ctx", 200000);
-    json_object_put(root);
+    chonk_json_put(root);
 
     n = chonk_contract_format_anthropic_ctx_error(buf, sizeof(buf), 205000u, 200000u);
     assert(n > 0 && n == strlen(buf));
@@ -134,7 +134,7 @@ static void test_ctx_error_payloads(void) {
     assert_string_field(error, "type", "invalid_request_error");
     assert_string_field(error, "message",
                         "prompt is too long: 205000 tokens > 200000 maximum");
-    json_object_put(root);
+    chonk_json_put(root);
     printf("test_contract: context-overflow payloads PASS\n");
 }
 
@@ -173,7 +173,7 @@ static void test_sse_error_framing(void) {
     assert_string_field(error, "code", "kv_cache_exhausted");
     assert_string_field(error, "message",
                         "KV cache exhausted: no free pages left for this request");
-    json_object_put(root);
+    chonk_json_put(root);
 
     n = chonk_contract_format_anthropic_sse_error(buf, sizeof(buf),
                                                   CHONK_CAUSE_IMAGE_FAILED,
@@ -187,7 +187,7 @@ static void test_sse_error_framing(void) {
     error = field(root, "error");
     assert_string_field(error, "type", "invalid_request_error");
     assert_string_field(error, "message", "bad \"image\"\n");
-    json_object_put(root);
+    chonk_json_put(root);
     printf("test_contract: SSE error framing PASS\n");
 }
 
@@ -209,7 +209,7 @@ static void test_error_escaping(void) {
     assert_string_field(error, "message", message);
     assert_string_field(error, "type", "server_error");
     assert_string_field(error, "code", "inference_error");
-    json_object_put(root);
+    chonk_json_put(root);
 
     n = chonk_contract_format_anthropic_error(buf, sizeof(buf), "overloaded_error",
                                               message);
@@ -219,7 +219,7 @@ static void test_error_escaping(void) {
     error = field(root, "error");
     assert_string_field(error, "type", "overloaded_error");
     assert_string_field(error, "message", message);
-    json_object_put(root);
+    chonk_json_put(root);
 
     n = chonk_contract_format_openai_error(buf, sizeof(buf), "ty\"pe", "co\\de",
                                            message);
@@ -229,7 +229,7 @@ static void test_error_escaping(void) {
     assert_string_field(error, "type", "ty\"pe");
     assert_string_field(error, "code", "co\\de");
     assert_string_field(error, "message", message);
-    json_object_put(root);
+    chonk_json_put(root);
 
     n = chonk_contract_format_openai_error(buf, sizeof(buf), "server_error", NULL,
                                            message);
@@ -238,7 +238,7 @@ static void test_error_escaping(void) {
     error = field(root, "error");
     struct json_object *code = NULL;
     assert(!json_object_object_get_ex(error, "code", &code));
-    json_object_put(root);
+    chonk_json_put(root);
     printf("test_contract: JSON escaping PASS\n");
 }
 

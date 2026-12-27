@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <json-c/json.h>
+#include "chonk_json.h"
 
 #ifdef __cplusplus
 extern "C" {

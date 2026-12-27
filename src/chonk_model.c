@@ -468,12 +468,16 @@ static uint64_t mtp_fixed_bytes(const chonk_model_t *m) {
            (uint64_t)mtp_slabs * m->mtp.kv_slab_bytes;
 }
 
+/* Host RAM reserved for macOS + user apps (keeps footprint <= total_mem - 22 GiB;
+ * on a 64 GiB Mac this caps the server at 42 GiB so desk lends cleanly past ~11 KV slabs). */
+#define CHONK_HOST_MEM_RESERVE_BYTES ((uint64_t)22u * 1024u * 1024u * 1024u)
+
 static void kv_update_desk_lending(chonk_model_t *m) {
     if (!m || !m->desk || m->shutting_down || m->slot_stride == 0) return;
     uint32_t n_slabs = m->kv_pool ? chonk_kv_pool_n_slabs(m->kv_pool) : 0u;
     uint64_t kv_live = (uint64_t)n_slabs * m->kv_slab_bytes;
     uint64_t total_mem = host_mem_bytes();
-    uint64_t reserve = (uint64_t)18u * 1024u * 1024u * 1024u;
+    uint64_t reserve = CHONK_HOST_MEM_RESERVE_BYTES;
     uint64_t fixed = m->staff_bytes + m->gdp_state_bytes + m->scratch_bytes +
                      kv_live + mtp_fixed_bytes(m);
     uint64_t avail = (total_mem > reserve + fixed) ? (total_mem - reserve - fixed) : 0u;
@@ -488,11 +492,11 @@ static int kv_slab_alloc_cb(uint32_t slab_idx, void *ctx) {
     if (!m || slab_idx >= CHONK_KV_MAX_SLABS || m->kv_slabs[slab_idx] != NULL) {
         return CHONK_KV_EINVAL;
     }
-    /* Shrink desk FIRST if needed so peak wired stays <= total_mem - 18 GiB. */
+    /* Shrink desk FIRST if needed so peak footprint stays <= total_mem - reserve. */
     uint32_t cur_slabs = m->kv_pool ? chonk_kv_pool_n_slabs(m->kv_pool) : 0u;
     uint64_t next_kv = (uint64_t)(cur_slabs + 1u) * m->kv_slab_bytes;
     uint64_t total_mem = host_mem_bytes();
-    uint64_t reserve = (uint64_t)18u * 1024u * 1024u * 1024u;
+    uint64_t reserve = CHONK_HOST_MEM_RESERVE_BYTES;
     uint64_t fixed = m->staff_bytes + m->gdp_state_bytes + m->scratch_bytes +
                      next_kv + mtp_fixed_bytes(m);
     if (m->desk && m->slot_stride > 0) {
@@ -773,11 +777,11 @@ static int mtp_kv_slab_alloc_cb(uint32_t slab_idx, void *ctx) {
     if (!m || slab_idx >= CHONK_KV_MAX_SLABS || m->mtp.kv_slabs[slab_idx] != NULL) {
         return CHONK_KV_EINVAL;
     }
-    /* Shrink desk FIRST if needed to keep >= 16 GiB free on host. */
+    /* Shrink desk FIRST if needed to preserve host RAM reserve. */
     uint32_t trunk_slabs = m->kv_pool ? chonk_kv_pool_n_slabs(m->kv_pool) : 0u;
     uint32_t mtp_slabs   = m->mtp.kv_pool ? chonk_kv_pool_n_slabs(m->mtp.kv_pool) : 0u;
     uint64_t total_mem   = host_mem_bytes();
-    uint64_t reserve     = (uint64_t)18u * 1024u * 1024u * 1024u;
+    uint64_t reserve     = CHONK_HOST_MEM_RESERVE_BYTES;
     uint64_t fixed       = m->staff_bytes + m->gdp_state_bytes + m->scratch_bytes +
                            (uint64_t)trunk_slabs * m->kv_slab_bytes +
                            (uint64_t)m->mtp.staff_bytes + (uint64_t)m->mtp.exps_bytes +
@@ -1251,7 +1255,7 @@ chonk_model_t *chonk_model_load(const chonk_model_cfg_t *cfg) {
         m->slot_stride = CHONK_ALIGN_UP((size_t)m->up_bytes + (size_t)m->down_bytes, 16384u);
 
         uint64_t total_mem = host_mem_bytes();
-        uint64_t reserve = (uint64_t)18u * 1024u * 1024u * 1024u; /* >=16 GiB free + 2 GiB headroom */
+        uint64_t reserve = CHONK_HOST_MEM_RESERVE_BYTES; /* >=22 GiB host RAM reserve */
         uint64_t used_already = m->staff_bytes + m->gdp_state_bytes +
                                 m->scratch_bytes + mtp_fixed_bytes(m);
         uint64_t max_safe_desk = (total_mem > reserve + used_already)

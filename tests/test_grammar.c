@@ -67,7 +67,7 @@ int main(void) {
     assert(al == 1u && mask[0] == 1 && mask[1] == 0 && mask[2] == 0 && mask[3] == 0);
 
     chonk_grammar_free(g);
-    json_object_put(js);
+    chonk_json_put(js);
     printf("  [PASS] Zod strict schema + required + enum + snapshot/rollback + mask\n");
 
     /* 2) anyOf first-byte collision + $ref/$defs resolution! */
@@ -101,7 +101,7 @@ int main(void) {
     assert(accepts(nested,
         "{\n    \"a\": {\n        \"b\": {\n            \"c\": 2\n        }\n    }\n}"));
     chonk_grammar_free(nested);
-    json_object_put(nested_js);
+    chonk_json_put(nested_js);
 
     json_object *enum_js = json_tokener_parse("{\"enum\":[1,2,3]}");
     assert(enum_js != NULL);
@@ -111,7 +111,7 @@ int main(void) {
     assert(!accepts(enum_gram, "4"));
     assert(!accepts(enum_gram, "\"2\""));
     chonk_grammar_free(enum_gram);
-    json_object_put(enum_js);
+    chonk_json_put(enum_js);
 
     json_object *mixed_js = json_tokener_parse("{\"enum\":[true,false,null,1,\"auto\"]}");
     assert(mixed_js != NULL);
@@ -120,7 +120,7 @@ int main(void) {
     assert(accepts(mixed, "true") && accepts(mixed, "null") && accepts(mixed, "\"auto\""));
     assert(!accepts(mixed, "falsex") && !accepts(mixed, "2"));
     chonk_grammar_free(mixed);
-    json_object_put(mixed_js);
+    chonk_json_put(mixed_js);
 
     char long_key[101];
     memset(long_key, 'k', 100);
@@ -137,7 +137,7 @@ int main(void) {
     snprintf(long_json, sizeof(long_json), "{\"%s\":\"value\"}", long_key);
     assert(accepts(long_gram, long_json));
     chonk_grammar_free(long_gram);
-    json_object_put(long_js);
+    chonk_json_put(long_js);
     printf("  [PASS] pretty JSON + typeless/mixed enums + 100-byte property key\n");
 
     /* 4) Random fuzz test (5,000 byte sequences, no crash/UB). */
@@ -153,7 +153,7 @@ int main(void) {
         (void)chonk_grammar_advance_bytes(g2, &fst, buf, 32u);
     }
     chonk_grammar_free(g2);
-    json_object_put(js2);
+    chonk_json_put(js2);
     printf("  [PASS] anyOf first-byte collision + $ref/$defs + 5000x fuzz\n");
 
     /* 5) >512-node overflow with anyOf/type-array must fail cleanly (NULL, no OOB). */
@@ -176,7 +176,7 @@ int main(void) {
         json_object_object_add(root, "properties", props);
         chonk_grammar_t *overflow = chonk_grammar_compile(root);
         assert(overflow == NULL);
-        json_object_put(root);
+        chonk_json_put(root);
         printf("  [PASS] >512-node schema rejected cleanly (NULL, no OOB)\n");
     }
 
