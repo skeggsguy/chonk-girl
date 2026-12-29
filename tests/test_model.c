@@ -497,14 +497,17 @@ int main(void) {
         assert(max_abs_diff(dec_lg, dec_lg + M_VOCAB, M_VOCAB) < 1e-5f);
     }
 
-    /* 4. Layer-preemptible single-slot prefill_slice + multimodal prefill_embd */
+    /* 4. Layer-preemptible single-slot prefill_slice (incl. chunk-end MTP yield) + multimodal prefill_embd */
     chonk_model_slot_reset(m, 2u);
     {
         int rc = 1;
+        uint32_t slices = 0u;
         while (rc == 1) {
             rc = chonk_model_slot_prefill_slice(m, 2u, prompt20, 20u, true, true, 0.0001, lg1, NULL);
+            slices++;
         }
         assert(rc == 0);
+        assert(slices >= 3u); /* layer 0 -> layer 1 -> chunk-end MTP slice */
         assert(max_abs_diff(lg1, lg0, M_VOCAB) < 1e-3f);
 
         float embds[4u * M_D];
@@ -700,8 +703,56 @@ int main(void) {
     }
 
     chonk_model_free(m);
+
+    /* 8. --mirror byte-size guard (mismatch rejected) + 2-drive bit-exact forward parity */
+    {
+        char mirror_ok[]  = "/tmp/chonk_test_model_mirror_ok_XXXXXX";
+        char mirror_bad[] = "/tmp/chonk_test_model_mirror_bad_XXXXXX";
+        int fd_ok  = mkstemp(mirror_ok);  assert(fd_ok >= 0);  close(fd_ok);
+        int fd_bad = mkstemp(mirror_bad); assert(fd_bad >= 0); close(fd_bad);
+
+        FILE *src = fopen(trunk_path, "rb");
+        FILE *fok = fopen(mirror_ok,  "wb");
+        FILE *fbd = fopen(mirror_bad, "wb");
+        assert(src && fok && fbd);
+        uint8_t buf[4096];
+        size_t nr;
+        while ((nr = fread(buf, 1, sizeof(buf), src)) > 0) {
+            assert(fwrite(buf, 1, nr, fok) == nr);
+            assert(fwrite(buf, 1, nr, fbd) == nr);
+        }
+        uint8_t pad[16] = {0};
+        assert(fwrite(pad, 1, sizeof(pad), fbd) == sizeof(pad));
+        fclose(src);
+        fclose(fok);
+        fclose(fbd);
+
+        chonk_model_cfg_t mcfg_bad = cfg;
+        mcfg_bad.mtp_path    = NULL;
+        mcfg_bad.mirror_path = mirror_bad;
+        assert(chonk_model_load(&mcfg_bad) == NULL);
+
+        chonk_model_cfg_t mcfg_ok = cfg;
+        mcfg_ok.mtp_path    = NULL;
+        mcfg_ok.mirror_path = mirror_ok;
+        chonk_model_t *m2 = chonk_model_load(&mcfg_ok);
+        assert(m2 != NULL);
+
+        float lg_mir[M_VOCAB];
+        assert(chonk_model_forward(m2, prompt20, 20u, lg_mir, NULL, NULL, NULL) == 0);
+        assert(memcmp(lg_mir, lg0, sizeof(lg_mir)) == 0);
+
+        chonk_desk_stats_t dst2 = {0};
+        assert(chonk_model_desk_stats(m2, &dst2) == 0);
+        assert(dst2.drive_reads[0] + dst2.drive_reads[1] > 0u);
+
+        chonk_model_free(m2);
+        unlink(mirror_ok);
+        unlink(mirror_bad);
+    }
+
     unlink(trunk_path);
     unlink(mtp_path);
-    printf("test_model: ALL PASSED (synthetic 2L GDP+MoE+MQA+MTP Metal + real scheduler L2 streaming)\n");
+    printf("test_model: ALL PASSED (synthetic 2L GDP+MoE+MQA+MTP Metal + real scheduler L2 streaming + 2-drive mirror)\n");
     return 0;
 }

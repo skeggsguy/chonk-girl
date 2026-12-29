@@ -234,7 +234,7 @@ static void gpu_offs_and_policy_scenarios(int fd0, int fd1) {
     /* 9. chonk_desk_set_gpu_offs + chonk_desk_touch_gpu_hits */
     uint8_t *pool = NULL;
     assert(posix_memalign((void **)&pool, 16384u, 8u * SLOT_STRIDE) == 0);
-    chonk_desk_t *desk = chonk_desk_init(pool, 8u, SLOT_STRIDE, TEST_LAYERS, TEST_EXPERTS, 4u);
+    chonk_desk_t *desk = chonk_desk_init(pool, 8u, SLOT_STRIDE, TEST_LAYERS, TEST_EXPERTS, 1u);
     assert(desk != NULL);
     assert(chonk_desk_add_drive(desk, 0u, fd0) == CHONK_DESK_OK);
     register_all(desk);
