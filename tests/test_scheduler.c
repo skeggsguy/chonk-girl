@@ -244,6 +244,16 @@ static int mb_mtp_prefill(void *ctx, uint32_t slot, const int32_t *toks, uint32_
     return mb_prefill(ctx, slot, toks, n, true, out_lg);
 }
 static uint32_t g_mm_mtp_embd_calls = 0;
+static uint32_t g_mm_mtp_embd_toks  = 0;
+static uint32_t g_mm_embed_tok_calls = 0;
+static int mb_embed_tokens(void *ctx, const int32_t *toks, uint32_t n, float *out_embds) {
+    (void)ctx;
+    g_mm_embed_tok_calls++;
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t d = 0; d < 4u; d++) out_embds[i * 4u + d] = (float)toks[i] + 0.1f * (float)d;
+    }
+    return 0;
+}
 static int mb_prefill_embd(void *ctx, uint32_t slot, const float *embds, uint32_t n,
                            bool comp_lg, float *out_lg) {
     (void)embds;
@@ -255,6 +265,7 @@ static int mb_prefill_embd(void *ctx, uint32_t slot, const float *embds, uint32_
 static int mb_mtp_prefill_embd(void *ctx, uint32_t slot, const float *embds, uint32_t n,
                                float *out_lg) {
     g_mm_mtp_embd_calls++;
+    g_mm_mtp_embd_toks += n;
     return mb_prefill_embd(ctx, slot, embds, n, out_lg != NULL, out_lg);
 }
 
@@ -2664,6 +2675,82 @@ int main(void) {
         chonk_kv_pool_destroy(mb.kv_pool);
     }
 
-    printf("test_scheduler: ALL 24 SCENARIOS PASSED\n");
+    /* ---- S25: Fused mixed text+image prefill sweeps (1 sweep per mixed chunk + zero-copy full-image chunk) ---- */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 4u, true);
+        be.embd_dim              = 4u;
+        be.embed_tokens          = mb_embed_tokens;
+        be.slot_prefill_embd     = mb_prefill_embd;
+        be.slot_mtp_prefill_embd = mb_mtp_prefill_embd;
+        g_mm_mtp_embd_calls      = 0u;
+        g_mm_mtp_embd_toks       = 0u;
+        g_mm_embed_tok_calls     = 0u;
+
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 4u,
+            .enable_utility_lane = false,
+            .prefill_chunk_active = 128u,
+            .prefill_chunk_idle   = 128u,
+            .enable_mtp = true,
+            .mtp_k = 2u,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        /* 300-tok prompt with image span [140..280) (140 image tokens):
+         *   Chunk 1 [0..128):   pure text (NO image overlap -> normal text prefill)
+         *   Chunk 2 [128..256): 12 text + 116 image -> FUSED into 1 slot_mtp_prefill_embd(128) call!
+         *   Chunk 3 [256..300): 24 image + 20 text  -> FUSED into 1 slot_mtp_prefill_embd(44) call!
+         * Total slot_mtp_prefill_embd calls MUST be 2 (128 + 44 = 172 tok), NOT 4! */
+        int32_t tok[300];
+        for (int i = 0; i < 300; i++) tok[i] = 10 + (i % 100);
+        float img[140u * 4u];
+        for (uint32_t i = 0; i < 140u * 4u; i++) img[i] = 0.25f * (float)(i & 7u);
+        chonk_sched_image_span_t sp = { .pos = 140u, .n_tokens = 140u, .dim = 4u, .embds = img };
+
+        rec_t rec = {0};
+        chonk_sched_req_t rq = {
+            .req_id = 2501u,
+            .prompt_tokens = tok, .n_prompt = 300u, .max_tokens = 2u,
+            .image_spans = &sp, .n_image_spans = 1u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &rec,
+        };
+        rq.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(rec.done && rec.n_toks == 2u);
+        assert(g_mm_mtp_embd_calls == 2u);
+        assert(g_mm_mtp_embd_toks == 172u);
+        assert(g_mm_embed_tok_calls == 2u); /* 12 text in chunk 2 + 20 text in chunk 3 */
+
+        /* Zero-copy full-image chunk: 128-tok image covering [0..128) -> 0 embed_tokens calls! */
+        g_mm_mtp_embd_calls  = 0u;
+        g_mm_mtp_embd_toks   = 0u;
+        g_mm_embed_tok_calls = 0u;
+        chonk_sched_image_span_t sp_full = { .pos = 0u, .n_tokens = 128u, .dim = 4u, .embds = img };
+        rec_t rec2 = {0};
+        chonk_sched_req_t rq2 = {
+            .req_id = 2502u,
+            .prompt_tokens = tok, .n_prompt = 128u, .max_tokens = 1u,
+            .image_spans = &sp_full, .n_image_spans = 1u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &rec2,
+        };
+        rq2.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq2, NULL) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(rec2.done && rec2.n_toks == 1u);
+        assert(g_mm_mtp_embd_calls == 1u);
+        assert(g_mm_mtp_embd_toks == 128u);
+        assert(g_mm_embed_tok_calls == 0u);
+        printf("  [PASS] S25: fused mixed text+image chunks (2 sweeps vs 4) + zero-copy full-image sweep\n");
+
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+    }
+
+    printf("test_scheduler: ALL 25 SCENARIOS PASSED\n");
     return 0;
 }

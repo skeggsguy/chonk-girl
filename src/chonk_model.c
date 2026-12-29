@@ -3341,6 +3341,27 @@ int chonk_model_slot_forward_prefill(chonk_model_t         *m,
     return 0;
 }
 
+int chonk_model_embed_tokens(const chonk_model_t *m,
+                             const int32_t       *tokens,
+                             uint32_t             n_tokens,
+                             float               *out_embds) {
+    if (!m || !tokens || !out_embds || n_tokens == 0u) return -1;
+    if (m->token_embd.type != CHONK_TYPE_Q8_0) return -1;
+    const uint32_t D = m->hp.n_embd;
+    const uint32_t V = m->hp.vocab_size;
+    if (D == 0u || (D % 32u) != 0u) return -1;
+    const uint8_t *base = (const uint8_t *)arg_host_ptr(m->token_embd.arg);
+    if (!base) return -1;
+    const size_t row_bytes = (size_t)(D / 32u) * 34u;
+    for (uint32_t t = 0u; t < n_tokens; t++) {
+        int32_t tid = tokens[t];
+        if (tid < 0 || (uint32_t)tid >= V) return -1;
+        chonk_dequant_q8_0(base + (size_t)(uint32_t)tid * row_bytes,
+                           out_embds + (size_t)t * D, D);
+    }
+    return 0;
+}
+
 int chonk_model_slot_forward_prefill_embd(chonk_model_t         *m,
                                           uint32_t               slot,
                                           const float           *embds,

@@ -101,6 +101,7 @@ typedef struct chonk_sched_backend {
     uint32_t  n_slots;
     bool      has_mtp;
     uint32_t  mtp_h_dim;
+    uint32_t  embd_dim;          /* optional: model embedding dim for fused multimodal prefill */
     size_t    gdp_state_bytes;
     size_t    kv_page_bytes;
     size_t    mtp_kv_page_bytes; /* optional: Layer-40 1-layer KV bytes/page */
@@ -127,6 +128,9 @@ typedef struct chonk_sched_backend {
                               float *out_logits_last);
     int  (*slot_mtp_prefill_embd)(void *ctx, uint32_t slot, const float *embds,
                                   uint32_t n_tokens, float *out_logits_last);
+    /* Optional CPU token_embd lookup to fuse mixed text + image spans in one sweep. */
+    int  (*embed_tokens)(void *ctx, const int32_t *tokens, uint32_t n_tokens,
+                         float *out_embds);
     int  (*decode_batch)(void *ctx, const uint32_t *slot_ids,
                          const int32_t *tokens, uint32_t B,
                          float *out_logits_flat);

@@ -517,6 +517,17 @@ int main(void) {
         chonk_model_slot_reset(m, 2u);
         assert(chonk_model_slot_mtp_prefill_embd(m, 2u, embds, 4u, lg1, NULL) == 0);
         assert_logits_finite(lg1, M_VOCAB);
+
+        /* Verify chonk_model_embed_tokens() + slot_mtp_prefill_embd() is bit-identical
+         * to chonk_model_slot_mtp_prefill() (zero drift from CPU Q8_0 embed lookup!). */
+        float lg_tok[M_VOCAB], lg_emb[M_VOCAB];
+        float emb20[20u * M_D];
+        chonk_model_slot_reset(m, 2u);
+        assert(chonk_model_slot_mtp_prefill(m, 2u, prompt20, 20u, lg_tok, NULL) == 0);
+        chonk_model_slot_reset(m, 2u);
+        assert(chonk_model_embed_tokens(m, prompt20, 20u, emb20) == 0);
+        assert(chonk_model_slot_mtp_prefill_embd(m, 2u, emb20, 20u, lg_emb, NULL) == 0);
+        assert(memcmp(lg_tok, lg_emb, sizeof(lg_tok)) == 0);
     }
 
     /* 5. KV + GDP export/import, CoW attach_pages, streaming alloc_kv/write_kv_pages,

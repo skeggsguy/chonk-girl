@@ -541,8 +541,19 @@ static void test_synthetic_mmproj_metal(void) {
     assert(rn288 == n_a && rd288 == d_a);
     assert_parity_vs_ref(embds_a, ref288, (size_t)n_a * d_a);
     free(ref288);
-    free(embds_a);
     free(embds_b);
+
+    /* Unload drops weights_buf (0 B GPU weights) while keeping compiled PSOs
+     * cached; reloading and re-encoding must be bit-identical (memcmp == 0). */
+    chonk_vision_unload(v);
+    assert(!chonk_vision_is_loaded(v) && chonk_vision_gpu_bytes(v) == 0u);
+    float *embds_reload = NULL;
+    uint32_t n_rel = 0, d_rel = 0;
+    assert(chonk_vision_encode_bytes(v, bmp2, bmp2_len, &embds_reload, &n_rel, &d_rel) == 0);
+    assert(chonk_vision_is_loaded(v) && n_rel == n_a && d_rel == d_a);
+    assert(memcmp(embds_reload, embds_a, (size_t)n_a * d_a * sizeof(float)) == 0);
+    free(embds_reload);
+    free(embds_a);
     free(bmp2);
 
     chonk_vision_unload(v);
