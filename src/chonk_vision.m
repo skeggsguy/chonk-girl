@@ -78,6 +78,7 @@ struct chonk_vision {
     id<MTLLibrary>              lib;
     id<MTLComputePipelineState> pso_rms_norm;
     id<MTLComputePipelineState> pso_linear_bf16;
+    id<MTLComputePipelineState> pso_linear_bf16_f16;
     id<MTLComputePipelineState> pso_linear_f32;
     id<MTLComputePipelineState> pso_rope_2d;
     id<MTLComputePipelineState> pso_mha;
@@ -400,6 +401,7 @@ void chonk_vision_unload(chonk_vision_t *v) {
         v->weights_buf = nil;
         v->pso_rms_norm = nil;
         v->pso_linear_bf16 = nil;
+        v->pso_linear_bf16_f16 = nil;
         v->pso_linear_f32 = nil;
         v->pso_rope_2d = nil;
         v->pso_mha = nil;
@@ -609,17 +611,18 @@ static int vis_ensure_loaded(chonk_vision_t *v) {
             chonk_gguf_free(g); chonk_vision_unload(v); return -1;
         }
 
-        v->pso_rms_norm    = make_pso(v->device, v->lib, "vis_rms_norm_f32");
-        v->pso_linear_bf16 = make_pso(v->device, v->lib, "vis_linear_bf16");
-        v->pso_linear_f32  = make_pso(v->device, v->lib, "vis_linear_f32");
-        v->pso_rope_2d     = make_pso(v->device, v->lib, "vis_rope_2d_f32");
-        v->pso_mha         = make_pso(v->device, v->lib, "vis_mha_f32");
-        v->pso_add         = make_pso(v->device, v->lib, "vis_add_f32");
-        v->pso_silu_mul    = make_pso(v->device, v->lib, "vis_silu_mul_f32");
-        v->pso_gelu        = make_pso(v->device, v->lib, "vis_gelu_f32");
-        v->pso_unfold      = make_pso(v->device, v->lib, "vis_patch_merge_unfold");
-        if (!v->pso_rms_norm || !v->pso_linear_bf16 || !v->pso_linear_f32 ||
-            !v->pso_rope_2d || !v->pso_mha || !v->pso_add ||
+        v->pso_rms_norm        = make_pso(v->device, v->lib, "vis_rms_norm_f32");
+        v->pso_linear_bf16     = make_pso(v->device, v->lib, "vis_linear_bf16");
+        v->pso_linear_bf16_f16 = make_pso(v->device, v->lib, "vis_linear_bf16_f16");
+        v->pso_linear_f32      = make_pso(v->device, v->lib, "vis_linear_f32");
+        v->pso_rope_2d         = make_pso(v->device, v->lib, "vis_rope_2d_f16");
+        v->pso_mha             = make_pso(v->device, v->lib, "vis_mha_f16");
+        v->pso_add             = make_pso(v->device, v->lib, "vis_add_f32");
+        v->pso_silu_mul        = make_pso(v->device, v->lib, "vis_silu_mul_f32");
+        v->pso_gelu            = make_pso(v->device, v->lib, "vis_gelu_f32");
+        v->pso_unfold          = make_pso(v->device, v->lib, "vis_patch_merge_unfold");
+        if (!v->pso_rms_norm || !v->pso_linear_bf16 || !v->pso_linear_bf16_f16 ||
+            !v->pso_linear_f32 || !v->pso_rope_2d || !v->pso_mha || !v->pso_add ||
             !v->pso_silu_mul || !v->pso_gelu || !v->pso_unfold) {
             chonk_gguf_free(g); chonk_vision_unload(v); return -1;
         }
@@ -696,8 +699,22 @@ static void enc_linear(id<MTLComputeCommandEncoder> enc, chonk_vision_t *v,
     [enc setBuffer:w offset:w_off atIndex:1];
     [enc setBuffer:y offset:0 atIndex:2];
     [enc setBytes:&a length:sizeof(a) atIndex:3];
-    uint32_t gx = (O + 3u) / 4u;
-    uint32_t gy = (N + 3u) / 4u;
+    uint32_t gx = is_f32 ? ((O + 31u) / 32u) : ((O + 127u) / 128u);
+    uint32_t gy = (N + 63u) / 64u;
+    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void enc_linear_f16(id<MTLComputeCommandEncoder> enc, chonk_vision_t *v,
+                           id<MTLBuffer> x, id<MTLBuffer> w, size_t w_off,
+                           id<MTLBuffer> y, uint32_t N, uint32_t I, uint32_t O) {
+    vis_args_linear_t a = { N, I, O, 0 };
+    [enc setComputePipelineState:v->pso_linear_bf16_f16];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:w offset:w_off atIndex:1];
+    [enc setBuffer:y offset:0 atIndex:2];
+    [enc setBytes:&a length:sizeof(a) atIndex:3];
+    uint32_t gx = (O + 127u) / 128u;
+    uint32_t gy = (N + 63u) / 64u;
     [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
@@ -739,9 +756,9 @@ int chonk_vision_encode_bytes(chonk_vision_t *v,
         /* Scratch GPU buffers (scoped to this encode call -> freed immediately after!). */
         id<MTLBuffer> buf_x    = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> buf_norm = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_q    = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_k    = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> buf_v    = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_q    = [v->device newBufferWithLength:(size_t)N * D * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_k    = [v->device newBufferWithLength:(size_t)N * D * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> buf_v    = [v->device newBufferWithLength:(size_t)N * D * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> buf_att  = [v->device newBufferWithLength:(size_t)N * D * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> buf_gate = [v->device newBufferWithLength:(size_t)N * FF * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> buf_up   = [v->device newBufferWithLength:(size_t)N * FF * sizeof(float) options:MTLResourceStorageModeShared];
@@ -801,9 +818,9 @@ int chonk_vision_encode_bytes(chonk_vision_t *v,
 
         for (uint32_t l = 0; l < NL; l++) {
             enc_rms(enc, v, buf_x, v->weights_buf, v->blk[l].ln1, buf_norm, N, D);
-            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].q, buf_q, N, D, D);
-            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].k, buf_k, N, D, D);
-            enc_linear(enc, v, false, buf_norm, v->weights_buf, v->blk[l].v, buf_v, N, D, D);
+            enc_linear_f16(enc, v, buf_norm, v->weights_buf, v->blk[l].q, buf_q, N, D, D);
+            enc_linear_f16(enc, v, buf_norm, v->weights_buf, v->blk[l].k, buf_k, N, D, D);
+            enc_linear_f16(enc, v, buf_norm, v->weights_buf, v->blk[l].v, buf_v, N, D, D);
 
             /* 2D RoPE on Q and K */
             [enc setComputePipelineState:v->pso_rope_2d];
@@ -814,14 +831,14 @@ int chonk_vision_encode_bytes(chonk_vision_t *v,
             [enc setBuffer:buf_k offset:0 atIndex:0];
             [enc dispatchThreads:MTLSizeMake(rope_pairs, N, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-            /* Bidirectional MHA */
+            /* Bidirectional MHA (Metal 4 matmul2d FlashAttention: BM=64, BN=64, HD=128) */
             [enc setComputePipelineState:v->pso_mha];
             [enc setBuffer:buf_q offset:0 atIndex:0];
             [enc setBuffer:buf_k offset:0 atIndex:1];
             [enc setBuffer:buf_v offset:0 atIndex:2];
             [enc setBuffer:buf_att offset:0 atIndex:3];
             [enc setBytes:&a_mha length:sizeof(a_mha) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(NH, N, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, NH, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             /* attn_out + residual */
             enc_linear(enc, v, false, buf_att, v->weights_buf, v->blk[l].o, buf_norm, N, D, D);
