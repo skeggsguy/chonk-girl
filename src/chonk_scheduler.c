@@ -220,6 +220,11 @@ static int mbe_slot_mtp_prefill_embd(void *ctx, uint32_t slot, const float *embd
     return chonk_model_slot_mtp_prefill_embd((chonk_model_t *)ctx, slot, embds,
                                              n_tokens, out_logits_last, NULL);
 }
+static int mbe_embed_tokens(void *ctx, const int32_t *tokens, uint32_t n_tokens,
+                            float *out_embds) {
+    return chonk_model_embed_tokens((const chonk_model_t *)ctx, tokens,
+                                    n_tokens, out_embds);
+}
 static int mbe_decode_batch(void *ctx, const uint32_t *slot_ids,
                             const int32_t *tokens, uint32_t B,
                             float *out_logits_flat) {
@@ -1411,6 +1416,7 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .n_slots         = chonk_model_n_slots(model),
         .has_mtp         = chonk_model_has_mtp(model),
         .mtp_h_dim       = chonk_model_hparams(model)->n_embd,
+        .embd_dim        = chonk_model_hparams(model)->n_embd,
         .gdp_state_bytes = chonk_model_gdp_state_size(model),
         .kv_page_bytes   = chonk_model_kv_page_bytes(model),
         .mtp_kv_page_bytes = chonk_model_mtp_kv_page_bytes(model),
@@ -1423,6 +1429,7 @@ chonk_sched_t *chonk_sched_create(chonk_model_t *model, int32_t eos_token,
         .prefill_batch_slice = mbe_prefill_batch_slice,
         .slot_prefill_embd     = mbe_slot_prefill_embd,
         .slot_mtp_prefill_embd = mbe_slot_mtp_prefill_embd,
+        .embed_tokens          = mbe_embed_tokens,
         .decode_batch    = mbe_decode_batch,
         .export_gdp      = mbe_export_gdp,
         .import_gdp      = mbe_import_gdp,
@@ -2235,6 +2242,17 @@ static inline bool req_has_remaining_images(const sched_req_item_t *r) {
         if (r->image_spans[i].pos + r->image_spans[i].n_tokens > r->prefill_done) {
             return true;
         }
+    }
+    return false;
+}
+
+static inline bool req_range_has_images(const sched_req_item_t *r,
+                                        uint32_t start, uint32_t end) {
+    if (!r || r->n_image_spans == 0u || start >= end) return false;
+    for (uint32_t i = 0; i < r->n_image_spans; i++) {
+        uint32_t s0 = r->image_spans[i].pos;
+        uint32_t s1 = s0 + r->image_spans[i].n_tokens;
+        if (s0 < end && s1 > start) return true;
     }
     return false;
 }
@@ -3062,6 +3080,7 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
         sched_req_item_t *r = sl->req;
         uint32_t rem = r->n_prompt - r->prefill_done;
         bool has_rem_imgs = req_has_remaining_images(r);
+        bool chunk_has_imgs = false;
         bool can_preempt = (use_preempt && !has_rem_imgs);
         uint32_t chunk = 0;
         bool is_last = false;
@@ -3071,6 +3090,8 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
             chunk      = s->pf_active_chunks[0];
             is_last    = s->pf_active_last[0] != 0;
             use_mtp_pf = s->pf_active_mtp[0] != 0;
+            chunk_has_imgs = req_range_has_images(r, r->prefill_done, r->prefill_done + chunk);
+            can_preempt = (use_preempt && !chunk_has_imgs);
         } else {
             uint32_t cap;
             if (run_util_pf) {
@@ -3108,6 +3129,8 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                 chunk = full_prompt_end - r->prefill_done;
             }
             is_last = (r->prefill_done + chunk == r->n_prompt);
+            chunk_has_imgs = req_range_has_images(r, r->prefill_done, r->prefill_done + chunk);
+            can_preempt = (use_preempt && !chunk_has_imgs);
 
             /* Evict L1 prefix leaves if KV pool needs pages for this prefill chunk. */
             uint32_t need_p = (chunk + CHONK_KV_PAGE_TOKENS - 1u) / CHONK_KV_PAGE_TOKENS + 1u;
@@ -3118,7 +3141,7 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
             use_mtp_pf = (sl->lane == CHONK_LANE_MAIN &&
                           s->cfg.enable_mtp && s->be.has_mtp && s->be.mtp_prefill &&
                           (r->prefill_done == 0 || r->mtp_synced) &&
-                          !has_rem_imgs);
+                          !chunk_has_imgs);
         }
 
         int prc = 0;
@@ -3177,7 +3200,7 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                                         is_last ? s->logits_buf : NULL);
             }
             if (prc == 0) r->mtp_synced = true;
-        } else if (!has_rem_imgs || !s->be.slot_prefill_embd) {
+        } else if (!chunk_has_imgs || !s->be.slot_prefill_embd) {
             prc = s->be.slot_prefill(s->be.ctx, sl->slot_id,
                                      r->tokens + r->prefill_done, chunk,
                                      is_last, is_last ? s->logits_buf : NULL);
@@ -3188,51 +3211,152 @@ static int chonk_sched_step_inner(chonk_sched_t *s) {
                                          is_last, is_last ? s->logits_buf : NULL);
             }
         } else {
-            /* Split chunk across text runs and multimodal vision embedding spans,
-             * keeping Layer-40 MTP KV synced so multimodal sessions run full-speed MTP! */
+            /* Multimodal chunk: fuse mixed text + image spans into ONE contiguous
+             * [chunk, D] embedding sweep so text<->image boundaries never trigger
+             * extra 40-layer MoE SSD sweeps! Zero-copy when a single image span
+             * covers the whole chunk; falls back to per-segment calls on backends
+             * that don't expose embed_tokens (e.g. unit-test mocks). */
             bool use_mtp_mm = (sl->lane == CHONK_LANE_MAIN &&
                                s->cfg.enable_mtp && s->be.has_mtp &&
                                s->be.mtp_prefill && s->be.slot_mtp_prefill_embd &&
                                (r->prefill_done == 0 || r->mtp_synced));
-            uint32_t cur = r->prefill_done;
-            uint32_t end = r->prefill_done + chunk;
-            while (cur < end && prc == 0) {
-                const sched_img_span_t *hit = NULL;
-                uint32_t next_span_start = end;
-                for (uint32_t i = 0; i < r->n_image_spans; i++) {
-                    uint32_t s0 = r->image_spans[i].pos;
-                    uint32_t s1 = s0 + r->image_spans[i].n_tokens;
-                    if (cur >= s0 && cur < s1) { hit = &r->image_spans[i]; break; }
-                    if (s0 > cur && s0 < next_span_start) next_span_start = s0;
+            uint32_t start = r->prefill_done;
+            uint32_t end   = r->prefill_done + chunk;
+
+            const sched_img_span_t *full_img = NULL;
+            bool dims_match = (s->be.embed_tokens != NULL && s->be.embd_dim > 0u);
+            for (uint32_t i = 0; i < r->n_image_spans; i++) {
+                uint32_t s0 = r->image_spans[i].pos;
+                uint32_t s1 = s0 + r->image_spans[i].n_tokens;
+                if (s0 <= start && s1 >= end) {
+                    full_img = &r->image_spans[i];
+                    break;
                 }
-                if (hit) {
-                    uint32_t s1 = hit->pos + hit->n_tokens;
-                    uint32_t seg = (s1 < end ? s1 : end) - cur;
-                    bool seg_last = is_last && (cur + seg == end);
-                    const float *e_ptr = hit->embds + (size_t)(cur - hit->pos) * hit->dim;
-                    if (use_mtp_mm) {
+                if (s0 < end && s1 > start && r->image_spans[i].dim != s->be.embd_dim) {
+                    dims_match = false;
+                }
+            }
+
+            if (full_img) {
+                const float *e_ptr = full_img->embds +
+                                     (size_t)(start - full_img->pos) * full_img->dim;
+                if (use_mtp_mm) {
+                    prc = s->be.slot_mtp_prefill_embd(
+                        s->be.ctx, sl->slot_id, e_ptr, chunk,
+                        is_last ? s->logits_buf : NULL);
+                    if (prc != 0) {
+                        ensure_kv_free_pages_ex(s, solo_need_p, true);
                         prc = s->be.slot_mtp_prefill_embd(
-                            s->be.ctx, sl->slot_id, e_ptr, seg,
-                            seg_last ? s->logits_buf : NULL);
-                    } else {
-                        prc = s->be.slot_prefill_embd(
-                            s->be.ctx, sl->slot_id, e_ptr, seg,
-                            seg_last, seg_last ? s->logits_buf : NULL);
+                            s->be.ctx, sl->slot_id, e_ptr, chunk,
+                            is_last ? s->logits_buf : NULL);
                     }
-                    cur += seg;
                 } else {
-                    uint32_t seg = next_span_start - cur;
-                    bool seg_last = is_last && (cur + seg == end);
-                    if (use_mtp_mm) {
-                        prc = s->be.mtp_prefill(
-                            s->be.ctx, sl->slot_id, r->tokens + cur, seg,
-                            seg_last ? s->logits_buf : NULL);
-                    } else {
-                        prc = s->be.slot_prefill(
-                            s->be.ctx, sl->slot_id, r->tokens + cur, seg,
-                            seg_last, seg_last ? s->logits_buf : NULL);
+                    prc = s->be.slot_prefill_embd(
+                        s->be.ctx, sl->slot_id, e_ptr, chunk,
+                        is_last, is_last ? s->logits_buf : NULL);
+                    if (prc != 0) {
+                        ensure_kv_free_pages_ex(s, solo_need_p, true);
+                        prc = s->be.slot_prefill_embd(
+                            s->be.ctx, sl->slot_id, e_ptr, chunk,
+                            is_last, is_last ? s->logits_buf : NULL);
                     }
-                    cur += seg;
+                }
+            } else if (dims_match) {
+                const uint32_t D = s->be.embd_dim;
+                float *fused = (float *)malloc((size_t)chunk * D * sizeof(float));
+                if (!fused) {
+                    prc = -1;
+                } else {
+                    uint32_t cur = start;
+                    while (cur < end && prc == 0) {
+                        const sched_img_span_t *hit = NULL;
+                        uint32_t next_span_start = end;
+                        for (uint32_t i = 0; i < r->n_image_spans; i++) {
+                            uint32_t s0 = r->image_spans[i].pos;
+                            uint32_t s1 = s0 + r->image_spans[i].n_tokens;
+                            if (cur >= s0 && cur < s1) { hit = &r->image_spans[i]; break; }
+                            if (s0 > cur && s0 < next_span_start) next_span_start = s0;
+                        }
+                        if (hit) {
+                            uint32_t s1 = hit->pos + hit->n_tokens;
+                            uint32_t seg = (s1 < end ? s1 : end) - cur;
+                            memcpy(fused + (size_t)(cur - start) * D,
+                                   hit->embds + (size_t)(cur - hit->pos) * D,
+                                   (size_t)seg * D * sizeof(float));
+                            cur += seg;
+                        } else {
+                            uint32_t seg = next_span_start - cur;
+                            prc = s->be.embed_tokens(
+                                s->be.ctx, r->tokens + cur, seg,
+                                fused + (size_t)(cur - start) * D);
+                            cur += seg;
+                        }
+                    }
+                    if (prc == 0) {
+                        if (use_mtp_mm) {
+                            prc = s->be.slot_mtp_prefill_embd(
+                                s->be.ctx, sl->slot_id, fused, chunk,
+                                is_last ? s->logits_buf : NULL);
+                            if (prc != 0) {
+                                ensure_kv_free_pages_ex(s, solo_need_p, true);
+                                prc = s->be.slot_mtp_prefill_embd(
+                                    s->be.ctx, sl->slot_id, fused, chunk,
+                                    is_last ? s->logits_buf : NULL);
+                            }
+                        } else {
+                            prc = s->be.slot_prefill_embd(
+                                s->be.ctx, sl->slot_id, fused, chunk,
+                                is_last, is_last ? s->logits_buf : NULL);
+                            if (prc != 0) {
+                                ensure_kv_free_pages_ex(s, solo_need_p, true);
+                                prc = s->be.slot_prefill_embd(
+                                    s->be.ctx, sl->slot_id, fused, chunk,
+                                    is_last, is_last ? s->logits_buf : NULL);
+                            }
+                        }
+                    }
+                    free(fused);
+                }
+            } else {
+                uint32_t cur = start;
+                while (cur < end && prc == 0) {
+                    const sched_img_span_t *hit = NULL;
+                    uint32_t next_span_start = end;
+                    for (uint32_t i = 0; i < r->n_image_spans; i++) {
+                        uint32_t s0 = r->image_spans[i].pos;
+                        uint32_t s1 = s0 + r->image_spans[i].n_tokens;
+                        if (cur >= s0 && cur < s1) { hit = &r->image_spans[i]; break; }
+                        if (s0 > cur && s0 < next_span_start) next_span_start = s0;
+                    }
+                    if (hit) {
+                        uint32_t s1 = hit->pos + hit->n_tokens;
+                        uint32_t seg = (s1 < end ? s1 : end) - cur;
+                        bool seg_last = is_last && (cur + seg == end);
+                        const float *e_ptr = hit->embds + (size_t)(cur - hit->pos) * hit->dim;
+                        if (use_mtp_mm) {
+                            prc = s->be.slot_mtp_prefill_embd(
+                                s->be.ctx, sl->slot_id, e_ptr, seg,
+                                seg_last ? s->logits_buf : NULL);
+                        } else {
+                            prc = s->be.slot_prefill_embd(
+                                s->be.ctx, sl->slot_id, e_ptr, seg,
+                                seg_last, seg_last ? s->logits_buf : NULL);
+                        }
+                        cur += seg;
+                    } else {
+                        uint32_t seg = next_span_start - cur;
+                        bool seg_last = is_last && (cur + seg == end);
+                        if (use_mtp_mm) {
+                            prc = s->be.mtp_prefill(
+                                s->be.ctx, sl->slot_id, r->tokens + cur, seg,
+                                seg_last ? s->logits_buf : NULL);
+                        } else {
+                            prc = s->be.slot_prefill(
+                                s->be.ctx, sl->slot_id, r->tokens + cur, seg,
+                                seg_last, seg_last ? s->logits_buf : NULL);
+                        }
+                        cur += seg;
+                    }
                 }
             }
             if (prc == 0 && use_mtp_mm) r->mtp_synced = true;

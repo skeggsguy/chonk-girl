@@ -1057,11 +1057,32 @@ chonk_model_t *chonk_model_load(const chonk_model_cfg_t *cfg) {
             chonk_gguf_free(g);
             return NULL;
         }
-        if (g_mirror->n_splits != g->n_splits) {
-            fprintf(stderr, "chonk_model_load: mirror split count mismatch\n");
+        if (g_mirror->n_splits != g->n_splits ||
+            g_mirror->n_split_geo != g->n_split_geo ||
+            g_mirror->n_tensors != g->n_tensors) {
+            fprintf(stderr,
+                    "chonk_model_load: mirror mismatch (splits %zu vs %zu, tensors %zu vs %zu)\n",
+                    g_mirror->n_splits, g->n_splits, g_mirror->n_tensors, g->n_tensors);
             chonk_gguf_free(g_mirror);
             chonk_gguf_free(g);
             return NULL;
+        }
+        for (size_t s = 0; s < g->n_splits; s++) {
+            if (!g_mirror->split_paths[s] ||
+                g_mirror->split_file_sizes[s] != g->split_file_sizes[s] ||
+                g_mirror->split_data_offsets[s] != g->split_data_offsets[s]) {
+                fprintf(stderr,
+                        "chonk_model_load: mirror shard %zu size/layout mismatch "
+                        "(%llu B @ %llu vs %llu B @ %llu) — mirror must be a byte-identical copy\n",
+                        s,
+                        (unsigned long long)g_mirror->split_file_sizes[s],
+                        (unsigned long long)g_mirror->split_data_offsets[s],
+                        (unsigned long long)g->split_file_sizes[s],
+                        (unsigned long long)g->split_data_offsets[s]);
+                chonk_gguf_free(g_mirror);
+                chonk_gguf_free(g);
+                return NULL;
+            }
         }
     }
 
@@ -2204,11 +2225,11 @@ static int forward_chunk_ex(chonk_model_t               *m,
                 has_prev_plan = false;
             }
 
-            /* R4-4: Zero-overshoot pre-layer yield! Committing prev all-hit/dense layer(s)
-             * above reveals their true GPU wall time; if budget_ms is already spent, yield
-             * cleanly at layer il BEFORE launching il's SSD fetches & GPU work! */
+            /* Zero-overshoot pre-layer MoE yield: if >= half of budget_ms is already
+             * spent after prior layer(s), yield BEFORE launching another MoE layer so
+             * we never stack a 2nd MoE layer past budget_ms! */
             if (budget_ms > 0.0 && out_next_layer && il > cur_layer &&
-                (now_ms() - t_chunk0) >= budget_ms) {
+                (now_ms() - t_chunk0) >= budget_ms * 0.5) {
                 if (prof) prof->total_ms += (now_ms() - t_chunk0);
                 *out_next_layer = il;
                 return 1;
@@ -3044,20 +3065,26 @@ static int forward_chunk_ex(chonk_model_t               *m,
         }
 
         /* Layer-preemptible yield: commit current layer, release desk pins,
-         * and yield cleanly at layer boundary so active decoders never crawl! */
-        if (budget_ms > 0.0 && out_next_layer && (il + 1u) < hp->block_count &&
-            (now_ms() - t_chunk0) >= budget_ms) {
-            double y_ms = 0.0;
-            if (!chonk_metal_cmd_commit_sync(cmd, &y_ms)) goto fail;
-            chonk_metal_cmd_free(cmd);
-            cmd = NULL;
-            if (has_prev_plan) {
-                chonk_desk_unpin(m->desk, &prev_plan);
-                has_prev_plan = false;
+         * and yield cleanly at layer boundary (or before chunk-end Layer-40 MTP)
+         * so active decoders never stall behind stacked layers or chunk-end MTP! */
+        if (budget_ms > 0.0 && out_next_layer) {
+            const double elapsed_ms = now_ms() - t_chunk0;
+            const bool yield_mid = ((il + 1u) < hp->block_count && elapsed_ms >= budget_ms);
+            const bool yield_mtp = ((il + 1u) == hp->block_count && all_rows_hidden &&
+                                    elapsed_ms >= budget_ms * 0.5);
+            if (yield_mid || yield_mtp) {
+                double y_ms = 0.0;
+                if (!chonk_metal_cmd_commit_sync(cmd, &y_ms)) goto fail;
+                chonk_metal_cmd_free(cmd);
+                cmd = NULL;
+                if (has_prev_plan) {
+                    chonk_desk_unpin(m->desk, &prev_plan);
+                    has_prev_plan = false;
+                }
+                if (prof) prof->total_ms += (now_ms() - t_chunk0);
+                *out_next_layer = il + 1u;
+                return 1;
             }
-            if (prof) prof->total_ms += (now_ms() - t_chunk0);
-            *out_next_layer = il + 1u;
-            return 1;
         }
     }
 
@@ -3310,6 +3337,27 @@ int chonk_model_slot_forward_prefill(chonk_model_t         *m,
             return -1;
         }
         off += chunk;
+    }
+    return 0;
+}
+
+int chonk_model_embed_tokens(const chonk_model_t *m,
+                             const int32_t       *tokens,
+                             uint32_t             n_tokens,
+                             float               *out_embds) {
+    if (!m || !tokens || !out_embds || n_tokens == 0u) return -1;
+    if (m->token_embd.type != CHONK_TYPE_Q8_0) return -1;
+    const uint32_t D = m->hp.n_embd;
+    const uint32_t V = m->hp.vocab_size;
+    if (D == 0u || (D % 32u) != 0u) return -1;
+    const uint8_t *base = (const uint8_t *)arg_host_ptr(m->token_embd.arg);
+    if (!base) return -1;
+    const size_t row_bytes = (size_t)(D / 32u) * 34u;
+    for (uint32_t t = 0u; t < n_tokens; t++) {
+        int32_t tid = tokens[t];
+        if (tid < 0 || (uint32_t)tid >= V) return -1;
+        chonk_dequant_q8_0(base + (size_t)(uint32_t)tid * row_bytes,
+                           out_embds + (size_t)t * D, D);
     }
     return 0;
 }

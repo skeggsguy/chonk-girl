@@ -186,6 +186,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--srv-bin", default="./build/bin/chonky-server")
     ap.add_argument("--model", required=True)
+    ap.add_argument("--mirror", default=None, help="Optional 2nd-SSD mirror shard-1 path")
     ap.add_argument("--mtp", required=True)
     ap.add_argument("--desk-mib", type=int, default=32768)
     ap.add_argument("--only", default="all", help="comma-separated subset or 'all'")
@@ -196,8 +197,9 @@ def main():
         "c1", "pf_dec", "c2_util", "c2", "c4", "c2_pp", "c4_4k"
     }
 
+    extra_args = ["--mirror", args.mirror] if args.mirror else None
     port = free_port()
-    srv = start_server(args.srv_bin, port, args.model, args.mtp, args.desk_mib)
+    srv = start_server(args.srv_bin, port, args.model, args.mtp, args.desk_mib, extra_args=extra_args)
     out = {}
     try:
         # Warmup

@@ -317,6 +317,15 @@ int chonk_model_prefill_batch_slice(chonk_model_t         *m,
                                     float                 *out_logits_flat,
                                     chonk_model_profile_t *prof);
 
+/* Look up and dequantize `n_tokens` token embeddings from token_embd.weight
+ * into caller-provided FP32 buffer `out_embds` [n_tokens, n_embd].
+ * Bit-identical to GPU chonk_ops_embed_q8_0; used by the scheduler to fuse
+ * mixed text + vision spans into a single 40-layer prefill sweep. */
+int chonk_model_embed_tokens(const chonk_model_t *m,
+                             const int32_t       *tokens,
+                             uint32_t             n_tokens,
+                             float               *out_embds);
+
 /* Prefill pre-computed FP32 embeddings [n_tokens, D] directly into `slot`
  * (used for multimodal vision token injection after chonk_vision_encode). */
 int chonk_model_slot_forward_prefill_embd(chonk_model_t         *m,
