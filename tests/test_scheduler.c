@@ -2751,6 +2751,93 @@ int main(void) {
         chonk_kv_pool_destroy(mb.kv_pool);
     }
 
-    printf("test_scheduler: ALL 25 SCENARIOS PASSED\n");
+    /* ---- S26: per-request MTP telemetry via chonk_sched_last_req_stats ---- */
+    {
+        mock_be_t mb; chonk_sched_backend_t be;
+        init_mock(&mb, &be, 2u, true);
+        chonk_sched_cfg_t cfg = {
+            .n_main_slots = 2u,
+            .enable_utility_lane = false,
+            .enable_mtp = true,
+            .mtp_k = 2u,
+        };
+        chonk_sched_t *sc = chonk_sched_create_with_backend(&be, &cfg);
+        assert(sc != NULL);
+
+        /* Capture last_req_stats after completion (mirrors chonky_server.c). */
+        int32_t p1[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+        int32_t p2[8] = {20, 21, 22, 23, 24, 25, 26, 27};
+
+        /* Solo request hitting max_tokens (hit_len path in emit_sampled_token). */
+        rec_t r1 = {0};
+        uint64_t id1 = 0;
+        chonk_sched_req_t rq1 = {
+            .prompt_tokens = p1, .n_prompt = 8u, .max_tokens = 10u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r1,
+        };
+        rq1.sampler.temp = 0.0f;
+        assert(chonk_sched_submit(sc, &rq1, &id1) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r1.done && r1.n_toks == 10u && r1.reason == CHONK_FINISH_LENGTH);
+
+        chonk_sched_req_stats_t rs1 = {0};
+        assert(chonk_sched_last_req_stats(sc, id1, &rs1));
+        assert(rs1.mtp_rounds >= 1u && rs1.mtp_drafted >= 1u &&
+               rs1.mtp_accepted <= rs1.mtp_drafted);
+
+        chonk_sched_stats_t gst1 = {0};
+        chonk_sched_get_stats(sc, &gst1);
+        assert(rs1.mtp_rounds == gst1.mtp_rounds);
+        assert(rs1.mtp_drafted == gst1.mtp_drafted);
+        assert(rs1.mtp_accepted == gst1.mtp_accepted);
+
+        /* Non-matching req_id must return false and zero output. */
+        chonk_sched_req_stats_t rs_miss = {99u, 99u, 99u};
+        assert(!chonk_sched_last_req_stats(sc, id1 + 999u, &rs_miss));
+        assert(rs_miss.mtp_rounds == 0u && rs_miss.mtp_drafted == 0u && rs_miss.mtp_accepted == 0u);
+
+        /* Second solo request ending on stop token (finish_slot_with_cause path).
+         * Pick a token from r1 that first appears at index >= 4 so MTP runs first. */
+        int32_t stop_tok = -1;
+        for (uint32_t k = 4u; k < r1.n_toks; k++) {
+            bool seen_earlier = false;
+            for (uint32_t j = 0; j < k; j++) {
+                if (r1.toks[j] == r1.toks[k]) { seen_earlier = true; break; }
+            }
+            if (!seen_earlier) { stop_tok = r1.toks[k]; break; }
+        }
+        assert(stop_tok >= 0);
+
+        rec_t r2 = {0};
+        uint64_t id2 = 0;
+        chonk_sched_req_t rq2 = {
+            .prompt_tokens = p1, .n_prompt = 8u, .max_tokens = 32u,
+            .lane = CHONK_LANE_MAIN, .sampler = chonk_sampler_params_default(),
+            .on_token = on_tok, .user = &r2,
+        };
+        rq2.sampler.temp = 0.0f;
+        rq2.stop_tokens[0] = stop_tok;
+        rq2.n_stop_tokens  = 1u;
+        (void)p2;
+        assert(chonk_sched_submit(sc, &rq2, &id2) == CHONK_SCHED_OK);
+        while (chonk_sched_step(sc) > 0) {}
+        assert(r2.done && r2.reason == CHONK_FINISH_STOP);
+
+        chonk_sched_req_stats_t rs2 = {0};
+        assert(chonk_sched_last_req_stats(sc, id2, &rs2));
+        chonk_sched_stats_t gst2 = {0};
+        chonk_sched_get_stats(sc, &gst2);
+        assert(rs2.mtp_rounds >= 1u && rs2.mtp_drafted >= 1u);
+        assert(rs1.mtp_rounds + rs2.mtp_rounds == gst2.mtp_rounds);
+        assert(rs1.mtp_drafted + rs2.mtp_drafted == gst2.mtp_drafted);
+        assert(rs1.mtp_accepted + rs2.mtp_accepted == gst2.mtp_accepted);
+
+        printf("  [PASS] S26: per-request MTP telemetry (length + stop paths match global deltas)\n");
+        chonk_sched_destroy(sc);
+        chonk_kv_pool_destroy(mb.kv_pool);
+    }
+
+    printf("test_scheduler: ALL 26 SCENARIOS PASSED\n");
     return 0;
 }
