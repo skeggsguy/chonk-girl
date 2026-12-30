@@ -73,6 +73,9 @@ typedef struct sched_req_item {
     bool                   mtp_synced;     /* true if slot MTP Layer 40 KV is live */
     double                 mtp_accept_ema; /* per-request EMA (never globally kills MTP!) */
     uint32_t               mtp_cooldown;   /* steps to skip MTP before re-probing */
+    uint32_t               mtp_rounds;     /* per-request MTP verify rounds executed */
+    uint32_t               mtp_drafted;    /* per-request MTP draft tokens proposed  */
+    uint32_t               mtp_accepted;   /* per-request MTP draft tokens accepted  */
     /* Latest exact 64-token page boundary captured during decode so finish_slot()
      * caches ~99% of generated assistant tokens even when cur_pos % 64 != 0! */
     uint32_t               dec_ckpt_n_full;
@@ -124,6 +127,8 @@ struct chonk_sched {
     uint64_t               lru_clock;
     uint64_t               next_req_id;
     chonk_finish_cause_t   last_finish_cause;
+    uint64_t               last_done_req_id;
+    chonk_sched_req_stats_t last_done_req_stats;
 
     /* Scratch buffers for decoding/sampling (reused across steps). */
     float                 *logits_buf;      /* [max(n_slots, MTP_K+1) * vocab] */
@@ -1262,6 +1267,11 @@ static void finish_slot_with_cause(chonk_sched_t *s, sched_slot_t *sl,
     uint32_t n_prompt = r->n_prompt;
     uint32_t cache_rd = r->cache_read_tokens;
     chonk_cache_source_t csrc = r->cache_source;
+    chonk_sched_req_stats_t rstats = {
+        .mtp_rounds   = r->mtp_rounds,
+        .mtp_drafted  = r->mtp_drafted,
+        .mtp_accepted = r->mtp_accepted,
+    };
 
     if (s->pf_active_n > 0u) {
         for (uint32_t i = 0; i < s->pf_active_n; i++) {
@@ -1282,6 +1292,10 @@ static void finish_slot_with_cause(chonk_sched_t *s, sched_slot_t *sl,
     pthread_mutex_lock(&s->mu);
     sl->req = NULL;
     s->last_finish_cause = (reason == CHONK_FINISH_ERROR) ? cause : CHONK_CAUSE_NONE;
+    if (cb) {
+        s->last_done_req_id    = req_id;
+        s->last_done_req_stats = rstats;
+    }
     pthread_mutex_unlock(&s->mu);
 
     req_item_free(r);
@@ -1523,6 +1537,18 @@ chonk_finish_cause_t chonk_sched_last_finish_cause(const chonk_sched_t *s) {
     chonk_finish_cause_t cause = s->last_finish_cause;
     pthread_mutex_unlock(&mutable_s->mu);
     return cause;
+}
+
+bool chonk_sched_last_req_stats(const chonk_sched_t *s, uint64_t req_id,
+                                chonk_sched_req_stats_t *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!s || req_id == 0u || !out) return false;
+    chonk_sched_t *mutable_s = (chonk_sched_t *)s;
+    pthread_mutex_lock(&mutable_s->mu);
+    bool match = (s->last_done_req_id == req_id);
+    if (match) *out = s->last_done_req_stats;
+    pthread_mutex_unlock(&mutable_s->mu);
+    return match;
 }
 
 int chonk_sched_submit(chonk_sched_t *s, const chonk_sched_req_t *req,
@@ -2222,6 +2248,14 @@ static bool emit_sampled_token(chonk_sched_t *s, sched_slot_t *sl, int32_t tok) 
 
     bool hit_len = (r->generated >= r->max_tokens) ||
                    (s->be.slot_seq_pos(s->be.ctx, sl->slot_id) + 1u >= sl->max_ctx);
+    if (hit_len && r->on_token) {
+        pthread_mutex_lock(&s->mu);
+        s->last_done_req_id                 = r->req_id;
+        s->last_done_req_stats.mtp_rounds   = r->mtp_rounds;
+        s->last_done_req_stats.mtp_drafted  = r->mtp_drafted;
+        s->last_done_req_stats.mtp_accepted = r->mtp_accepted;
+        pthread_mutex_unlock(&s->mu);
+    }
     if (r->on_token) {
         r->on_token(r->req_id, tok, hit_len,
                     hit_len ? CHONK_FINISH_LENGTH : CHONK_FINISH_NONE,
@@ -2263,6 +2297,9 @@ static inline bool req_mtp_ready(const sched_req_item_t *r) {
 
 static inline void req_mtp_on_round(sched_req_item_t *r, uint32_t nd, uint32_t n_acc) {
     if (!r || nd == 0u) return;
+    r->mtp_rounds++;
+    r->mtp_drafted  += nd;
+    r->mtp_accepted += n_acc;
     double rate = (double)n_acc / (double)nd;
     r->mtp_accept_ema = 0.85 * r->mtp_accept_ema + 0.15 * rate;
     if (r->mtp_accept_ema < 0.30) {

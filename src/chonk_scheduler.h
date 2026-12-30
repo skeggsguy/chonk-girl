@@ -262,6 +262,12 @@ typedef struct chonk_sched_slot_info {
     uint32_t     generated_tokens;
 } chonk_sched_slot_info_t;
 
+typedef struct chonk_sched_req_stats {
+    uint32_t mtp_rounds;
+    uint32_t mtp_drafted;
+    uint32_t mtp_accepted;
+} chonk_sched_req_stats_t;
+
 typedef struct chonk_sched_stats {
     uint64_t steps;
     uint64_t decode_batches;
@@ -305,6 +311,10 @@ int chonk_sched_cancel(chonk_sched_t *s, uint64_t req_id);
 
 /* Cause associated with the most recently completed failed request. */
 chonk_finish_cause_t chonk_sched_last_finish_cause(const chonk_sched_t *s);
+
+/* Per-request MTP stats for the most recently completed request matching req_id. */
+bool chonk_sched_last_req_stats(const chonk_sched_t *s, uint64_t req_id,
+                                chonk_sched_req_stats_t *out);
 
 /* Run one scheduler iteration (admit -> decode batch / MTP -> 1 prefill chunk).
  * Returns >0 if work was performed, 0 if completely idle, <0 on fatal error. */

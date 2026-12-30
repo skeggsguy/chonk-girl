@@ -3,12 +3,14 @@
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 SERVER_BIN = os.environ.get("CHONK_SERVER_BIN", "./build/bin/chonky-server")
@@ -866,6 +868,24 @@ def main():
 
             st, mh = req_json(mtp_port, "GET", "/health")
             assert st == 200 and mh.get("mtp_rounds", 0) >= 1, mh
+
+            msrv.send_signal(signal.SIGTERM)
+            assert msrv.wait(timeout=5) == 0
+            merr = msrv.stderr.read().decode("utf-8", "replace")
+            msrv = None
+            req_lines = [ln for ln in merr.splitlines() if ln.startswith("[req ")]
+            assert len(req_lines) >= 3, f"expected >=3 [req] log lines:\n{merr}"
+            itl_re = re.compile(r"itl=([0-9.]+)/([0-9.]+)/([0-9.]+)ms")
+            mtp_re = re.compile(r"mtp=(\d+)/(\d+)\(([0-9.]+)%\)")
+            for ln in req_lines:
+                m_itl = itl_re.search(ln)
+                assert m_itl, f"missing itl= telemetry in log line: {ln}"
+                p50, p99, mx = (float(m_itl.group(1)), float(m_itl.group(2)), float(m_itl.group(3)))
+                assert 0.0 <= p50 <= p99 <= mx, f"non-monotone ITL in {ln}"
+            # Unconstrained request #1 must log per-request mtp=acc/draft(pct%);
+            # grammar-constrained last request must NOT log mtp=.
+            assert mtp_re.search(req_lines[0]), f"expected mtp= telemetry on unconstrained req:\n{req_lines[0]}"
+            assert not mtp_re.search(req_lines[-1]), f"unexpected mtp= telemetry on grammar req:\n{req_lines[-1]}"
         finally:
             if msrv is not None and msrv.poll() is None:
                 msrv.send_signal(signal.SIGTERM)
@@ -875,7 +895,50 @@ def main():
                     msrv.kill()
             shutil.rmtree(mtp_shelf, ignore_errors=True)
 
-        print("test_server.py: ALL 28 CONTRACT SCENARIOS PASSED")
+        # 29. ITL + concurrency telemetry under --mock-delay-ms with 2 overlapping requests.
+        del_port = free_port()
+        del_shelf = tempfile.mkdtemp(prefix="chonk_test_delay_srv_")
+        dsrv = None
+        try:
+            dsrv = start_server(del_port, del_shelf, extra=["--mock-delay-ms", "12"])
+            results = [None, None]
+            def _worker(slot_i, msg):
+                results[slot_i] = req_json(del_port, "POST", "/v1/chat/completions", {
+                    "messages": [{"role": "user", "content": msg}],
+                    "max_tokens": 8,
+                })
+            t1 = threading.Thread(target=_worker, args=(0, "concurrent alpha"))
+            t2 = threading.Thread(target=_worker, args=(1, "concurrent beta"))
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+            assert results[0] is not None and results[0][0] == 200, results[0]
+            assert results[1] is not None and results[1][0] == 200, results[1]
+
+            dsrv.send_signal(signal.SIGTERM)
+            assert dsrv.wait(timeout=5) == 0
+            derr = dsrv.stderr.read().decode("utf-8", "replace")
+            dsrv = None
+            dlines = [ln for ln in derr.splitlines() if ln.startswith("[req ")]
+            assert len(dlines) == 2, f"expected 2 [req] lines:\n{derr}"
+            itl_re = re.compile(r"itl=([0-9.]+)/([0-9.]+)/([0-9.]+)ms")
+            for ln in dlines:
+                m_itl = itl_re.search(ln)
+                assert m_itl, f"missing itl= in {ln}"
+                p50, p99, mx = (float(m_itl.group(1)), float(m_itl.group(2)), float(m_itl.group(3)))
+                assert 0.0 <= p50 <= p99 <= mx and mx >= 8.0, f"unexpected delayed ITL in {ln}"
+            assert any("concur=2" in ln for ln in dlines), f"expected concur=2 on overlapping requests:\n{derr}"
+        finally:
+            if dsrv is not None and dsrv.poll() is None:
+                dsrv.send_signal(signal.SIGTERM)
+                try:
+                    dsrv.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    dsrv.kill()
+            shutil.rmtree(del_shelf, ignore_errors=True)
+
+        print("test_server.py: ALL 29 CONTRACT SCENARIOS PASSED")
     finally:
         if srv is not None and srv.poll() is None:
             srv.send_signal(signal.SIGTERM)

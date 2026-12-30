@@ -394,6 +394,85 @@ typedef struct srv_tool_accum {
     sbuf_t args;
 } srv_tool_accum_t;
 
+/* Zero-allocation piecewise-linear inter-token latency (ITL) histogram:
+ *   [0..19]   : 0.0 .. 1.9 ms  (0.1 ms step)
+ *   [20..117] : 2.0 .. 99.0 ms (1.0 ms step)
+ *   [118..207]: 100 .. 990 ms  (10 ms step)
+ *   [208..297]: 1000 .. 9900 ms (100 ms step)
+ *   [298]     : >= 10000 ms */
+#define SRV_ITL_BUCKETS 299u
+
+typedef struct srv_itl_tracker {
+    uint64_t count;
+    uint64_t min_ns;
+    uint64_t max_ns;
+    uint32_t buckets[SRV_ITL_BUCKETS];
+} srv_itl_tracker_t;
+
+static void srv_itl_record(srv_itl_tracker_t *tr, uint64_t dt_ns) {
+    if (tr->count == 0u || dt_ns < tr->min_ns) tr->min_ns = dt_ns;
+    if (dt_ns > tr->max_ns) tr->max_ns = dt_ns;
+    tr->count++;
+
+    uint32_t idx;
+    if (dt_ns < 2000000ULL) {
+        idx = (uint32_t)(dt_ns / 100000ULL);
+    } else if (dt_ns < 100000000ULL) {
+        idx = 20u + (uint32_t)((dt_ns - 2000000ULL) / 1000000ULL);
+    } else if (dt_ns < 1000000000ULL) {
+        idx = 118u + (uint32_t)((dt_ns - 100000000ULL) / 10000000ULL);
+    } else if (dt_ns < 10000000000ULL) {
+        idx = 208u + (uint32_t)((dt_ns - 1000000000ULL) / 100000000ULL);
+    } else {
+        idx = SRV_ITL_BUCKETS - 1u;
+    }
+    if (idx >= SRV_ITL_BUCKETS) idx = SRV_ITL_BUCKETS - 1u;
+    tr->buckets[idx]++;
+}
+
+static double srv_itl_quantile_ms(const srv_itl_tracker_t *tr, double q) {
+    if (!tr || tr->count == 0u) return 0.0;
+    const double min_ms = (double)tr->min_ns / 1000000.0;
+    const double max_ms = (double)tr->max_ns / 1000000.0;
+    if (tr->count == 1u || max_ms <= min_ms) return max_ms;
+
+    double rank_f = ceil(q * (double)tr->count);
+    uint64_t target = rank_f < 1.0 ? 1u : (uint64_t)rank_f;
+    if (target > tr->count) target = tr->count;
+
+    uint64_t acc = 0u;
+    for (uint32_t i = 0; i < SRV_ITL_BUCKETS; i++) {
+        uint32_t c = tr->buckets[i];
+        if (c == 0u) continue;
+        if (acc + c >= target) {
+            double lo_ms, hi_ms;
+            if (i < 20u) {
+                lo_ms = (double)i * 0.1;
+                hi_ms = lo_ms + 0.1;
+            } else if (i < 118u) {
+                lo_ms = 2.0 + (double)(i - 20u);
+                hi_ms = lo_ms + 1.0;
+            } else if (i < 208u) {
+                lo_ms = 100.0 + (double)(i - 118u) * 10.0;
+                hi_ms = lo_ms + 10.0;
+            } else if (i < 298u) {
+                lo_ms = 1000.0 + (double)(i - 208u) * 100.0;
+                hi_ms = lo_ms + 100.0;
+            } else {
+                lo_ms = 10000.0;
+                hi_ms = max_ms > 10000.0 ? max_ms : 10000.0;
+            }
+            double frac = (double)(target - acc) / (double)c;
+            double est = lo_ms + frac * (hi_ms - lo_ms);
+            if (est < min_ms) est = min_ms;
+            if (est > max_ms) est = max_ms;
+            return est;
+        }
+        acc += c;
+    }
+    return max_ms;
+}
+
 struct chonk_server;
 
 typedef struct srv_req_ctx {
@@ -410,6 +489,12 @@ typedef struct srv_req_ctx {
     int                  slot_id;
     uint64_t             submit_ns;
     uint64_t             first_tok_ns;
+    uint64_t             last_tok_ns;
+    srv_itl_tracker_t    itl;
+    uint32_t             peak_slots_active;
+    bool                 desk_start_valid;
+    uint64_t             desk_start_hits;
+    uint64_t             desk_start_misses;
 
     /* String stop sequences and the streaming holdback tail. */
     char                 stop_seqs[SRV_MAX_STOP_SEQS][SRV_MAX_STOP_LEN + 1u];
@@ -1386,8 +1471,10 @@ static void finish_with_error(srv_req_ctx_t *rc) {
 static void srv_note_slot(srv_req_ctx_t *rc) {
     chonk_sched_slot_info_t info[CHONK_MAX_SLOTS];
     uint32_t n = chonk_sched_get_slots(rc->srv->sched, info, CHONK_MAX_SLOTS);
+    uint32_t busy = 0u;
     pthread_mutex_lock(&rc->srv->io_mu);
     for (uint32_t i = 0; i < n; i++) {
+        if (info[i].busy) busy++;
         if (info[i].busy && info[i].req_id == rc->req_id && info[i].req_id > 0) {
             rc->slot_id = (int)info[i].slot_id;
             rc->lane = info[i].lane;
@@ -1395,6 +1482,7 @@ static void srv_note_slot(srv_req_ctx_t *rc) {
         }
     }
     pthread_mutex_unlock(&rc->srv->io_mu);
+    if (busy > rc->peak_slots_active) rc->peak_slots_active = busy;
 }
 
 static void srv_log_request(srv_req_ctx_t *rc, chonk_finish_reason_t reason) {
@@ -1408,6 +1496,44 @@ static void srv_log_request(srv_req_ctx_t *rc, chonk_finish_reason_t reason) {
     if (elapsed_start > 0 && now > elapsed_start) {
         tps = (double)rc->completion_tokens * 1000000000.0 / (double)(now - elapsed_start);
     }
+    const double itl_p50 = srv_itl_quantile_ms(&rc->itl, 0.50);
+    const double itl_p99 = srv_itl_quantile_ms(&rc->itl, 0.99);
+    const double itl_max = (rc->itl.count > 0u) ? ((double)rc->itl.max_ns / 1000000.0) : 0.0;
+
+    char extra[192];
+    size_t elen = 0u;
+    extra[0] = '\0';
+
+    chonk_sched_req_stats_t rstats = {0};
+    if (chonk_sched_last_req_stats(rc->srv->sched, rc->req_id, &rstats) &&
+        rstats.mtp_drafted > 0u) {
+        double acc_pct = 100.0 * (double)rstats.mtp_accepted / (double)rstats.mtp_drafted;
+        int n = snprintf(extra + elen, sizeof(extra) - elen, " mtp=%u/%u(%.1f%%)",
+                         rstats.mtp_accepted, rstats.mtp_drafted, acc_pct);
+        if (n > 0 && (size_t)n < sizeof(extra) - elen) elen += (size_t)n;
+    }
+
+    if (rc->desk_start_valid && rc->srv->model != NULL) {
+        chonk_desk_stats_t dst = {0};
+        if (chonk_model_desk_stats(rc->srv->model, &dst) == 0) {
+            uint64_t d_hits = (dst.hits >= rc->desk_start_hits)
+                                  ? (dst.hits - rc->desk_start_hits) : 0u;
+            uint64_t d_miss = (dst.misses >= rc->desk_start_misses)
+                                  ? (dst.misses - rc->desk_start_misses) : 0u;
+            uint64_t d_tot  = d_hits + d_miss;
+            double hit_pct  = d_tot > 0u ? (100.0 * (double)d_hits / (double)d_tot) : 100.0;
+            int n = snprintf(extra + elen, sizeof(extra) - elen, " desk_miss=%llu(%.1f%%)",
+                             (unsigned long long)d_miss, hit_pct);
+            if (n > 0 && (size_t)n < sizeof(extra) - elen) elen += (size_t)n;
+        }
+    }
+
+    if (rc->peak_slots_active > 1u) {
+        int n = snprintf(extra + elen, sizeof(extra) - elen, " concur=%u",
+                         rc->peak_slots_active);
+        if (n > 0 && (size_t)n < sizeof(extra) - elen) elen += (size_t)n;
+    }
+
     const char *end = "stop";
     if (reason == CHONK_FINISH_ERROR) end = "error";
     else if (reason == CHONK_FINISH_LENGTH) end = "length";
@@ -1424,13 +1550,13 @@ static void srv_log_request(srv_req_ctx_t *rc, chonk_finish_reason_t reason) {
     if (rc->cache_source == CHONK_CACHE_L1_RAM) cache_src = "l1";
     else if (rc->cache_source == CHONK_CACHE_L2_SHELF) cache_src = "l2";
     fprintf(stderr,
-            "[req %02d:%02d:%02d] #%llu api=%s lane=%s prompt=%u (cached=%u src=%s new=%u) gen=%u ttft=%.1fms tps=%.1f end=%s\n",
+            "[req %02d:%02d:%02d] #%llu api=%s lane=%s prompt=%u (cached=%u src=%s new=%u) gen=%u ttft=%.1fms tps=%.1f itl=%.1f/%.1f/%.1fms%s end=%s\n",
             tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
             (unsigned long long)rc->req_id,
             rc->api == API_OPENAI ? "openai" : "anthropic",
             rc->lane == CHONK_LANE_UTILITY ? "utility" : "main",
             rc->prompt_tokens, rc->cache_read_tokens, cache_src, new_tokens,
-            rc->completion_tokens, ttft, tps, end);
+            rc->completion_tokens, ttft, tps, itl_p50, itl_p99, itl_max, extra, end);
     fflush(stderr);
 }
 
@@ -1445,7 +1571,22 @@ static void on_sched_token(uint64_t req_id, int32_t tok_id, bool is_done,
     if (tok_id >= 0) srv_note_slot(rc);
 
     if (tok_id >= 0 && tok_id != rc->srv->eos_id) {
-        if (rc->first_tok_ns == 0) rc->first_tok_ns = monotonic_ns();
+        uint64_t tok_ns = monotonic_ns();
+        if (rc->first_tok_ns == 0) {
+            rc->first_tok_ns = tok_ns;
+            if (rc->srv->model != NULL) {
+                chonk_desk_stats_t dst = {0};
+                if (chonk_model_desk_stats(rc->srv->model, &dst) == 0) {
+                    rc->desk_start_valid  = true;
+                    rc->desk_start_hits   = dst.hits;
+                    rc->desk_start_misses = dst.misses;
+                }
+            }
+        } else {
+            uint64_t dt_ns = tok_ns >= rc->last_tok_ns ? (tok_ns - rc->last_tok_ns) : 0u;
+            srv_itl_record(&rc->itl, dt_ns);
+        }
+        rc->last_tok_ns = tok_ns;
         rc->completion_tokens++;
         uint8_t raw[256];
         size_t raw_len = 0;
@@ -2570,6 +2711,18 @@ static void handle_health(chonk_server_t *srv, int idx) {
     json_object_object_add(root, "mtp_drafted", json_object_new_int64((int64_t)st.mtp_drafted));
     json_object_object_add(root, "mtp_accepted", json_object_new_int64((int64_t)st.mtp_accepted));
     json_object_object_add(root, "mtp_accept_ema", json_object_new_double(st.mtp_accept_ema));
+    if (srv->model != NULL) {
+        chonk_desk_stats_t dst = {0};
+        if (chonk_model_desk_stats(srv->model, &dst) == 0) {
+            uint64_t tot = dst.hits + dst.misses;
+            double hit_rate = tot > 0u ? ((double)dst.hits / (double)tot) : 1.0;
+            json_object_object_add(root, "desk_hits", json_object_new_int64((int64_t)dst.hits));
+            json_object_object_add(root, "desk_misses", json_object_new_int64((int64_t)dst.misses));
+            json_object_object_add(root, "desk_evictions", json_object_new_int64((int64_t)dst.evictions));
+            json_object_object_add(root, "desk_bytes_read", json_object_new_int64((int64_t)dst.bytes_read));
+            json_object_object_add(root, "desk_hit_rate", json_object_new_double(hit_rate));
+        }
+    }
     pthread_mutex_lock(&srv->vision_mu);
     bool vision_loaded = srv->vision_loaded;
     size_t vision_gpu_bytes = srv->vision_gpu_bytes;
