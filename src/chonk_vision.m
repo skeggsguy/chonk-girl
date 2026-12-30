@@ -81,7 +81,7 @@ struct chonk_vision {
     id<MTLLibrary>              lib;
     id<MTLComputePipelineState> pso_rms_norm;
     id<MTLComputePipelineState> pso_linear_bf16;
-    id<MTLComputePipelineState> pso_linear_bf16_f16;
+    id<MTLComputePipelineState> pso_linear_bf16_bf16;
     id<MTLComputePipelineState> pso_linear_f32;
     id<MTLComputePipelineState> pso_rope_2d;
     id<MTLComputePipelineState> pso_mha;
@@ -403,7 +403,7 @@ static void vis_destroy_metal(chonk_vision_t *v) {
     @autoreleasepool {
         v->pso_rms_norm = nil;
         v->pso_linear_bf16 = nil;
-        v->pso_linear_bf16_f16 = nil;
+        v->pso_linear_bf16_bf16 = nil;
         v->pso_linear_f32 = nil;
         v->pso_rope_2d = nil;
         v->pso_mha = nil;
@@ -532,7 +532,7 @@ static double vis_now_ms(void) {
 
 static int vis_ensure_metal_ready(chonk_vision_t *v) {
     if (v->device && v->queue && v->lib &&
-        v->pso_rms_norm && v->pso_linear_bf16 && v->pso_linear_bf16_f16 &&
+        v->pso_rms_norm && v->pso_linear_bf16 && v->pso_linear_bf16_bf16 &&
         v->pso_linear_f32 && v->pso_rope_2d && v->pso_mha && v->pso_add &&
         v->pso_silu_mul && v->pso_gelu && v->pso_unfold) {
         return 0;
@@ -561,17 +561,17 @@ static int vis_ensure_metal_ready(chonk_vision_t *v) {
         return -1;
     }
 
-    v->pso_rms_norm        = make_pso(v->device, v->lib, "vis_rms_norm_f32");
-    v->pso_linear_bf16     = make_pso(v->device, v->lib, "vis_linear_bf16");
-    v->pso_linear_bf16_f16 = make_pso(v->device, v->lib, "vis_linear_bf16_f16");
-    v->pso_linear_f32      = make_pso(v->device, v->lib, "vis_linear_f32");
-    v->pso_rope_2d         = make_pso(v->device, v->lib, "vis_rope_2d_f16");
-    v->pso_mha             = make_pso(v->device, v->lib, "vis_mha_f16");
-    v->pso_add             = make_pso(v->device, v->lib, "vis_add_f32");
-    v->pso_silu_mul        = make_pso(v->device, v->lib, "vis_silu_mul_f32");
-    v->pso_gelu            = make_pso(v->device, v->lib, "vis_gelu_f32");
-    v->pso_unfold          = make_pso(v->device, v->lib, "vis_patch_merge_unfold");
-    if (!v->pso_rms_norm || !v->pso_linear_bf16 || !v->pso_linear_bf16_f16 ||
+    v->pso_rms_norm         = make_pso(v->device, v->lib, "vis_rms_norm_f32");
+    v->pso_linear_bf16      = make_pso(v->device, v->lib, "vis_linear_bf16");
+    v->pso_linear_bf16_bf16 = make_pso(v->device, v->lib, "vis_linear_bf16_bf16");
+    v->pso_linear_f32       = make_pso(v->device, v->lib, "vis_linear_f32");
+    v->pso_rope_2d          = make_pso(v->device, v->lib, "vis_rope_2d_bf16");
+    v->pso_mha              = make_pso(v->device, v->lib, "vis_mha_bf16");
+    v->pso_add              = make_pso(v->device, v->lib, "vis_add_f32");
+    v->pso_silu_mul         = make_pso(v->device, v->lib, "vis_silu_mul_f32");
+    v->pso_gelu             = make_pso(v->device, v->lib, "vis_gelu_f32");
+    v->pso_unfold           = make_pso(v->device, v->lib, "vis_patch_merge_unfold");
+    if (!v->pso_rms_norm || !v->pso_linear_bf16 || !v->pso_linear_bf16_bf16 ||
         !v->pso_linear_f32 || !v->pso_rope_2d || !v->pso_mha || !v->pso_add ||
         !v->pso_silu_mul || !v->pso_gelu || !v->pso_unfold) {
         vis_destroy_metal(v);
@@ -811,11 +811,11 @@ static void enc_linear(id<MTLComputeCommandEncoder> enc, chonk_vision_t *v,
     [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-static void enc_linear_f16(id<MTLComputeCommandEncoder> enc, chonk_vision_t *v,
-                           id<MTLBuffer> x, id<MTLBuffer> w, size_t w_off,
-                           id<MTLBuffer> y, uint32_t N, uint32_t I, uint32_t O) {
+static void enc_linear_bf16(id<MTLComputeCommandEncoder> enc, chonk_vision_t *v,
+                            id<MTLBuffer> x, id<MTLBuffer> w, size_t w_off,
+                            id<MTLBuffer> y, uint32_t N, uint32_t I, uint32_t O) {
     vis_args_linear_t a = { N, I, O, 0 };
-    [enc setComputePipelineState:v->pso_linear_bf16_f16];
+    [enc setComputePipelineState:v->pso_linear_bf16_bf16];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:w offset:w_off atIndex:1];
     [enc setBuffer:y offset:0 atIndex:2];
@@ -925,9 +925,9 @@ int chonk_vision_encode_bytes(chonk_vision_t *v,
 
         for (uint32_t l = 0; l < NL; l++) {
             enc_rms(enc, v, buf_x, v->weights_buf, v->blk[l].ln1, buf_norm, N, D);
-            enc_linear_f16(enc, v, buf_norm, v->weights_buf, v->blk[l].q, buf_q, N, D, D);
-            enc_linear_f16(enc, v, buf_norm, v->weights_buf, v->blk[l].k, buf_k, N, D, D);
-            enc_linear_f16(enc, v, buf_norm, v->weights_buf, v->blk[l].v, buf_v, N, D, D);
+            enc_linear_bf16(enc, v, buf_norm, v->weights_buf, v->blk[l].q, buf_q, N, D, D);
+            enc_linear_bf16(enc, v, buf_norm, v->weights_buf, v->blk[l].k, buf_k, N, D, D);
+            enc_linear_bf16(enc, v, buf_norm, v->weights_buf, v->blk[l].v, buf_v, N, D, D);
 
             /* 2D RoPE on Q and K */
             [enc setComputePipelineState:v->pso_rope_2d];

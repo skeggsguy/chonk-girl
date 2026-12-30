@@ -1,6 +1,10 @@
 /*
  * chonk_vision.metal — Metal 4 compute kernels for Pixtral 30-layer ViT
  * (NemoChonk-Nano mmproj-BF16.gguf).
+ *
+ * Uses native bfloat (BF16, full FP32 exponent range ±3.4e38) for all matmul2d
+ * operands and FP32 accumulation so large ViT SwiGLU/attention activations
+ * (> 65504, which overflow FP16 half to Inf -> NaN) can never overflow.
  */
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -99,11 +103,11 @@ kernel void vis_rms_norm_f32(device const float *x      [[buffer(0)]],
 
 /* --- 2. Linear BF16: Y[N, O] = X[N, I] * W_bf16[O, I]^T ---
  * Metal 4 matmul2d Tensor Core GEMM (BM=64, BN=128, BK=32, 12 KiB SRAM).
- * Stages X[BM, BK] (FP32 -> half) and W[BN, BK] (bfloat -> half) into
- * threadgroup memory and accumulates in FP32 cooperative tensors.
+ * Stages X[BM, BK] (FP32 -> bfloat) and W[BN, BK] (lossless native bfloat)
+ * into threadgroup memory and accumulates in FP32 cooperative tensors.
  * Grid: (ceil(O/128), ceil(N/64), 1), TG: (128, 1, 1).
  */
-#define DEF_VIS_LINEAR_BF16(NAME, OUT_T, IS_F16_OUT) \
+#define DEF_VIS_LINEAR_BF16(NAME, OUT_T, IS_BF16_OUT) \
 kernel void NAME(device const float  *x       [[buffer(0)]], \
                  device const bfloat *w       [[buffer(1)]], \
                  device OUT_T        *y       [[buffer(2)]], \
@@ -116,8 +120,8 @@ kernel void NAME(device const float  *x       [[buffer(0)]], \
     const uint m0 = tgid.y * BM; \
     const uint n0 = tgid.x * BN; \
     if (m0 >= a.N || n0 >= a.O) return; \
-    threadgroup half sA[BM * BK]; \
-    threadgroup half sB[BN * BK]; \
+    threadgroup bfloat sA[BM * BK]; \
+    threadgroup bfloat sB[BN * BK]; \
     mpp::tensor_ops::matmul2d< \
         mpp::tensor_ops::matmul2d_descriptor( \
             BM, BN, BK, false, true, false, \
@@ -142,51 +146,47 @@ kernel void NAME(device const float  *x       [[buffer(0)]], \
     const bool valid_n = (gn < a.O); \
     const size_t w_row_off = valid_n ? ((size_t)gn * a.I) : 0u; \
     const uint nblk = (a.I + BK - 1u) / BK; \
+    const bfloat4 z4 = bfloat4(bfloat(0.0f)); \
     for (uint b = 0u; b < nblk; b++) { \
         const uint k0 = b * BK; \
         const bool full_k = (k0 + BK <= a.I); \
-        threadgroup half4 *adst = (threadgroup half4 *)(sA + a_r * BK + a_c); \
+        threadgroup bfloat4 *adst = (threadgroup bfloat4 *)(sA + a_r * BK + a_c); \
         if (valid_m && full_k) { \
             device const float4 *x4 = (device const float4 *)(x + x_row_off + k0 + a_c); \
-            adst[0] = half4(x4[0]); adst[1] = half4(x4[1]); \
-            adst[2] = half4(x4[2]); adst[3] = half4(x4[3]); \
+            adst[0] = bfloat4(x4[0]); adst[1] = bfloat4(x4[1]); \
+            adst[2] = bfloat4(x4[2]); adst[3] = bfloat4(x4[3]); \
         } else if (valid_m) { \
             for (uint g = 0u; g < 4u; g++) { \
                 uint c = k0 + a_c + g * 4u; \
                 adst[g] = (c + 4u <= a.I) \
-                    ? half4(*(device const float4 *)(x + x_row_off + c)) \
-                    : half4(0.0h); \
+                    ? bfloat4(*(device const float4 *)(x + x_row_off + c)) \
+                    : z4; \
             } \
         } else { \
-            adst[0] = half4(0.0h); adst[1] = half4(0.0h); \
-            adst[2] = half4(0.0h); adst[3] = half4(0.0h); \
+            adst[0] = z4; adst[1] = z4; adst[2] = z4; adst[3] = z4; \
         } \
-        threadgroup half4 *bdst = (threadgroup half4 *)(sB + tid * BK); \
+        threadgroup bfloat4 *bdst = (threadgroup bfloat4 *)(sB + tid * BK); \
         if (valid_n && full_k) { \
             device const bfloat4 *w4 = (device const bfloat4 *)(w + w_row_off + k0); \
-            bdst[0] = half4(float4(w4[0])); bdst[1] = half4(float4(w4[1])); \
-            bdst[2] = half4(float4(w4[2])); bdst[3] = half4(float4(w4[3])); \
-            bdst[4] = half4(float4(w4[4])); bdst[5] = half4(float4(w4[5])); \
-            bdst[6] = half4(float4(w4[6])); bdst[7] = half4(float4(w4[7])); \
+            bdst[0] = w4[0]; bdst[1] = w4[1]; bdst[2] = w4[2]; bdst[3] = w4[3]; \
+            bdst[4] = w4[4]; bdst[5] = w4[5]; bdst[6] = w4[6]; bdst[7] = w4[7]; \
         } else if (valid_n) { \
             for (uint g = 0u; g < 8u; g++) { \
                 uint c = k0 + g * 4u; \
                 bdst[g] = (c + 4u <= a.I) \
-                    ? half4(float4(*(device const bfloat4 *)(w + w_row_off + c))) \
-                    : half4(0.0h); \
+                    ? *(device const bfloat4 *)(w + w_row_off + c) \
+                    : z4; \
             } \
         } else { \
-            bdst[0] = half4(0.0h); bdst[1] = half4(0.0h); \
-            bdst[2] = half4(0.0h); bdst[3] = half4(0.0h); \
-            bdst[4] = half4(0.0h); bdst[5] = half4(0.0h); \
-            bdst[6] = half4(0.0h); bdst[7] = half4(0.0h); \
+            bdst[0] = z4; bdst[1] = z4; bdst[2] = z4; bdst[3] = z4; \
+            bdst[4] = z4; bdst[5] = z4; bdst[6] = z4; bdst[7] = z4; \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
         if (b == 0u) mm0.run(tA, tB, cT); \
         else         mm.run(tA, tB, cT); \
         if (b + 1u < nblk) threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
-    if (IS_F16_OUT) { \
+    if (IS_BF16_OUT) { \
         for (uint16_t i = 0u; i < cT.get_capacity(); i++) { \
             if (cT.is_valid_element(i)) { \
                 auto idx = cT.get_multidimensional_index(i); \
@@ -205,8 +205,8 @@ kernel void NAME(device const float  *x       [[buffer(0)]], \
     } \
 }
 
-DEF_VIS_LINEAR_BF16(vis_linear_bf16,     float, false)
-DEF_VIS_LINEAR_BF16(vis_linear_bf16_f16, half,  true)
+DEF_VIS_LINEAR_BF16(vis_linear_bf16,      float,  false)
+DEF_VIS_LINEAR_BF16(vis_linear_bf16_bf16, bfloat, true)
 
 /* --- 3. Linear F32: Y[N, O] = X[N, I] * W_f32[O, I]^T ---
  * Zero-SRAM native FP32 Metal 4 matmul2d (BM=64, BN=32, dynamic K).
@@ -246,11 +246,11 @@ kernel void vis_linear_f32(device const float *x        [[buffer(0)]],
 }
 
 /* --- 4. 2D RoPE (Pixtral interleaved-freq standard adjacent-pair) ---
- * Operates in-place on FP16 Q/K buffers using FP32 trig math.
+ * Operates in-place on BF16 Q/K buffers using FP32 trig math.
  */
-kernel void vis_rope_2d_f16(device half *qk            [[buffer(0)]],
-                            constant vis_args_rope &a  [[buffer(1)]],
-                            uint2 gid                  [[thread_position_in_grid]]) {
+kernel void vis_rope_2d_bf16(device bfloat *qk          [[buffer(0)]],
+                             constant vis_args_rope &a  [[buffer(1)]],
+                             uint2 gid                  [[thread_position_in_grid]]) {
     uint half_pairs = a.head_dim >> 2;
     uint total_pairs = a.n_heads * (a.head_dim >> 1);
     uint idx = gid.x;
@@ -283,25 +283,25 @@ kernel void vis_rope_2d_f16(device half *qk            [[buffer(0)]],
     size_t base = ((size_t)p * a.n_heads + h) * a.head_dim + (pair << 1);
     float x0 = float(qk[base]);
     float x1 = float(qk[base + 1]);
-    qk[base]     = half(fma(x0, c, -(x1 * s)));
-    qk[base + 1] = half(fma(x0, s,   x1 * c));
+    qk[base]     = bfloat(fma(x0, c, -(x1 * s)));
+    qk[base + 1] = bfloat(fma(x0, s,   x1 * c));
 }
 
 /* --- 5. FlashAttention Bidirectional Multi-Head Attention (Metal 4 matmul2d) ---
- * Q, K, V are [N, n_heads * head_dim] FP16; Out is [N, n_heads * head_dim] FP32.
+ * Q, K, V are [N, n_heads * head_dim] BF16; Out is [N, n_heads * head_dim] FP32.
  * Direct device-tensor Q, K, V feeds Metal 4 matmul2d across all 128 head dims
  * with zero K/V SRAM staging: BM=64, BN=64 (24.75 KiB SRAM, 2 barriers per 64
- * keys), halving K/V reads vs BM=32.
+ * keys), full FP32 exponent range on Q/K/V/P, and FP32 softmax/output accumulators.
  * Grid: (ceil(N/64), n_heads, 1), TG: (128, 1, 1).
  */
-kernel void vis_mha_f16(device const half *Q           [[buffer(0)]],
-                        device const half *K           [[buffer(1)]],
-                        device const half *V           [[buffer(2)]],
-                        device float      *O           [[buffer(3)]],
-                        constant vis_args_mha &a       [[buffer(4)]],
-                        uint2 tgid                     [[threadgroup_position_in_grid]],
-                        uint  tid                      [[thread_index_in_threadgroup]],
-                        uint  sg                       [[simdgroup_index_in_threadgroup]]) {
+kernel void vis_mha_bf16(device const bfloat *Q         [[buffer(0)]],
+                         device const bfloat *K         [[buffer(1)]],
+                         device const bfloat *V         [[buffer(2)]],
+                         device float        *O         [[buffer(3)]],
+                         constant vis_args_mha &a       [[buffer(4)]],
+                         uint2 tgid                     [[threadgroup_position_in_grid]],
+                         uint  tid                      [[thread_index_in_threadgroup]],
+                         uint  sg                       [[simdgroup_index_in_threadgroup]]) {
     constexpr uint BM = 64u;
     constexpr uint BN = 64u;
     constexpr uint HD = 128u;
@@ -314,11 +314,11 @@ kernel void vis_mha_f16(device const half *Q           [[buffer(0)]],
     const uint stride = a.n_heads * a.head_dim;
     const uint lane   = tid & 31u;
 
-    threadgroup float sS[BM * BN];       /* 16 KiB FP32 QK scores */
-    threadgroup half  sP[BM * BN];       /*  8 KiB FP16 softmax probs */
-    threadgroup float sM[BM];
-    threadgroup float sL[BM];
-    threadgroup float sAlpha[BM];
+    threadgroup float  sS[BM * BN];      /* 16 KiB FP32 QK scores */
+    threadgroup bfloat sP[BM * BN];      /*  8 KiB BF16 softmax probs */
+    threadgroup float  sM[BM];
+    threadgroup float  sL[BM];
+    threadgroup float  sAlpha[BM];
 
     if (tid < BM) {
         sM[tid] = -INFINITY;
@@ -342,13 +342,13 @@ kernel void vis_mha_f16(device const half *Q           [[buffer(0)]],
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         metal::execution_simdgroups<4>> mmPV_tail;
 
-    auto mQ = tensor((device half *)(Q + (size_t)q0 * stride + (size_t)h * HD),
+    auto mQ = tensor((device bfloat *)(Q + (size_t)q0 * stride + (size_t)h * HD),
                      dextents<int32_t, 2>(int(HD), int(rem_q)),
                      array<int, 2>({1, int(stride)}));
     auto tS = tensor(sS, dextents<int32_t, 2>(int(BN), int(BM)), array<int, 2>({1, int(BN)}));
     auto tP = tensor(sP, dextents<int32_t, 2>(int(BN), int(BM)), array<int, 2>({1, int(BN)}));
 
-    auto mV_proto = tensor((device half *)(V + (size_t)h * HD),
+    auto mV_proto = tensor((device bfloat *)(V + (size_t)h * HD),
                            dextents<int32_t, 2>(64, int(BN)),
                            array<int, 2>({1, int(stride)}));
     auto cO0 = mmPV.get_destination_cooperative_tensor<decltype(tP), decltype(mV_proto), float>();
@@ -364,7 +364,7 @@ kernel void vis_mha_f16(device const half *Q           [[buffer(0)]],
         const size_t kv_off = (size_t)k0 * stride + (size_t)h * HD;
 
         /* 1. S = Q[rem_q, 128] @ K[rem_k, 128]^T -> sS[64, 64] */
-        auto mK = tensor((device half *)(K + kv_off),
+        auto mK = tensor((device bfloat *)(K + kv_off),
                          dextents<int32_t, 2>(int(HD), int(rem_k)),
                          array<int, 2>({1, int(stride)}));
         mmQK.run(mQ, mK, tS);
@@ -384,8 +384,8 @@ kernel void vis_mha_f16(device const half *Q           [[buffer(0)]],
             const float p0 = ok0 ? exp(sc0 - m_new) : 0.0f;
             const float p1 = ok1 ? exp(sc1 - m_new) : 0.0f;
             const float p_sum = simd_sum(p0 + p1);
-            sP[r * BN + lane]       = half(p0);
-            sP[r * BN + lane + 32u] = half(p1);
+            sP[r * BN + lane]       = bfloat(p0);
+            sP[r * BN + lane + 32u] = bfloat(p1);
             if (lane == 0u) {
                 sAlpha[r] = alpha;
                 sM[r]     = m_new;
@@ -404,10 +404,10 @@ kernel void vis_mha_f16(device const half *Q           [[buffer(0)]],
             }
         }
 
-        auto mV0 = tensor((device half *)(V + kv_off),
+        auto mV0 = tensor((device bfloat *)(V + kv_off),
                           dextents<int32_t, 2>(64, int(rem_k)),
                           array<int, 2>({1, int(stride)}));
-        auto mV1 = tensor((device half *)(V + kv_off + 64u),
+        auto mV1 = tensor((device bfloat *)(V + kv_off + 64u),
                           dextents<int32_t, 2>(64, int(rem_k)),
                           array<int, 2>({1, int(stride)}));
         if (rem_k == BN) {

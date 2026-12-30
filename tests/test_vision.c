@@ -161,7 +161,7 @@ typedef struct {
     uint64_t    off;
 } synth_tinfo_t;
 
-static void write_synth_mmproj(const char *path, bool bad_dtype) {
+static void write_synth_mmproj(const char *path, bool bad_dtype, bool large_ffn) {
     const uint32_t D = 128u, FF = 256u, PD = 128u;
     synth_tinfo_t ts[16] = {
         { "v.patch_embd.weight",     4, { 14, 14, 3, D },   CHONK_TYPE_F32,  0, 0 },
@@ -226,8 +226,20 @@ static void write_synth_mmproj(const char *path, bool bad_dtype) {
         } else {
             uint16_t *bp = (uint16_t *)dst;
             size_t n = ts[i].nbytes / 2u;
+            float scale = 0.02f;
+            if (large_ffn) {
+                if (strcmp(ts[i].name, "v.blk.0.ffn_gate.weight") == 0 ||
+                    strcmp(ts[i].name, "v.blk.0.ffn_up.weight") == 0) {
+                    scale = 150.0f; /* forces silu(gate)*up > 100,000 (> FP16 max 65504) */
+                } else if (strcmp(ts[i].name, "v.blk.0.ffn_down.weight") == 0) {
+                    scale = 1e-5f;
+                }
+            }
             for (size_t j = 0; j < n; j++) {
-                bp[j] = f32_to_bf16(0.02f * (float)(((int)(j % 5) - 2)));
+                float v = large_ffn && (scale > 1.0f)
+                    ? scale * (float)((j % 3u) + 1u)
+                    : scale * (float)(((int)(j % 5) - 2));
+                bp[j] = f32_to_bf16(v);
             }
         }
     }
@@ -486,7 +498,7 @@ static void test_synthetic_mmproj_metal(void) {
     int fd = mkstemp(p_good);
     assert(fd >= 0);
     close(fd);
-    write_synth_mmproj(p_good, false);
+    write_synth_mmproj(p_good, false, false);
 
     chonk_vision_t *v = chonk_vision_create(p_good, "shaders/chonk_vision.metal", true);
     assert(v != NULL && !chonk_vision_is_loaded(v) && chonk_vision_gpu_bytes(v) == 0u);
@@ -566,13 +578,35 @@ static void test_synthetic_mmproj_metal(void) {
     fd = mkstemp(p_bad);
     assert(fd >= 0);
     close(fd);
-    write_synth_mmproj(p_bad, true);
+    write_synth_mmproj(p_bad, true, false);
     chonk_vision_t *vbad = chonk_vision_create(p_bad, "shaders/chonk_vision.metal", false);
     assert(vbad != NULL);
     assert(chonk_vision_encode_bytes(vbad, bmp, bmp_len, &embds, &n_tok, &dim) != 0);
     assert(!chonk_vision_is_loaded(vbad));
     chonk_vision_destroy(vbad);
     unlink(p_bad);
+
+    /* Large SwiGLU intermediate (> 65504 FP16 max) MUST stay finite under BF16 matmul2d
+     * (regression test for real screenshot ViT activations overflowing half -> Inf -> NaN). */
+    char p_big[] = "/tmp/chonk_test_vis_big_XXXXXX";
+    fd = mkstemp(p_big);
+    assert(fd >= 0);
+    close(fd);
+    write_synth_mmproj(p_big, false, true);
+    chonk_vision_t *vbig = chonk_vision_create(p_big, "shaders/chonk_vision.metal", false);
+    assert(vbig != NULL);
+    embds = NULL; n_tok = 0; dim = 0;
+    assert(chonk_vision_encode_bytes(vbig, bmp, bmp_len, &embds, &n_tok, &dim) == 0);
+    assert(n_tok == 5u && dim == 128u && embds != NULL);
+    double sum_abs = 0.0;
+    for (uint32_t i = 0; i < n_tok * dim; i++) {
+        assert(isfinite(embds[i]));
+        sum_abs += fabs((double)embds[i]);
+    }
+    assert(sum_abs > 1e-3);
+    free(embds);
+    chonk_vision_destroy(vbig);
+    unlink(p_big);
     free(bmp);
 }
 
