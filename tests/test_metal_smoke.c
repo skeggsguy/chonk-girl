@@ -16,13 +16,16 @@
  * The test is pure C11; the Metal runtime lives in src/chonk_metal.m.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
 
+#include <mach/mach.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "chonk_metal.h"
@@ -575,6 +578,115 @@ static void test_nocopy_residency(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Test 7: 500 ms residency heartbeat + lazy mmap + MADV_FREE_REUSABLE */
+/* ------------------------------------------------------------------ */
+
+static uint64_t current_phys_footprint(void) {
+    task_vm_info_data_t vm = {0};
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &cnt) != KERN_SUCCESS) {
+        return 0;
+    }
+    return (uint64_t)vm.phys_footprint;
+}
+
+static bool wait_for_beats(chonk_metal_ctx *ctx, uint64_t target, int timeout_ms) {
+    struct timespec req = { 0, 20000000L }; /* 20 ms */
+    for (int elapsed = 0; elapsed < timeout_ms; elapsed += 20) {
+        if (chonk_metal_residency_beats(ctx) >= target) return true;
+        nanosleep(&req, NULL);
+    }
+    return chonk_metal_residency_beats(ctx) >= target;
+}
+
+static void test_residency_heartbeat(void) {
+    section("residency 500 ms heartbeat + lazy mmap + MADV_FREE_REUSABLE");
+
+    const size_t pool_len = 32u * 1024u * 1024u;
+    const size_t half_len = pool_len / 2u;
+    uint8_t *pool = (uint8_t *)mmap(NULL, pool_len, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(pool != MAP_FAILED, "mmap 32 MiB failed");
+    if (pool == MAP_FAILED) return;
+
+    uint64_t fp_base = current_phys_footprint();
+    chonk_metal_buffer *b = chonk_buf_new_nocopy(g_ctx, pool, pool_len);
+    CHECK(b != NULL, "nocopy wrap 32 MiB failed");
+    if (!b) {
+        munmap(pool, pool_len);
+        return;
+    }
+    CHECK(chonk_metal_residency_add(g_ctx, b), "residency_add 32 MiB failed");
+    CHECK(chonk_metal_residency_commit(g_ctx), "residency_commit 32 MiB failed");
+
+    /* Wait for at least 2 heartbeat ticks (500 ms each) while pool is unfaulted. */
+    uint64_t b0 = chonk_metal_residency_beats(g_ctx);
+    CHECK(wait_for_beats(g_ctx, b0 + 2u, 2500),
+          "residency heartbeat did not advance >= 2 beats (start=%llu now=%llu)",
+          (unsigned long long)b0,
+          (unsigned long long)chonk_metal_residency_beats(g_ctx));
+    uint64_t fp_unfaulted = current_phys_footprint();
+
+    /* Fault all 32 MiB with non-zero incompressible data and let another beat fire. */
+    uint32_t *w = (uint32_t *)pool;
+    uint32_t x = 0x9E3779B9u;
+    for (size_t i = 0; i < pool_len / sizeof(uint32_t); i++) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        w[i] = x;
+    }
+    uint64_t fp_just_faulted = current_phys_footprint();
+    uint64_t b1 = chonk_metal_residency_beats(g_ctx);
+    CHECK(wait_for_beats(g_ctx, b1 + 1u, 1500),
+          "residency heartbeat stalled after faulting");
+    uint64_t fp_faulted = current_phys_footprint();
+
+    /* Advise tail 16 MiB reusable and verify footprint drops AND stays dropped
+     * across another heartbeat tick. */
+    CHECK(madvise(pool + half_len, half_len, MADV_FREE_REUSABLE) == 0,
+          "madvise MADV_FREE_REUSABLE failed");
+    uint64_t b2 = chonk_metal_residency_beats(g_ctx);
+    CHECK(wait_for_beats(g_ctx, b2 + 1u, 1500),
+          "residency heartbeat stalled after MADV_FREE_REUSABLE");
+    uint64_t fp_shrunk = current_phys_footprint();
+
+    const double mib = 1024.0 * 1024.0;
+    double d_unfault_mib = ((double)fp_unfaulted    - (double)fp_base)      / mib;
+    double d_fault_mib   = ((double)fp_just_faulted - (double)fp_unfaulted) / mib;
+    double d_reclaim_mib = ((double)fp_faulted      - (double)fp_shrunk)    / mib;
+    printf("  ok: beats=%llu | base=%.1f unfault=%.1f (%+.1f) just_fault=%.1f (%+.1f) fault+beat=%.1f shrunk=%.1f (reclaimed=%.1f) MiB\n",
+           (unsigned long long)chonk_metal_residency_beats(g_ctx),
+           (double)fp_base / mib,
+           (double)fp_unfaulted / mib, d_unfault_mib,
+           (double)fp_just_faulted / mib, d_fault_mib,
+           (double)fp_faulted / mib,
+           (double)fp_shrunk / mib, d_reclaim_mib);
+
+    bool is_san = false;
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    is_san = true;
+#endif
+#endif
+    if (!is_san) {
+        /* Unfaulted 32 MiB nocopy mmap must not be prematurely faulted by heartbeat. */
+        CHECK(d_unfault_mib < 8.0,
+              "heartbeat prematurely faulted lazy mmap (%+.1f MiB)", d_unfault_mib);
+        /* Faulting 32 MiB must increase footprint by ~32 MiB. */
+        CHECK(d_fault_mib >= 24.0,
+              "faulted 32 MiB did not raise footprint as expected (%+.1f MiB)", d_fault_mib);
+        /* Tail 16 MiB MADV_FREE_REUSABLE must stay reclaimed across heartbeat ticks. */
+        CHECK(d_reclaim_mib >= 12.0,
+              "MADV_FREE_REUSABLE reclaim did not hold across heartbeat (%.1f MiB)",
+              d_reclaim_mib);
+    }
+
+    chonk_buf_free(b);
+    munmap(pool, pool_len);
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void) {
     test_init();
@@ -588,6 +700,7 @@ int main(void) {
     test_gemv_q8_0();
     test_reduce_rms();
     test_nocopy_residency();
+    test_residency_heartbeat();
 
     chonk_metal_lib_close(g_lib);
     chonk_metal_free(g_ctx);

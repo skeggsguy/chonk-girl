@@ -12,11 +12,13 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 
 #include "chonk_metal.h"
 
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,10 +27,17 @@
 /* Metal 4.0 language version encoding: major << 16. */
 static const MTLLanguageVersion kChonkMetal4 = (MTLLanguageVersion)(4u << 16);
 
+/* Metal drops requestResidency wiring ~2 s after the last command buffer; a
+ * 500 ms heartbeat keeps the residency set wired across long idle lulls. */
+static const uint64_t kChonkResidencyBeatNs = 500ULL * NSEC_PER_MSEC;
+
 struct chonk_metal_ctx {
     id<MTLDevice>       device;
     id<MTLCommandQueue> queue;
-    id<MTLResidencySet> residency; /* permanent queue-attached residency set */
+    id<MTLResidencySet> residency;       /* permanent queue-attached residency set */
+    dispatch_queue_t    residency_queue; /* serializes residency ops + heartbeat   */
+    dispatch_source_t   residency_timer; /* 500 ms requestResidency heartbeat      */
+    _Atomic uint64_t    residency_beats; /* completed heartbeat ticks              */
     chonk_metal_caps_t  caps;
 };
 
@@ -125,7 +134,8 @@ chonk_metal_ctx *chonk_metal_init(void) {
         }
 
         /* Permanent queue-attached residency set: buffers added to it stay
-         * resident for every command buffer dispatched on ctx->queue. */
+         * resident for every command buffer dispatched on ctx->queue, and the
+         * 500 ms heartbeat keeps them wired while the server is idle. */
         MTLResidencySetDescriptor *res_desc = [MTLResidencySetDescriptor new];
         res_desc.initialCapacity = 1024;
         res_desc.label = @"chonk.residency";
@@ -135,6 +145,31 @@ chonk_metal_ctx *chonk_metal_init(void) {
             [ctx->queue addResidencySet:ctx->residency];
             [ctx->residency commit];
             [ctx->residency requestResidency];
+
+            dispatch_queue_attr_t attr =
+                dispatch_queue_attr_make_with_autorelease_frequency(
+                    DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+            ctx->residency_queue =
+                dispatch_queue_create("chonk.metal.residency", attr);
+            if (ctx->residency_queue) {
+                id<MTLResidencySet> rset = ctx->residency;
+                _Atomic uint64_t *beats = &ctx->residency_beats;
+                ctx->residency_timer = dispatch_source_create(
+                    DISPATCH_SOURCE_TYPE_TIMER, 0, 0, ctx->residency_queue);
+                if (ctx->residency_timer) {
+                    dispatch_source_set_timer(
+                        ctx->residency_timer,
+                        dispatch_time(DISPATCH_TIME_NOW,
+                                      (int64_t)kChonkResidencyBeatNs),
+                        kChonkResidencyBeatNs,
+                        kChonkResidencyBeatNs / 10u);
+                    dispatch_source_set_event_handler(ctx->residency_timer, ^{
+                        [rset requestResidency];
+                        atomic_fetch_add_explicit(beats, 1u, memory_order_relaxed);
+                    });
+                    dispatch_activate(ctx->residency_timer);
+                }
+            }
         }
 
         chonk_metal_caps_t *c = &ctx->caps;
@@ -181,8 +216,24 @@ chonk_metal_ctx *chonk_metal_init(void) {
 void chonk_metal_free(chonk_metal_ctx *ctx) {
     if (!ctx) return;
     @autoreleasepool {
-        /* Tear down the residency set before the queue it is attached to. */
-        if (ctx->residency) {
+        /* Stop the heartbeat and tear down the residency set on the serial
+         * residency queue before releasing the queue it is attached to. */
+        if (ctx->residency_queue) {
+            dispatch_sync(ctx->residency_queue, ^{
+                @autoreleasepool {
+                    if (ctx->residency_timer) {
+                        dispatch_source_cancel(ctx->residency_timer);
+                        ctx->residency_timer = nil;
+                    }
+                    if (ctx->residency) {
+                        [ctx->residency endResidency];
+                        [ctx->queue removeResidencySet:ctx->residency];
+                        ctx->residency = nil;
+                    }
+                }
+            });
+            ctx->residency_queue = nil;
+        } else if (ctx->residency) {
             [ctx->residency endResidency];
             [ctx->queue removeResidencySet:ctx->residency];
             ctx->residency = nil;
@@ -256,8 +307,21 @@ void chonk_buf_free(chonk_metal_buffer *buf) {
         /* Enforce removeAllocation -> commit -> free even if the caller
          * forgot the explicit residency removal. */
         if (buf->resident && buf->ctx && buf->ctx->residency && buf->buf) {
-            [buf->ctx->residency removeAllocation:buf->buf];
-            [buf->ctx->residency commit];
+            chonk_metal_ctx *ctx = buf->ctx;
+            id<MTLAllocation> alloc = (id<MTLAllocation>)buf->buf;
+            if (ctx->residency_queue) {
+                dispatch_sync(ctx->residency_queue, ^{
+                    @autoreleasepool {
+                        if (ctx->residency) {
+                            [ctx->residency removeAllocation:alloc];
+                            [ctx->residency commit];
+                        }
+                    }
+                });
+            } else {
+                [ctx->residency removeAllocation:alloc];
+                [ctx->residency commit];
+            }
             buf->resident = 0;
         }
         buf->buf = nil; /* ARC release before free */
@@ -288,7 +352,16 @@ uint64_t chonk_buf_gpu_addr(const chonk_metal_buffer *buf) {
 bool chonk_metal_residency_add(chonk_metal_ctx *ctx, chonk_metal_buffer *buf) {
     if (!ctx || !ctx->residency || !buf || !buf->buf) return false;
     @autoreleasepool {
-        [ctx->residency addAllocation:(id<MTLAllocation>)buf->buf];
+        id<MTLAllocation> alloc = (id<MTLAllocation>)buf->buf;
+        if (ctx->residency_queue) {
+            dispatch_sync(ctx->residency_queue, ^{
+                @autoreleasepool {
+                    [ctx->residency addAllocation:alloc];
+                }
+            });
+        } else {
+            [ctx->residency addAllocation:alloc];
+        }
         buf->resident = 1;
         return true;
     }
@@ -297,7 +370,16 @@ bool chonk_metal_residency_add(chonk_metal_ctx *ctx, chonk_metal_buffer *buf) {
 void chonk_metal_residency_remove(chonk_metal_ctx *ctx, chonk_metal_buffer *buf) {
     if (!ctx || !ctx->residency || !buf || !buf->buf) return;
     @autoreleasepool {
-        [ctx->residency removeAllocation:(id<MTLAllocation>)buf->buf];
+        id<MTLAllocation> alloc = (id<MTLAllocation>)buf->buf;
+        if (ctx->residency_queue) {
+            dispatch_sync(ctx->residency_queue, ^{
+                @autoreleasepool {
+                    [ctx->residency removeAllocation:alloc];
+                }
+            });
+        } else {
+            [ctx->residency removeAllocation:alloc];
+        }
         buf->resident = 0;
     }
 }
@@ -305,15 +387,36 @@ void chonk_metal_residency_remove(chonk_metal_ctx *ctx, chonk_metal_buffer *buf)
 bool chonk_metal_residency_commit(chonk_metal_ctx *ctx) {
     if (!ctx || !ctx->residency) return false;
     @autoreleasepool {
-        [ctx->residency commit];
-        [ctx->residency requestResidency];
+        if (ctx->residency_queue) {
+            dispatch_sync(ctx->residency_queue, ^{
+                @autoreleasepool {
+                    [ctx->residency commit];
+                    [ctx->residency requestResidency];
+                }
+            });
+        } else {
+            [ctx->residency commit];
+            [ctx->residency requestResidency];
+        }
         return true;
     }
 }
 
 uint32_t chonk_metal_residency_count(const chonk_metal_ctx *ctx) {
     if (!ctx || !ctx->residency) return 0;
+    if (ctx->residency_queue) {
+        __block uint32_t count = 0;
+        dispatch_sync(ctx->residency_queue, ^{
+            count = (uint32_t)ctx->residency.allocationCount;
+        });
+        return count;
+    }
     return (uint32_t)ctx->residency.allocationCount;
+}
+
+uint64_t chonk_metal_residency_beats(const chonk_metal_ctx *ctx) {
+    if (!ctx) return 0;
+    return atomic_load_explicit(&ctx->residency_beats, memory_order_relaxed);
 }
 
 /* ------------------------------------------------------------------ */

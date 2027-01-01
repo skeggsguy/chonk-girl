@@ -151,6 +151,9 @@ bool chonk_metal_residency_commit(chonk_metal_ctx *ctx);
 /* Allocations currently in the set (committed + pending). NULL-safe. */
 uint32_t chonk_metal_residency_count(const chonk_metal_ctx *ctx);
 
+/* Heartbeat ticks completed by the 500 ms requestResidency timer. NULL-safe. */
+uint64_t chonk_metal_residency_beats(const chonk_metal_ctx *ctx);
+
 /* ------------------------------------------------------------------ */
 /* Libraries, kernels, dispatch.                                       */
 /* ------------------------------------------------------------------ */
