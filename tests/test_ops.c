@@ -1788,7 +1788,75 @@ int main(void) {
         printf("  concat2 (T=%u D=%u memcmp==0)\n", CT, CD);
     }
 
-    printf("test_ops: ALL 38 KERNELS PASSED\n");
+    /* Parallel Split-K exact Top-K vs single-TG reference (memcmp==0):
+     * covers normal ReLU-like scores, 90% zero ties, 100% identical ties,
+     * negative values / -INF, valid_n <= K, and mixed-length slot_pos. */
+    {
+        const uint32_t PT = 6u, PN = 16384u, PK = 2048u;
+        chonk_metal_buffer *bsc   = chonk_buf_new(ctx, (size_t)PT * PN * sizeof(float));
+        chonk_metal_buffer *bref  = chonk_buf_new(ctx, (size_t)PT * PK * sizeof(int32_t));
+        chonk_metal_buffer *bpar  = chonk_buf_new(ctx, (size_t)PT * PK * sizeof(int32_t));
+        chonk_metal_buffer *bspos = chonk_buf_new(ctx, (size_t)PT * sizeof(uint32_t));
+        assert(bsc && bref && bpar && bspos);
+
+        float *sc = (float *)chonk_buf_ptr(bsc);
+        for (uint32_t i = 0; i < PN; i++) {
+            /* Row 0: realistic ReLU-sparse positive scores (60% zeros) */
+            float v = frand();
+            sc[0u * PN + i] = (v > 0.2f) ? v * 12.0f : 0.0f;
+            /* Row 1: 90% exact zero ties + 10% discrete 8-level ties */
+            sc[1u * PN + i] = ((i % 10u) == 0u) ? (float)((i * 7u) % 8u) : 0.0f;
+            /* Row 2: 100% identical ties (all 0.0f) */
+            sc[2u * PN + i] = 0.0f;
+            /* Row 3: negative scores, -INF, and positive mix */
+            sc[3u * PN + i] = ((i % 17u) == 0u) ? -INFINITY : (frand() * 5.0f);
+            /* Row 4: strict ascending ramp (tests top bucket edge) */
+            sc[4u * PN + i] = (float)i * 0.001f;
+            /* Row 5: valid_n <= K via slot_pos (garbage past slot_pos[5] must be ignored!) */
+            sc[5u * PN + i] = (i < 777u) ? (frand() + 1.0f) : 999999.0f;
+        }
+
+        /* A) Paged mode (all 6 rows with pos0 = PN - 6 -> valid_n in [PN-5..PN]) */
+        const uint32_t test_Ps[3] = { 1u, 16u, 64u };
+        for (int pi = 0; pi < 3; pi++) {
+            chonk_metal_cmd *tcmd = chonk_metal_cmd_begin(ctx, false);
+            assert(chonk_ops_indexer_topk_ref(ops, tcmd, arg(bsc), arg(bref), PN - PT, PT, PN, PK));
+            chonk_metal_cmd_barrier(tcmd);
+            assert(chonk_ops_indexer_topk_par(ops, tcmd, arg(bsc), arg(bpar), NULL, PN - PT, PT, PN, PK, test_Ps[pi]));
+            assert(chonk_metal_cmd_commit_sync(tcmd, NULL));
+            chonk_metal_cmd_free(tcmd);
+            assert(memcmp(chonk_buf_ptr(bref), chonk_buf_ptr(bpar), (size_t)PT * PK * sizeof(int32_t)) == 0);
+        }
+
+        /* B) Ragged slot_pos mode (mixed short/below-K/long with uninitialized tail garbage!) */
+        uint32_t spos_vals[6] = { 16383u, 4096u, 2048u, 12000u, 8191u, 776u };
+        memcpy(chonk_buf_ptr(bspos), spos_vals, sizeof(spos_vals));
+        /* Put huge sentinel values past spos_vals[t] to prove parallel topk never reads past slot_pos[t]! */
+        for (uint32_t t = 0; t < PT; t++) {
+            for (uint32_t i = spos_vals[t] + 1u; i < PN; i++) {
+                sc[t * PN + i] = 1e9f;
+            }
+        }
+        chonk_metal_cmd *scmd = chonk_metal_cmd_begin(ctx, false);
+        chonk_metal_buf_arg_t sp_arg = arg(bspos);
+        assert(chonk_ops_indexer_topk_par(ops, scmd, arg(bsc), arg(bpar), &sp_arg, 0u, PT, PN, PK, 32u));
+        assert(chonk_metal_cmd_commit_sync(scmd, NULL));
+        chonk_metal_cmd_free(scmd);
+        for (uint32_t t = 0; t < PT; t++) {
+            chonk_metal_buf_arg_t row_sc  = { bsc,  (size_t)t * PN * sizeof(float) };
+            chonk_metal_buf_arg_t row_ref = { bref, (size_t)t * PK * sizeof(int32_t) };
+            chonk_metal_cmd *rcmd = chonk_metal_cmd_begin(ctx, false);
+            assert(chonk_ops_indexer_topk_ref(ops, rcmd, row_sc, row_ref, spos_vals[t], 1u, PN, PK));
+            assert(chonk_metal_cmd_commit_sync(rcmd, NULL));
+            chonk_metal_cmd_free(rcmd);
+        }
+        assert(memcmp(chonk_buf_ptr(bref), chonk_buf_ptr(bpar), (size_t)PT * PK * sizeof(int32_t)) == 0);
+
+        chonk_buf_free(bsc); chonk_buf_free(bref); chonk_buf_free(bpar); chonk_buf_free(bspos);
+        printf("  topk-par (Split-K P=1/16/64 normal+ties+all0+neg+ragged slot_pos memcmp==0)\n");
+    }
+
+    printf("test_ops: ALL 44 KERNELS PASSED\n");
 
     chonk_ops_free(ops);
     chonk_metal_free(ctx);

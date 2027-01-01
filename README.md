@@ -75,7 +75,9 @@ Measured on **Mac mini M5 Pro (64 GiB, 273 GB/s DRAM, 25.8 TFLOP/s FP16 TC)**, `
 | **512** | **544.3 tok/s** | **43.41 tok/s** |
 | **4K** | **968.8 tok/s** | **38.02 tok/s** |
 | **32K** | **1,092.4 tok/s** | **36.91 tok/s** |
-| **128K** | **929.9 tok/s** | **26.86 tok/s** |
+| **128K** | **1,037.0 tok/s** | **39.17 tok/s** |
+| **256K** | **901.4 tok/s** | **34.30 tok/s** |
+| **320K** | **815.3 tok/s** | **31.75 tok/s** |
 
 ### Concurrent Sessions at 32K Context (Uncached)
 

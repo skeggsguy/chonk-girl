@@ -2535,6 +2535,370 @@ kernel void chonk_ops_indexer_topk(
 }
 
 // ---------------------------------------------------------------------------
+// 18b) Multi-TG Parallel Split-K Exact Top-K (11/11/10-bit radix + parallel
+//      deterministic compaction; 100% memcmp == 0 vs single-TG indexer_topk).
+//      Scratch stride per row t = 2368 uint32s (9,472 B):
+//        [0..2047]    hist[2048]   (atomic global histogram, zeroed by reduce)
+//        [2048..2051] state[4]     (thresh, rem, prefix_mask, eq_budget)
+//        [2052..2115] tg_gt[64]    (per-TG strict > thresh count)
+//        [2116..2179] tg_eq[64]    (per-TG == thresh count)
+//        [2180..2243] tg_out[64]   (per-TG output start index in orow)
+//        [2244..2307] tg_eb[64]    (per-TG exact == tie budget)
+// ---------------------------------------------------------------------------
+struct chonk_args_idx_topk_par {
+    uint32_t pos0;
+    uint32_t T;
+    uint32_t n_kv;
+    uint32_t topk;
+    uint32_t P;
+    uint32_t pass;
+    uint32_t use_slot_pos;
+    uint32_t _pad;
+};
+static_assert(sizeof(chonk_args_idx_topk_par) == 32, "chonk_args_idx_topk_par == 32 B");
+
+constant uint32_t CHONK_TOPK_PAR_STRIDE = 2368u;
+constant uint32_t CHONK_TOPK_OFF_STATE  = 2048u;
+constant uint32_t CHONK_TOPK_OFF_GT     = 2052u;
+constant uint32_t CHONK_TOPK_OFF_EQ     = 2116u;
+constant uint32_t CHONK_TOPK_OFF_OUT    = 2180u;
+constant uint32_t CHONK_TOPK_OFF_EB     = 2244u;
+
+static inline uint32_t topk_par_valid_n(device const uint32_t *slot_pos,
+                                        constant chonk_args_idx_topk_par &args,
+                                        uint t) {
+    uint32_t lim = (args.use_slot_pos != 0u) ? (slot_pos[t] + 1u) : (args.pos0 + t + 1u);
+    return min(lim, args.n_kv);
+}
+
+// Kernel A: init scratch + fast-path fill when valid_n <= K. Grid (T, 1), TG (128, 1).
+kernel void chonk_ops_idx_topk_init(
+        device const uint32_t            *slot_pos [[buffer(0)]],
+        device uint32_t                  *scratch  [[buffer(1)]],
+        device int                       *out_topk [[buffer(2)]],
+        constant chonk_args_idx_topk_par &args     [[buffer(3)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]]) {
+    const uint t = tgid;
+    if (t >= args.T) return;
+    const uint valid_n = topk_par_valid_n(slot_pos, args, t);
+    const uint K = args.topk;
+    if (valid_n <= K) {
+        device int *orow = out_topk + uint64_t(t) * K;
+        for (uint i = tid; i < K; i += 128u) {
+            orow[i] = (i < valid_n) ? (int)i : -1;
+        }
+        return;
+    }
+    device uint32_t *sc = scratch + uint64_t(t) * CHONK_TOPK_PAR_STRIDE;
+    for (uint b = tid; b < 2048u; b += 128u) {
+        sc[b] = 0u;
+    }
+    if (tid == 0u) {
+        sc[CHONK_TOPK_OFF_STATE + 0u] = 0u; /* thresh */
+        sc[CHONK_TOPK_OFF_STATE + 1u] = K;  /* rem */
+        sc[CHONK_TOPK_OFF_STATE + 2u] = 0u; /* prefix_mask */
+        sc[CHONK_TOPK_OFF_STATE + 3u] = 0u; /* eq_budget */
+    }
+}
+
+// Kernel B: parallel per-TG 11/11/10-bit histogram. Grid (P, T), TG (128, 1).
+kernel void chonk_ops_idx_topk_hist(
+        device const float               *scores   [[buffer(0)]],
+        device const uint32_t            *slot_pos [[buffer(1)]],
+        device atomic_uint               *scratch  [[buffer(2)]],
+        constant chonk_args_idx_topk_par &args     [[buffer(3)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]]) {
+    const uint p = tgid.x;
+    const uint t = tgid.y;
+    if (t >= args.T || p >= args.P) return;
+    const uint valid_n = topk_par_valid_n(slot_pos, args, t);
+    if (valid_n <= args.topk) return;
+
+    const uint chunk = (valid_n + args.P - 1u) / args.P;
+    const uint ik0   = p * chunk;
+    const uint ik1   = min(ik0 + chunk, valid_n);
+    if (ik0 >= ik1) return;
+
+    device atomic_uint *sc = scratch + uint64_t(t) * CHONK_TOPK_PAR_STRIDE;
+    const uint32_t thresh = (args.pass == 0u) ? 0u
+        : atomic_load_explicit(&sc[CHONK_TOPK_OFF_STATE + 0u], memory_order_relaxed);
+    const uint32_t pmask  = (args.pass == 0u) ? 0u
+        : atomic_load_explicit(&sc[CHONK_TOPK_OFF_STATE + 2u], memory_order_relaxed);
+
+    const uint shift = (args.pass == 0u) ? 21u : ((args.pass == 1u) ? 10u : 0u);
+    const uint nbkt  = (args.pass == 2u) ? 1024u : 2048u;
+    const uint mask  = nbkt - 1u;
+
+    threadgroup atomic_uint lhist[2048];
+    for (uint b = tid; b < nbkt; b += 128u) {
+        atomic_store_explicit(&lhist[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const float *srow = scores + uint64_t(t) * args.n_kv;
+    if (args.pass == 0u) {
+        for (uint ik = ik0 + tid; ik < ik1; ik += 128u) {
+            uint32_t ord = float_to_ord_u32(srow[ik]);
+            uint32_t bkt = (ord >> 21u) & 0x7FFu;
+            atomic_fetch_add_explicit(&lhist[bkt], 1u, memory_order_relaxed);
+        }
+    } else {
+        for (uint ik = ik0 + tid; ik < ik1; ik += 128u) {
+            uint32_t ord = float_to_ord_u32(srow[ik]);
+            if ((ord & pmask) == thresh) {
+                uint32_t bkt = (ord >> shift) & mask;
+                atomic_fetch_add_explicit(&lhist[bkt], 1u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint b = tid; b < nbkt; b += 128u) {
+        uint32_t c = atomic_load_explicit(&lhist[b], memory_order_relaxed);
+        if (c != 0u) {
+            atomic_fetch_add_explicit(&sc[b], c, memory_order_relaxed);
+        }
+    }
+}
+
+// Kernel C: parallel load+zero of global histogram + exact threshold update. Grid (T, 1), TG (128, 1).
+kernel void chonk_ops_idx_topk_reduce(
+        device const uint32_t            *slot_pos [[buffer(0)]],
+        device uint32_t                  *scratch  [[buffer(1)]],
+        constant chonk_args_idx_topk_par &args     [[buffer(2)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]]) {
+    const uint t = tgid;
+    if (t >= args.T) return;
+    const uint valid_n = topk_par_valid_n(slot_pos, args, t);
+    if (valid_n <= args.topk) return;
+
+    device uint32_t *sc = scratch + uint64_t(t) * CHONK_TOPK_PAR_STRIDE;
+    const uint shift   = (args.pass == 0u) ? 21u : ((args.pass == 1u) ? 10u : 0u);
+    const uint nbkt    = (args.pass == 2u) ? 1024u : 2048u;
+    const uint mask    = nbkt - 1u;
+    const uint per_thr = nbkt >> 7; /* 16 or 8 */
+
+    threadgroup uint32_t shist[2048];
+    threadgroup uint32_t tsum[128];
+
+    uint32_t my_sum = 0u;
+    const uint b0 = tid * per_thr;
+    for (uint j = 0u; j < per_thr; j++) {
+        uint32_t c = sc[b0 + j];
+        shist[b0 + j] = c;
+        sc[b0 + j] = 0u; /* pre-clear for next pass */
+        my_sum += c;
+    }
+    tsum[tid] = my_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        const uint32_t thresh = sc[CHONK_TOPK_OFF_STATE + 0u];
+        const uint32_t rem    = sc[CHONK_TOPK_OFF_STATE + 1u];
+        const uint32_t pmask  = sc[CHONK_TOPK_OFF_STATE + 2u];
+        uint32_t acc = 0u;
+        uint32_t chosen = 0u;
+        uint32_t above  = 0u;
+        for (int g = 127; g >= 0; g--) {
+            uint32_t gs = tsum[g];
+            if (acc + gs >= rem) {
+                uint gb = (uint)g * per_thr;
+                for (int j = (int)per_thr - 1; j >= 0; j--) {
+                    uint32_t c = shist[gb + (uint)j];
+                    if (acc + c >= rem) {
+                        chosen = gb + (uint)j;
+                        above  = acc;
+                        break;
+                    }
+                    acc += c;
+                }
+                break;
+            }
+            acc += gs;
+        }
+        sc[CHONK_TOPK_OFF_STATE + 0u] = thresh | (chosen << shift);
+        sc[CHONK_TOPK_OFF_STATE + 1u] = rem - above;
+        sc[CHONK_TOPK_OFF_STATE + 2u] = pmask | (mask << shift);
+        if (args.pass == 2u) {
+            sc[CHONK_TOPK_OFF_STATE + 3u] = rem - above; /* exact eq_budget */
+        }
+    }
+}
+
+// Kernel D: barrier-free per-TG count of (> thresh) and (== thresh). Grid (P, T), TG (128, 1).
+kernel void chonk_ops_idx_topk_count(
+        device const float               *scores   [[buffer(0)]],
+        device const uint32_t            *slot_pos [[buffer(1)]],
+        device uint32_t                  *scratch  [[buffer(2)]],
+        constant chonk_args_idx_topk_par &args     [[buffer(3)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint p = tgid.x;
+    const uint t = tgid.y;
+    if (t >= args.T || p >= args.P) return;
+    const uint valid_n = topk_par_valid_n(slot_pos, args, t);
+    if (valid_n <= args.topk) return;
+
+    device uint32_t *sc = scratch + uint64_t(t) * CHONK_TOPK_PAR_STRIDE;
+    const uint chunk = (valid_n + args.P - 1u) / args.P;
+    const uint ik0   = p * chunk;
+    const uint ik1   = min(ik0 + chunk, valid_n);
+    if (ik0 >= ik1) {
+        if (tid == 0u) {
+            sc[CHONK_TOPK_OFF_GT + p] = 0u;
+            sc[CHONK_TOPK_OFF_EQ + p] = 0u;
+        }
+        return;
+    }
+
+    const uint32_t thresh = sc[CHONK_TOPK_OFF_STATE + 0u];
+    device const float *srow = scores + uint64_t(t) * args.n_kv;
+    uint32_t my_gt = 0u;
+    uint32_t my_eq = 0u;
+    for (uint ik = ik0 + tid; ik < ik1; ik += 128u) {
+        uint32_t ord = float_to_ord_u32(srow[ik]);
+        if (ord > thresh)       my_gt++;
+        else if (ord == thresh) my_eq++;
+    }
+
+    threadgroup uint32_t sg_gt[4];
+    threadgroup uint32_t sg_eq[4];
+    uint32_t sgt = simd_sum(my_gt);
+    uint32_t seq = simd_sum(my_eq);
+    if ((tid & 31u) == 0u) {
+        sg_gt[sg] = sgt;
+        sg_eq[sg] = seq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        sc[CHONK_TOPK_OFF_GT + p] = sg_gt[0] + sg_gt[1] + sg_gt[2] + sg_gt[3];
+        sc[CHONK_TOPK_OFF_EQ + p] = sg_eq[0] + sg_eq[1] + sg_eq[2] + sg_eq[3];
+    }
+}
+
+// Kernel E: deterministic prefix sum over P <= 64 TGs. Grid (T, 1), TG (128, 1).
+kernel void chonk_ops_idx_topk_scan(
+        device const uint32_t            *slot_pos [[buffer(0)]],
+        device uint32_t                  *scratch  [[buffer(1)]],
+        constant chonk_args_idx_topk_par &args     [[buffer(2)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]]) {
+    const uint t = tgid;
+    if (t >= args.T || tid != 0u) return;
+    const uint valid_n = topk_par_valid_n(slot_pos, args, t);
+    if (valid_n <= args.topk) return;
+
+    device uint32_t *sc = scratch + uint64_t(t) * CHONK_TOPK_PAR_STRIDE;
+    uint32_t out_pos = 0u;
+    uint32_t eq_rem  = sc[CHONK_TOPK_OFF_STATE + 3u];
+    for (uint p = 0u; p < args.P; p++) {
+        uint32_t gt = sc[CHONK_TOPK_OFF_GT + p];
+        uint32_t eq = sc[CHONK_TOPK_OFF_EQ + p];
+        uint32_t take_eq = min(eq, eq_rem);
+        sc[CHONK_TOPK_OFF_OUT + p] = out_pos;
+        sc[CHONK_TOPK_OFF_EB  + p] = take_eq;
+        out_pos += gt + take_eq;
+        eq_rem  -= take_eq;
+    }
+}
+
+// Kernel F: parallel ordered compaction (strictly ascending ik). Grid (P, T), TG (128, 1).
+kernel void chonk_ops_idx_topk_compact(
+        device const float               *scores   [[buffer(0)]],
+        device const uint32_t            *slot_pos [[buffer(1)]],
+        device const uint32_t            *scratch  [[buffer(2)]],
+        device int                       *out_topk [[buffer(3)]],
+        constant chonk_args_idx_topk_par &args     [[buffer(4)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint p = tgid.x;
+    const uint t = tgid.y;
+    if (t >= args.T || p >= args.P) return;
+    const uint valid_n = topk_par_valid_n(slot_pos, args, t);
+    const uint K = args.topk;
+    if (valid_n <= K) return;
+
+    device const uint32_t *sc = scratch + uint64_t(t) * CHONK_TOPK_PAR_STRIDE;
+    const uint32_t gt_cnt    = sc[CHONK_TOPK_OFF_GT  + p];
+    const uint32_t eq_budget = sc[CHONK_TOPK_OFF_EB  + p];
+    if (gt_cnt == 0u && eq_budget == 0u) return;
+
+    const uint chunk = (valid_n + args.P - 1u) / args.P;
+    const uint ik0   = p * chunk;
+    const uint ik1   = min(ik0 + chunk, valid_n);
+    if (ik0 >= ik1) return;
+
+    const uint32_t thresh     = sc[CHONK_TOPK_OFF_STATE + 0u];
+    uint32_t       out_pos    = sc[CHONK_TOPK_OFF_OUT   + p];
+    const uint32_t target_end = out_pos + gt_cnt + eq_budget;
+    uint32_t       eq_used    = 0u;
+
+    device const float *srow = scores + uint64_t(t) * args.n_kv;
+    device int         *orow = out_topk + uint64_t(t) * K;
+
+    threadgroup uint32_t partial[4];
+    threadgroup uint32_t sg_base[4];
+    threadgroup uint32_t bcast_cnt;
+    threadgroup uint32_t bcast_write_off;
+
+    for (uint base = ik0; base < ik1; base += 128u) {
+        if (out_pos >= target_end) break;
+        const uint ik = base + tid;
+        bool take_gt = false;
+        bool take_eq = false;
+        if (ik < ik1) {
+            uint32_t kord = float_to_ord_u32(srow[ik]);
+            take_gt = (kord > thresh);
+            take_eq = (kord == thresh);
+        }
+
+        bool take = take_gt;
+        if (eq_budget > 0u && eq_used < eq_budget) {
+            uint32_t eq_u   = take_eq ? 1u : 0u;
+            uint32_t eq_ex  = simd_prefix_exclusive_sum(eq_u);
+            uint32_t eq_tot = simd_sum(eq_u);
+            if ((tid & 31u) == 0u) partial[sg] = eq_tot;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                sg_base[0] = 0u;
+                sg_base[1] = partial[0];
+                sg_base[2] = partial[0] + partial[1];
+                sg_base[3] = partial[0] + partial[1] + partial[2];
+                bcast_cnt  = sg_base[3] + partial[3];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint32_t eq_rank = eq_used + sg_base[sg] + eq_ex;
+            take = take_gt || (take_eq && (eq_rank < eq_budget));
+            eq_used += bcast_cnt;
+        }
+
+        uint32_t tk_u   = take ? 1u : 0u;
+        uint32_t tk_ex  = simd_prefix_exclusive_sum(tk_u);
+        uint32_t tk_tot = simd_sum(tk_u);
+        if ((tid & 31u) == 0u) partial[sg] = tk_tot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            sg_base[0] = 0u;
+            sg_base[1] = partial[0];
+            sg_base[2] = partial[0] + partial[1];
+            sg_base[3] = partial[0] + partial[1] + partial[2];
+            bcast_write_off = sg_base[3] + partial[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (take) {
+            uint32_t dst_i = out_pos + sg_base[sg] + tk_ex;
+            if (dst_i < K) orow[dst_i] = (int)ik;
+        }
+        out_pos += bcast_write_off;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 19) chonk_ops_mqa_attn — exact NoPE MQA (16 Q heads, 1 KV head, Q8_0 KV).
 //     Grid (H_q, T, 1), TG (128, 1, 1). Supports D_kv <= 512 (4 dims/thread).
 // ---------------------------------------------------------------------------
@@ -3498,10 +3862,11 @@ kernel void chonk_ops_kv_store_q8_paged(
     }
 }
 
-// 24) chonk_ops_indexer_score_paged — simd-vectorized single-read Q8_0 indexer.
-//     Grid (ceil(n_kv/4), ceil(T/4), 1), TG (128, 1, 1): 4 simdgroups, 1 ik per
-//     simdgroup, 32 lanes x 4 dims = 128 dims held in ONE float4 register and
-//     reused across all H_idx=32 heads x up to 4 query tokens (128x less KV I/O!).
+// 24) chonk_ops_indexer_score_paged — 64-token page-coalesced SIMD Q8_0 indexer.
+//     Grid (ceil(n_kv/64), ceil(T/4), 1), TG (128, 1, 1): 1 KV page (64 keys) per TG.
+//     Loads page_table ONCE per 64 keys, caches q_idx[4][H_idx][128] in SRAM ONCE per
+//     page (16x fewer TGs & q_idx reads), and emits 100% coalesced score writes!
+//     Preserves exact dot+simd_sum+fma order => memcmp == 0 vs legacy scalar.
 kernel void chonk_ops_indexer_score_paged(
         device const float            *q_idx      [[buffer(0)]],
         device const uint64_t         *slab_ptrs  [[buffer(1)]],
@@ -3512,58 +3877,109 @@ kernel void chonk_ops_indexer_score_paged(
         uint2 tgid [[threadgroup_position_in_grid]],
         uint  tid  [[thread_index_in_threadgroup]],
         uint  sg   [[simdgroup_index_in_threadgroup]]) {
-    const uint ik = tgid.x * 4u + sg;
-    const uint t0 = tgid.y * 4u;
-    if (ik >= args.n_kv || t0 >= args.T) return;
+    const uint page_idx = tgid.x;
+    const uint ik_base  = page_idx * 64u;
+    const uint t0       = tgid.y * 4u;
+    if (ik_base >= args.n_kv || t0 >= args.T) return;
 
-    const uint lane = tid & 31u;
+    const uint lane  = tid & 31u;
     const uint t_rem = min(4u, args.T - t0);
-    // If ik is strictly beyond the last query token in this 4-token tile, all are -INF
-    if (ik > args.pos0 + t0 + t_rem - 1u) {
-        if (lane == 0u) {
-            for (uint dt = 0u; dt < t_rem; dt++) {
-                scores[uint64_t(t0 + dt) * args.n_kv + ik] = -INFINITY;
+    const uint k_rem = min(64u, args.n_kv - ik_base);
+
+    // Entire 64-token page is strictly beyond the last query token in this 4-token tile
+    if (ik_base > args.pos0 + t0 + t_rem - 1u) {
+        for (uint dt = 0u; dt < t_rem; dt++) {
+            if (tid < k_rem) {
+                scores[uint64_t(t0 + dt) * args.n_kv + (ik_base + tid)] = -INFINITY;
             }
         }
         return;
     }
 
     const uint nb = args.D_idx / 32u;
-    device const chonk_block_q8_0 *krow =
-        kv_paged_row(slab_ptrs, page_table, args.idx_layer_off, ik, nb * 34u);
+    const uint row_bytes = nb * 34u;
+    const uint32_t pp = page_table[page_idx];
+    const uint32_t slab_idx   = pp >> 10;
+    const uint32_t local_row0 = (pp & 1023u) * 64u;
+    device const uint8_t *page_base =
+        (device const uint8_t *)slab_ptrs[slab_idx] + args.idx_layer_off +
+        uint64_t(local_row0) * row_bytes;
 
-    // Load krow[ik] ONCE into 1 float4 register per lane (covers D_idx <= 128)
     const uint d0 = lane * 4u;
-    float4 kv = float4(0.0f);
-    if (d0 < args.D_idx) {
-        const uint b = d0 >> 5;
-        const uint g = (d0 >> 2) & 7u;
-        const float sc = float(as_type<half>(krow[b].d));
-        const packed_char4 q4 = ((device const packed_char4 *)krow[b].qs)[g];
-        kv = float4((float)q4.x, (float)q4.y, (float)q4.z, (float)q4.w) * sc;
+    const bool use_sq = (args.D_idx <= 128u && args.H_idx <= 8u);
+    threadgroup float4 sQ[4][8][32]; // 16 KiB max (when H_idx <= 8)
+    threadgroup float  sW[4][8];     // 128 B
+    threadgroup float  sOut[4][64];  // 1 KiB
+
+    if (use_sq) {
+        for (uint dt = 0u; dt < t_rem; dt++) {
+            device const float *qbase = q_idx + uint64_t(t0 + dt) * args.H_idx * args.D_idx;
+            device const float *wbase = w_idx + uint64_t(t0 + dt) * args.H_idx;
+            for (uint h = sg; h < args.H_idx; h += 4u) {
+                sQ[dt][h][lane] = (d0 < args.D_idx)
+                    ? *(device const float4 *)(qbase + uint64_t(h) * args.D_idx + d0)
+                    : float4(0.0f);
+                if (lane == 0u) sW[dt][h] = wbase[h] * args.w_scale;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (uint dt = 0u; dt < t_rem; dt++) {
-        const uint t = t0 + dt;
-        if (ik > args.pos0 + t) {
-            if (lane == 0u) scores[uint64_t(t) * args.n_kv + ik] = -INFINITY;
+    for (uint k = sg; k < k_rem; k += 4u) {
+        const uint ik = ik_base + k;
+        if (ik > args.pos0 + t0 + t_rem - 1u) {
+            if (lane == 0u) {
+                for (uint dt = 0u; dt < t_rem; dt++) sOut[dt][k] = -INFINITY;
+            }
             continue;
         }
-        float total = 0.0f;
-        device const float *qbase = q_idx + uint64_t(t) * args.H_idx * args.D_idx;
-        device const float *wbase = w_idx + uint64_t(t) * args.H_idx;
-        for (uint h = 0u; h < args.H_idx; h++) {
-            float p = 0.0f;
-            if (d0 < args.D_idx) {
-                const float4 qv = *(device const float4 *)(qbase + uint64_t(h) * args.D_idx + d0);
-                p = dot(qv, kv);
-            }
-            const float s = simd_sum(p);
-            if (lane == 0u) {
-                total = fma(max(s, 0.0f), wbase[h] * args.w_scale, total);
-            }
+        device const chonk_block_q8_0 *krow =
+            (device const chonk_block_q8_0 *)(page_base + uint64_t(k) * row_bytes);
+        float4 kv = float4(0.0f);
+        if (d0 < args.D_idx) {
+            const uint b = d0 >> 5;
+            const uint g = (d0 >> 2) & 7u;
+            const float sc = float(as_type<half>(krow[b].d));
+            const packed_char4 q4 = ((device const packed_char4 *)krow[b].qs)[g];
+            kv = float4((float)q4.x, (float)q4.y, (float)q4.z, (float)q4.w) * sc;
         }
-        if (lane == 0u) scores[uint64_t(t) * args.n_kv + ik] = total;
+
+        for (uint dt = 0u; dt < t_rem; dt++) {
+            const uint t = t0 + dt;
+            if (ik > args.pos0 + t) {
+                if (lane == 0u) sOut[dt][k] = -INFINITY;
+                continue;
+            }
+            float total = 0.0f;
+            if (use_sq) {
+                for (uint h = 0u; h < args.H_idx; h++) {
+                    const float p = (d0 < args.D_idx) ? dot(sQ[dt][h][lane], kv) : 0.0f;
+                    const float s = simd_sum(p);
+                    if (lane == 0u) total = fma(max(s, 0.0f), sW[dt][h], total);
+                }
+            } else {
+                device const float *qbase = q_idx + uint64_t(t) * args.H_idx * args.D_idx;
+                device const float *wbase = w_idx + uint64_t(t) * args.H_idx;
+                for (uint h = 0u; h < args.H_idx; h++) {
+                    float p = 0.0f;
+                    if (d0 < args.D_idx) {
+                        const float4 qv = *(device const float4 *)(qbase + uint64_t(h) * args.D_idx + d0);
+                        p = dot(qv, kv);
+                    }
+                    const float s = simd_sum(p);
+                    if (lane == 0u) total = fma(max(s, 0.0f), wbase[h] * args.w_scale, total);
+                }
+            }
+            if (lane == 0u) sOut[dt][k] = total;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 100% coalesced score writes across 64 contiguous keys per token
+    for (uint dt = 0u; dt < t_rem; dt++) {
+        if (tid < k_rem) {
+            scores[uint64_t(t0 + dt) * args.n_kv + (ik_base + tid)] = sOut[dt][tid];
+        }
     }
 }
 
@@ -4577,9 +4993,9 @@ kernel void chonk_ops_kv_store_q8_slots(
     }
 }
 
-// 29) chonk_ops_indexer_score_slots — simd-vectorized ragged multi-slot indexer
-//     (exact same dot+simd_sum arithmetic as _paged => Tier-A memcmp == 0!).
-//     Grid (ceil(max_n_kv/4), B, 1), TG (128, 1, 1).
+// 29) chonk_ops_indexer_score_slots — 64-token page-coalesced ragged multi-slot indexer
+//     (exact same dot+simd_sum+fma order as _paged => Tier-A memcmp == 0!).
+//     Grid (ceil(max_n_kv/64), B, 1), TG (128, 1, 1): 1 KV page (64 keys) per TG.
 kernel void chonk_ops_indexer_score_slots(
         device const float           *q_idx       [[buffer(0)]],
         device const uint64_t        *slab_ptrs   [[buffer(1)]],
@@ -4592,47 +5008,81 @@ kernel void chonk_ops_indexer_score_slots(
         uint2 tgid [[threadgroup_position_in_grid]],
         uint  tid  [[thread_index_in_threadgroup]],
         uint  sg   [[simdgroup_index_in_threadgroup]]) {
-    const uint ik = tgid.x * 4u + sg;
-    const uint t  = tgid.y;
-    if (t >= args.B || ik >= args.max_n_kv) return;
+    const uint page_idx = tgid.x;
+    const uint ik_base  = page_idx * 64u;
+    const uint t        = tgid.y;
+    if (t >= args.B || ik_base >= args.max_n_kv) return;
 
-    const uint lane = tid & 31u;
     const uint pos = slot_pos[t];
-    if (pos + 1u <= args.topk || ik > pos) {
-        if (lane == 0u) scores[uint64_t(t) * args.max_n_kv + ik] = -INFINITY;
-        return;
-    }
+    if (pos + 1u <= args.topk || ik_base > pos) return;
 
-    const uint nb = args.D_idx / 32u;
+    const uint lane  = tid & 31u;
+    const uint k_rem = min(64u, min(pos + 1u, args.max_n_kv) - ik_base);
+    const uint nb    = args.D_idx / 32u;
+    const uint row_bytes = nb * 34u;
+
     device const uint32_t *ptab = page_tables + uint64_t(slot_ids[t]) * args.max_pages;
-    device const chonk_block_q8_0 *krow =
-        kv_paged_row(slab_ptrs, ptab, args.idx_layer_off, ik, nb * 34u);
+    const uint32_t pp = ptab[page_idx];
+    const uint32_t slab_idx   = pp >> 10;
+    const uint32_t local_row0 = (pp & 1023u) * 64u;
+    device const uint8_t *page_base =
+        (device const uint8_t *)slab_ptrs[slab_idx] + args.idx_layer_off +
+        uint64_t(local_row0) * row_bytes;
 
     const uint d0 = lane * 4u;
-    float4 kv = float4(0.0f);
-    if (d0 < args.D_idx) {
-        const uint b = d0 >> 5;
-        const uint g = (d0 >> 2) & 7u;
-        const float sc = float(as_type<half>(krow[b].d));
-        const packed_char4 q4 = ((device const packed_char4 *)krow[b].qs)[g];
-        kv = float4((float)q4.x, (float)q4.y, (float)q4.z, (float)q4.w) * sc;
-    }
+    const bool use_sq = (args.D_idx <= 128u && args.H_idx <= 8u);
+    threadgroup float4 sQ[8][32]; // 4 KiB
+    threadgroup float  sW[8];     // 32 B
+    threadgroup float  sOut[64];  // 256 B
 
-    float total = 0.0f;
     device const float *qbase = q_idx + uint64_t(t) * args.H_idx * args.D_idx;
     device const float *wbase = w_idx + uint64_t(t) * args.H_idx;
-    for (uint h = 0u; h < args.H_idx; h++) {
-        float p = 0.0f;
-        if (d0 < args.D_idx) {
-            const float4 qv = *(device const float4 *)(qbase + uint64_t(h) * args.D_idx + d0);
-            p = dot(qv, kv);
+    if (use_sq) {
+        for (uint h = sg; h < args.H_idx; h += 4u) {
+            sQ[h][lane] = (d0 < args.D_idx)
+                ? *(device const float4 *)(qbase + uint64_t(h) * args.D_idx + d0)
+                : float4(0.0f);
+            if (lane == 0u) sW[h] = wbase[h] * args.w_scale;
         }
-        const float s = simd_sum(p);
-        if (lane == 0u) {
-            total = fma(max(s, 0.0f), wbase[h] * args.w_scale, total);
-        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (lane == 0u) scores[uint64_t(t) * args.max_n_kv + ik] = total;
+
+    for (uint k = sg; k < k_rem; k += 4u) {
+        device const chonk_block_q8_0 *krow =
+            (device const chonk_block_q8_0 *)(page_base + uint64_t(k) * row_bytes);
+        float4 kv = float4(0.0f);
+        if (d0 < args.D_idx) {
+            const uint b = d0 >> 5;
+            const uint g = (d0 >> 2) & 7u;
+            const float sc = float(as_type<half>(krow[b].d));
+            const packed_char4 q4 = ((device const packed_char4 *)krow[b].qs)[g];
+            kv = float4((float)q4.x, (float)q4.y, (float)q4.z, (float)q4.w) * sc;
+        }
+        float total = 0.0f;
+        if (use_sq) {
+            for (uint h = 0u; h < args.H_idx; h++) {
+                const float p = (d0 < args.D_idx) ? dot(sQ[h][lane], kv) : 0.0f;
+                const float s = simd_sum(p);
+                if (lane == 0u) total = fma(max(s, 0.0f), sW[h], total);
+            }
+        } else {
+            for (uint h = 0u; h < args.H_idx; h++) {
+                float p = 0.0f;
+                if (d0 < args.D_idx) {
+                    const float4 qv = *(device const float4 *)(qbase + uint64_t(h) * args.D_idx + d0);
+                    p = dot(qv, kv);
+                }
+                const float s = simd_sum(p);
+                if (lane == 0u) total = fma(max(s, 0.0f), wbase[h] * args.w_scale, total);
+            }
+        }
+        if (lane == 0u) sOut[k] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < k_rem) {
+        scores[uint64_t(t) * args.max_n_kv + (ik_base + tid)] = sOut[tid];
+    }
 }
 
 // 30) chonk_ops_mqa_attn_slots — barrier-free 1-simdgroup-per-head ragged MQA

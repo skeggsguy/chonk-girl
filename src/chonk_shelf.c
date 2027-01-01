@@ -24,6 +24,9 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 
 #ifndef F_NOCACHE
 #define F_NOCACHE 48
@@ -72,6 +75,7 @@ struct chonk_shelf {
 
 /* ---------------------------------------------------------------- helpers */
 
+#if !defined(__ARM_FEATURE_CRC32)
 static pthread_once_t crc32_table_once = PTHREAD_ONCE_INIT;
 static uint32_t crc32_table[4][256];
 
@@ -90,11 +94,41 @@ static void crc32_init_table(void) {
         }
     }
 }
+#endif
 
-/* Portable slice-by-4 IEEE 802.3 CRC-32.  The table is generated once under
- * pthread_once, so every architecture gets the same bit-identical result. */
+/* IEEE 802.3 CRC-32 (polynomial 0xEDB88320). Uses ARMv8 hardware CRC32
+ * instructions on Apple Silicon (bit-identical to the portable slice-by-4
+ * table fallback used on other architectures). */
 static uint32_t crc32_buf(uint32_t crc, const void *data, size_t n) {
     const uint8_t *p = data;
+#if defined(__ARM_FEATURE_CRC32)
+    crc = ~crc;
+    while (n >= 8u) {
+        uint64_t v64;
+        memcpy(&v64, p, sizeof(v64));
+        crc = __crc32d(crc, v64);
+        p += 8;
+        n -= 8;
+    }
+    if (n >= 4u) {
+        uint32_t v32;
+        memcpy(&v32, p, sizeof(v32));
+        crc = __crc32w(crc, v32);
+        p += 4;
+        n -= 4;
+    }
+    if (n >= 2u) {
+        uint16_t v16;
+        memcpy(&v16, p, sizeof(v16));
+        crc = __crc32h(crc, v16);
+        p += 2;
+        n -= 2;
+    }
+    if (n > 0u) {
+        crc = __crc32b(crc, *p);
+    }
+    return ~crc;
+#else
     pthread_once(&crc32_table_once, crc32_init_table);
     crc = ~crc;
     while (n >= 4) {
@@ -108,6 +142,7 @@ static uint32_t crc32_buf(uint32_t crc, const void *data, size_t n) {
     while (n-- > 0)
         crc = crc32_table[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
     return ~crc;
+#endif
 }
 
 static uint64_t fnv1a64(const void *data, size_t n) {

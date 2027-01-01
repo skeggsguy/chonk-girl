@@ -109,6 +109,9 @@ typedef struct {
     chonk_metal_buf_arg_t q_buf;
     chonk_metal_buf_arg_t k_buf;
     chonk_metal_buf_arg_t v_buf;
+    chonk_metal_buf_arg_t mqa_q;
+    chonk_metal_buf_arg_t mqa_k;
+    chonk_metal_buf_arg_t mqa_v;
     chonk_metal_buf_arg_t gate_buf;
     chonk_metal_buf_arg_t alpha_buf;
     chonk_metal_buf_arg_t beta_buf;
@@ -159,7 +162,16 @@ typedef struct {
 
 #define CHONK_IND_MAX_DISPATCHES 2048u
 
-#define CHONK_IDX_SCORES_CAP_FLOATS (4u * 1024u * 1024u) /* 16 MiB fixed cap */
+#define CHONK_IDX_SCORES_MIN_FLOATS (4u  * 1024u * 1024u) /* 16 MiB floor */
+#define CHONK_IDX_SCORES_MAX_FLOATS (32u * 1024u * 1024u) /* 128 MiB cap (fits in ov_mqa slack @ U=2048!) */
+
+static inline uint32_t calc_idx_t_step(uint32_t cap_floats, uint32_t n_kv, uint32_t T) {
+    uint32_t t_step = (n_kv > 0u) ? (cap_floats / n_kv) : T;
+    if (t_step == 0u) t_step = 1u;
+    if (t_step >= 32u) t_step &= ~31u; /* keep Metal 4 BQ=32 TC tiles 100% full */
+    if (t_step > T) t_step = T;
+    return t_step;
+}
 
 struct chonk_model {
     chonk_hparams_t    hp;
@@ -225,6 +237,7 @@ struct chonk_model {
     /* Aliased scratch buffer (< 300 MiB @ ubatch=1024). */
     chonk_metal_buffer *scratch_buf;
     size_t              scratch_bytes;
+    uint32_t            idx_scores_cap_floats;
     chonk_scratch_t     sc;
 
     /* Dedicated persistent streams buffer for layer-preemptible prefill (multi-slot). */
@@ -666,8 +679,15 @@ static int alloc_scratch(chonk_model_t *m) {
         m->sc.ind_meta             = bump_alloc(b, &base, 4u * sizeof(uint32_t));
         m->sc.all_topk_ids         = bump_alloc(b, &base, (size_t)hp->block_count * CHONK_MTP_BATCH_MAX_T * k_exp * sizeof(int32_t));
 
+        /* Overlay A & B share attn_out, then branch so MQA's small k/v (2 MiB
+         * each) never bloat ov_mqa with GDP's 108 MiB k/v. That frees ~175 MiB
+         * of already-paid overlay slack at T=2048 so idx_scores expands up to
+         * 128 MiB at 0.00 MiB extra RAM (eliminating the 262K scalar cliff!). */
+        size_t ov_shared = base;
+        m->sc.attn_out   = bump_alloc(b, &ov_shared, T * D * sizeof(float));
+
         /* Overlay A: GDP sublayer. */
-        size_t ov_gdp = base;
+        size_t ov_gdp = ov_shared;
         m->sc.q_buf     = bump_alloc(b, &ov_gdp, T * H_gdp * D_gdp * sizeof(float));
         m->sc.k_buf     = bump_alloc(b, &ov_gdp, T * H_gdp * D_gdp * R * sizeof(float));
         m->sc.v_buf     = bump_alloc(b, &ov_gdp, T * H_gdp * V_gdp * R * sizeof(float));
@@ -676,52 +696,6 @@ static int alloc_scratch(chonk_model_t *m) {
         m->sc.beta_buf  = bump_alloc(b, &ov_gdp, T * H_gdp * R * sizeof(float));
         m->sc.mixed_buf = bump_alloc(b, &ov_gdp, T * C_gdp * sizeof(float));
         m->sc.gdp_out   = bump_alloc(b, &ov_gdp, T * H_gdp * V_gdp * sizeof(float));
-        m->sc.attn_out  = bump_alloc(b, &ov_gdp, T * D * sizeof(float));
-
-        /* Overlay B: MQA + Lightning Indexer sublayer. */
-        size_t ov_mqa = base;
-        chonk_metal_buf_arg_t mqa_q = bump_alloc(b, &ov_mqa, T * H_q * D_kv * sizeof(float));
-        chonk_metal_buf_arg_t mqa_k = bump_alloc(b, &ov_mqa, T * D_kv * sizeof(float));
-        chonk_metal_buf_arg_t mqa_v = bump_alloc(b, &ov_mqa, T * D_kv * sizeof(float));
-        m->sc.idx_k0     = bump_alloc(b, &ov_mqa, T * D_idx * sizeof(float));
-        m->sc.idx_k      = bump_alloc(b, &ov_mqa, T * D_idx * sizeof(float));
-        m->sc.idx_q_ln   = bump_alloc(b, &ov_mqa, T * D * sizeof(float));
-        m->sc.idx_q      = bump_alloc(b, &ov_mqa, T * H_idx * D_idx * sizeof(float));
-        m->sc.idx_w      = bump_alloc(b, &ov_mqa, T * H_idx * sizeof(float));
-        m->sc.idx_scores = bump_alloc(b, &ov_mqa, (size_t)CHONK_IDX_SCORES_CAP_FLOATS * sizeof(float));
-        m->sc.idx_topk   = bump_alloc(b, &ov_mqa, T * (size_t)hp->indexer_top_k * sizeof(int32_t));
-        m->sc.mqa_out    = bump_alloc(b, &ov_mqa, T * H_q * D_kv * sizeof(float));
-        /* Share q_buf/k_buf/v_buf only when MQA uses dedicated offsets? Wait:
-         * q_buf/k_buf/v_buf are used by BOTH GDP and MQA, and GDP's q_buf is
-         * [3072] while MQA's q is [4096] — place q/k/v at base with max dims! */
-        (void)mqa_q; (void)mqa_k; (void)mqa_v;
-
-        /* Re-layout GDP & MQA cleanly with shared q/k/v at overlay start. */
-        size_t q_dim = H_q * D_kv > H_gdp * D_gdp ? H_q * D_kv : H_gdp * D_gdp;
-        size_t k_dim = H_gdp * D_gdp * R > D_kv ? H_gdp * D_gdp * R : D_kv;
-        size_t v_dim = H_gdp * V_gdp * R > D_kv ? H_gdp * V_gdp * R : D_kv;
-        size_t ov_attn = base;
-        m->sc.q_buf    = bump_alloc(b, &ov_attn, T * q_dim * sizeof(float));
-        m->sc.k_buf    = bump_alloc(b, &ov_attn, T * k_dim * sizeof(float));
-        m->sc.v_buf    = bump_alloc(b, &ov_attn, T * v_dim * sizeof(float));
-        m->sc.attn_out = bump_alloc(b, &ov_attn, T * D * sizeof(float));
-
-        ov_gdp = ov_attn;
-        m->sc.gate_buf  = bump_alloc(b, &ov_gdp, T * H_gdp * V_gdp * sizeof(float));
-        m->sc.alpha_buf = bump_alloc(b, &ov_gdp, T * H_gdp * sizeof(float));
-        m->sc.beta_buf  = bump_alloc(b, &ov_gdp, T * H_gdp * R * sizeof(float));
-        m->sc.mixed_buf = bump_alloc(b, &ov_gdp, T * C_gdp * sizeof(float));
-        m->sc.gdp_out   = bump_alloc(b, &ov_gdp, T * H_gdp * V_gdp * sizeof(float));
-
-        ov_mqa = ov_attn;
-        m->sc.idx_k0     = bump_alloc(b, &ov_mqa, T * D_idx * sizeof(float));
-        m->sc.idx_k      = bump_alloc(b, &ov_mqa, T * D_idx * sizeof(float));
-        m->sc.idx_q_ln   = bump_alloc(b, &ov_mqa, T * D * sizeof(float));
-        m->sc.idx_q      = bump_alloc(b, &ov_mqa, T * H_idx * D_idx * sizeof(float));
-        m->sc.idx_w      = bump_alloc(b, &ov_mqa, T * H_idx * sizeof(float));
-        m->sc.idx_scores = bump_alloc(b, &ov_mqa, (size_t)CHONK_IDX_SCORES_CAP_FLOATS * sizeof(float));
-        m->sc.idx_topk   = bump_alloc(b, &ov_mqa, T * (size_t)hp->indexer_top_k * sizeof(int32_t));
-        m->sc.mqa_out    = bump_alloc(b, &ov_mqa, T * H_q * D_kv * sizeof(float));
 
         /* Overlay C: Dense FFN sublayer. */
         size_t ov_dense = base;
@@ -744,10 +718,31 @@ static int alloc_scratch(chonk_model_t *m) {
         m->sc.sh_mid   = bump_alloc(b, &ov_moe, T * (size_t)max_exp_ff * sizeof(float));
         m->sc.pair_lat = bump_alloc(b, &ov_moe, T * k_exp * D_lat * sizeof(float));
 
-        size_t peak = ov_gdp;
+        /* Overlay B: MQA + Lightning Indexer sublayer. */
+        size_t ov_mqa = ov_shared;
+        m->sc.mqa_q      = bump_alloc(b, &ov_mqa, T * H_q * D_kv * sizeof(float));
+        m->sc.mqa_k      = bump_alloc(b, &ov_mqa, T * D_kv * sizeof(float));
+        m->sc.mqa_v      = bump_alloc(b, &ov_mqa, T * D_kv * sizeof(float));
+        m->sc.idx_k0     = bump_alloc(b, &ov_mqa, T * D_idx * sizeof(float));
+        m->sc.idx_k      = bump_alloc(b, &ov_mqa, T * D_idx * sizeof(float));
+        m->sc.idx_q_ln   = bump_alloc(b, &ov_mqa, T * D * sizeof(float));
+        m->sc.idx_q      = bump_alloc(b, &ov_mqa, T * H_idx * D_idx * sizeof(float));
+        m->sc.idx_w      = bump_alloc(b, &ov_mqa, T * H_idx * sizeof(float));
+        m->sc.idx_topk   = bump_alloc(b, &ov_mqa, T * (size_t)hp->indexer_top_k * sizeof(int32_t));
+        m->sc.mqa_out    = bump_alloc(b, &ov_mqa, T * H_q * D_kv * sizeof(float));
+
+        size_t other_peak = ov_gdp;
+        if (ov_dense > other_peak) other_peak = ov_dense;
+        if (ov_moe   > other_peak) other_peak = ov_moe;
+        size_t slack_bytes = (other_peak > ov_mqa) ? (other_peak - ov_mqa) : 0u;
+        size_t cap_floats  = slack_bytes / sizeof(float);
+        if (cap_floats < CHONK_IDX_SCORES_MIN_FLOATS) cap_floats = CHONK_IDX_SCORES_MIN_FLOATS;
+        if (cap_floats > CHONK_IDX_SCORES_MAX_FLOATS) cap_floats = CHONK_IDX_SCORES_MAX_FLOATS;
+        m->idx_scores_cap_floats = (uint32_t)cap_floats;
+        m->sc.idx_scores = bump_alloc(b, &ov_mqa, cap_floats * sizeof(float));
+
+        size_t peak = other_peak;
         if (ov_mqa > peak) peak = ov_mqa;
-        if (ov_dense > peak) peak = ov_dense;
-        if (ov_moe > peak) peak = ov_moe;
 
         if (pass == 0) {
             size_t total = CHONK_ALIGN_UP(peak, 16384u);
@@ -2471,9 +2466,9 @@ static int forward_chunk_ex(chonk_model_t               *m,
             const uint64_t i_off = v_off + m->kv_v_bytes_per_layer;
 
             const bool need_topk = is_ragged ? (max_n_kv > topk) : (n_kv > topk);
-            if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wq,         m->sc.q_buf,  T, H_q * D_kv, D)) goto fail;
-            if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.k_buf,  T, D_kv,       D)) goto fail;
-            if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.v_buf,  T, D_kv,       D)) goto fail;
+            if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wq,         m->sc.mqa_q,  T, H_q * D_kv, D)) goto fail;
+            if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.mqa_k,  T, D_kv,       D)) goto fail;
+            if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.mqa_v,  T, D_kv,       D)) goto fail;
             if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_attn_k, m->sc.idx_k0, T, D_idx,      D)) goto fail;
             if (need_topk) {
                 if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur,
@@ -2504,8 +2499,8 @@ static int forward_chunk_ex(chonk_model_t               *m,
                     chonk_metal_buf_arg_t ptab_b = {
                         m->kv_page_table_buf, (size_t)s * m->kv_max_pages * sizeof(uint32_t)
                     };
-                    chonk_metal_buf_arg_t kb = m->sc.k_buf; kb.offset += (size_t)r0 * D_kv * sizeof(float);
-                    chonk_metal_buf_arg_t vb = m->sc.v_buf; vb.offset += (size_t)r0 * D_kv * sizeof(float);
+                    chonk_metal_buf_arg_t kb = m->sc.mqa_k; kb.offset += (size_t)r0 * D_kv * sizeof(float);
+                    chonk_metal_buf_arg_t vb = m->sc.mqa_v; vb.offset += (size_t)r0 * D_kv * sizeof(float);
                     chonk_metal_buf_arg_t ib = m->sc.idx_k; ib.offset += (size_t)r0 * D_idx * sizeof(float);
                     if (!chonk_ops_kv_store_q8_paged(m->ops, cmd, kb, vb, ib,
                                                      slab_ptrs_arg, ptab_b,
@@ -2515,7 +2510,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                 }
                 chonk_metal_cmd_barrier(cmd);
 
-                /* Tensor Core matmul2d Lightning Indexer per long-context slot (shares 16 MiB idx_scores). */
+                /* Tensor Core matmul2d Lightning Indexer per long-context slot (shares idx_scores). */
                 for (uint32_t b = 0; b < ragged_n_slots; b++) {
                     uint32_t s = ragged_slot_ids[b], r0 = pf_r_off[b], rc = ragged_row_cnt[b];
                     uint32_t n_kv_b = pf_pos0[b] + rc;
@@ -2523,9 +2518,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                     chonk_metal_buf_arg_t ptab_b = {
                         m->kv_page_table_buf, (size_t)s * m->kv_max_pages * sizeof(uint32_t)
                     };
-                    uint32_t t_step = CHONK_IDX_SCORES_CAP_FLOATS / n_kv_b;
-                    if (t_step == 0) t_step = 1;
-                    if (t_step > rc) t_step = rc;
+                    uint32_t t_step = calc_idx_t_step(m->idx_scores_cap_floats, n_kv_b, rc);
                     for (uint32_t ts = 0; ts < rc; ts += t_step) {
                         uint32_t tn = (rc - ts < t_step) ? (rc - ts) : t_step;
                         chonk_metal_buf_arg_t q_sub = m->sc.idx_q;
@@ -2544,7 +2537,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                     }
                 }
 
-                /* Concurrent 8-head Shared-KV cooperative MQA across all prefilling slots! */
+                /* Concurrent 16-head Flash Tensor Core MQA across all prefilling slots! */
                 for (uint32_t b = 0; b < ragged_n_slots; b++) {
                     uint32_t s = ragged_slot_ids[b], r0 = pf_r_off[b], rc = ragged_row_cnt[b];
                     uint32_t n_kv_b = pf_pos0[b] + rc;
@@ -2552,7 +2545,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                     chonk_metal_buf_arg_t ptab_b = {
                         m->kv_page_table_buf, (size_t)s * m->kv_max_pages * sizeof(uint32_t)
                     };
-                    chonk_metal_buf_arg_t qb = m->sc.q_buf;    qb.offset += (size_t)r0 * H_q * D_kv * sizeof(float);
+                    chonk_metal_buf_arg_t qb = m->sc.mqa_q;    qb.offset += (size_t)r0 * H_q * D_kv * sizeof(float);
                     chonk_metal_buf_arg_t tb = m->sc.idx_topk; tb.offset += (size_t)r0 * topk * sizeof(int32_t);
                     chonk_metal_buf_arg_t ob = m->sc.mqa_out;  ob.offset += (size_t)r0 * H_q * D_kv * sizeof(float);
                     if (!chonk_ops_mqa_attn_paged(m->ops, cmd, qb, slab_ptrs_arg, ptab_b,
@@ -2562,7 +2555,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                 }
             } else if (is_ragged) {
                 if (!chonk_ops_kv_store_q8_slots(m->ops, cmd,
-                                                 m->sc.k_buf, m->sc.v_buf, m->sc.idx_k,
+                                                 m->sc.mqa_k, m->sc.mqa_v, m->sc.idx_k,
                                                  slab_ptrs_arg, all_ptabs_arg,
                                                  m->sc.slot_ids, m->sc.slot_pos,
                                                  k_off, v_off, i_off,
@@ -2570,8 +2563,8 @@ static int forward_chunk_ex(chonk_model_t               *m,
                     goto fail;
                 chonk_metal_cmd_barrier(cmd);
                 if (need_topk) {
-                    /* Sub-chunk over B if B*max_n_kv > 4M floats (16 MiB cap). */
-                    uint32_t b_step = CHONK_IDX_SCORES_CAP_FLOATS / max_n_kv;
+                    /* Sub-chunk over B if B*max_n_kv > idx_scores_cap_floats. */
+                    uint32_t b_step = m->idx_scores_cap_floats / max_n_kv;
                     if (b_step == 0) b_step = 1;
                     if (b_step > T) b_step = T;
                     for (uint32_t bs = 0; bs < T; bs += b_step) {
@@ -2597,7 +2590,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                     }
                 }
                 if (!chonk_ops_mqa_attn_slots(m->ops, cmd,
-                                              m->sc.q_buf, slab_ptrs_arg, all_ptabs_arg,
+                                              m->sc.mqa_q, slab_ptrs_arg, all_ptabs_arg,
                                               m->sc.slot_ids, m->sc.slot_pos,
                                               m->sc.idx_topk, m->sc.mqa_out,
                                               k_off, v_off,
@@ -2605,7 +2598,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                     goto fail;
             } else {
                 if (!chonk_ops_kv_store_q8_paged(m->ops, cmd,
-                                                 m->sc.k_buf, m->sc.v_buf, m->sc.idx_k,
+                                                 m->sc.mqa_k, m->sc.mqa_v, m->sc.idx_k,
                                                  slab_ptrs_arg, page_tab_arg,
                                                  k_off, v_off, i_off,
                                                  pos0, T, D_kv, D_idx))
@@ -2614,10 +2607,8 @@ static int forward_chunk_ex(chonk_model_t               *m,
 
                 const uint32_t use_topk = need_topk ? 1u : 0u;
                 if (use_topk) {
-                    /* Sub-chunk indexer to keep idx_scores <= 16 MiB even at 1.4M ctx. */
-                    uint32_t t_step = CHONK_IDX_SCORES_CAP_FLOATS / n_kv;
-                    if (t_step == 0) t_step = 1;
-                    if (t_step > T) t_step = T;
+                    /* Sub-chunk indexer to keep idx_scores <= idx_scores_cap_floats (32-aligned for TC). */
+                    uint32_t t_step = calc_idx_t_step(m->idx_scores_cap_floats, n_kv, T);
                     for (uint32_t ts = 0; ts < T; ts += t_step) {
                         uint32_t tn = (T - ts < t_step) ? (T - ts) : t_step;
                         chonk_metal_buf_arg_t q_sub = m->sc.idx_q;
@@ -2637,7 +2628,7 @@ static int forward_chunk_ex(chonk_model_t               *m,
                 }
 
                 if (!chonk_ops_mqa_attn_paged(m->ops, cmd,
-                                              m->sc.q_buf, slab_ptrs_arg, page_tab_arg,
+                                              m->sc.mqa_q, slab_ptrs_arg, page_tab_arg,
                                               m->sc.idx_topk, m->sc.mqa_out,
                                               k_off, v_off,
                                               pos0, T, n_kv, H_q, D_kv, topk, use_topk))
@@ -3516,10 +3507,10 @@ static int mtp_forward_chunk_ex(chonk_model_t         *m,
     const uint32_t use_topk = (!kv_only && n_kv > topk) ? 1u : 0u;
 
     if (!kv_only) {
-        if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wq,     m->sc.q_buf,  T, H_q * D_kv, D)) goto fail;
+        if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wq,     m->sc.mqa_q,  T, H_q * D_kv, D)) goto fail;
     }
-    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.k_buf,  T, D_kv,       D)) goto fail;
-    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.v_buf,  T, D_kv,       D)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.mqa_k,  T, D_kv,       D)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.mqa_v,  T, D_kv,       D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_attn_k, m->sc.idx_k0, T, D_idx,      D)) goto fail;
     if (use_topk) {
         if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur, l->idx_q_norm.arg, l->idx_q_norm_b.arg,
@@ -3533,7 +3524,7 @@ static int mtp_forward_chunk_ex(chonk_model_t         *m,
         if (!linear_auto(m->ops, cmd, m->sc.idx_q_ln, &l->idx_attn_q_b, m->sc.idx_q, T, H_idx * D_idx, D)) goto fail;
     }
     chonk_metal_cmd_barrier(cmd);
-    if (!chonk_ops_kv_store_q8_paged(m->ops, cmd, m->sc.k_buf, m->sc.v_buf, m->sc.idx_k,
+    if (!chonk_ops_kv_store_q8_paged(m->ops, cmd, m->sc.mqa_k, m->sc.mqa_v, m->sc.idx_k,
                                      slab_ptrs_arg, page_tab_arg, k_off, v_off, i_off,
                                      pos0, T, D_kv, D_idx)) goto fail;
 
@@ -3549,9 +3540,7 @@ static int mtp_forward_chunk_ex(chonk_model_t         *m,
 
     chonk_metal_cmd_barrier(cmd);
     if (use_topk) {
-        uint32_t t_step = CHONK_IDX_SCORES_CAP_FLOATS / n_kv;
-        if (t_step == 0) t_step = 1;
-        if (t_step > T) t_step = T;
+        uint32_t t_step = calc_idx_t_step(m->idx_scores_cap_floats, n_kv, T);
         for (uint32_t ts = 0; ts < T; ts += t_step) {
             uint32_t tn = (T - ts < t_step) ? (T - ts) : t_step;
             chonk_metal_buf_arg_t q_sub = m->sc.idx_q;
@@ -3567,7 +3556,7 @@ static int mtp_forward_chunk_ex(chonk_model_t         *m,
             chonk_metal_cmd_barrier(cmd);
         }
     }
-    if (!chonk_ops_mqa_attn_paged(m->ops, cmd, m->sc.q_buf, slab_ptrs_arg, page_tab_arg,
+    if (!chonk_ops_mqa_attn_paged(m->ops, cmd, m->sc.mqa_q, slab_ptrs_arg, page_tab_arg,
                                   m->sc.idx_topk, m->sc.mqa_out, k_off, v_off,
                                   pos0, T, n_kv, H_q, D_kv, topk, use_topk)) goto fail;
     chonk_metal_cmd_barrier(cmd);
@@ -4381,14 +4370,14 @@ int chonk_model_mtp_sync_after_batch(chonk_model_t  *m,
     chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_rmsnorm(m->ops, cmd, m->mtp.sc_x, l->attn_norm.arg, m->sc.cur, n_sync, D, hp->rms_eps)) goto fail;
     chonk_metal_cmd_barrier(cmd);
-    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.k_buf,  n_sync, D_kv,  D)) goto fail;
-    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.v_buf,  n_sync, D_kv,  D)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.mqa_k,  n_sync, D_kv,  D)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.mqa_v,  n_sync, D_kv,  D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_attn_k, m->sc.idx_k0, n_sync, D_idx, D)) goto fail;
     chonk_metal_cmd_barrier(cmd);
     if (!chonk_ops_layernorm(m->ops, cmd, m->sc.idx_k0, l->idx_k_norm.arg, l->idx_k_norm_b.arg,
                              m->sc.idx_k, n_sync, D_idx, hp->norm_eps)) goto fail;
     chonk_metal_cmd_barrier(cmd);
-    if (!chonk_ops_kv_store_q8_slots(m->ops, cmd, m->sc.k_buf, m->sc.v_buf, m->sc.idx_k,
+    if (!chonk_ops_kv_store_q8_slots(m->ops, cmd, m->sc.mqa_k, m->sc.mqa_v, m->sc.idx_k,
                                      slab_ptrs_arg, all_ptabs_arg, m->sc.slot_ids, m->sc.slot_pos,
                                      k_off, v_off, i_off, n_sync, m->kv_max_pages, D_kv, D_idx)) goto fail;
 
@@ -4490,10 +4479,10 @@ static int mtp_forward_slots(chonk_model_t         *m,
     chonk_metal_cmd_barrier(cmd);
     const bool need_topk = (!kv_only && max_n_kv > topk);
     if (!kv_only) {
-        if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wq, m->sc.q_buf, T, H_q * D_kv, D)) goto fail;
+        if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wq, m->sc.mqa_q, T, H_q * D_kv, D)) goto fail;
     }
-    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.k_buf,  T, D_kv,  D)) goto fail;
-    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.v_buf,  T, D_kv,  D)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wk,         m->sc.mqa_k,  T, D_kv,  D)) goto fail;
+    if (!linear_auto(m->ops, cmd, m->sc.cur, &l->wv,         m->sc.mqa_v,  T, D_kv,  D)) goto fail;
     if (!linear_auto(m->ops, cmd, m->sc.cur, &l->idx_attn_k, m->sc.idx_k0, T, D_idx, D)) goto fail;
     if (need_topk) {
         if (!chonk_ops_layernorm(m->ops, cmd, m->sc.cur, l->idx_q_norm.arg, l->idx_q_norm_b.arg,
@@ -4507,7 +4496,7 @@ static int mtp_forward_slots(chonk_model_t         *m,
         if (!linear_auto(m->ops, cmd, m->sc.idx_q_ln, &l->idx_attn_q_b, m->sc.idx_q, T, H_idx * D_idx, D)) goto fail;
     }
     chonk_metal_cmd_barrier(cmd);
-    if (!chonk_ops_kv_store_q8_slots(m->ops, cmd, m->sc.k_buf, m->sc.v_buf, m->sc.idx_k,
+    if (!chonk_ops_kv_store_q8_slots(m->ops, cmd, m->sc.mqa_k, m->sc.mqa_v, m->sc.idx_k,
                                      slab_ptrs_arg, all_ptabs_arg, m->sc.slot_ids, m->sc.slot_pos,
                                      k_off, v_off, i_off, T, m->kv_max_pages, D_kv, D_idx)) goto fail;
 
@@ -4521,7 +4510,7 @@ static int mtp_forward_slots(chonk_model_t         *m,
 
     chonk_metal_cmd_barrier(cmd);
     if (need_topk) {
-        uint32_t b_step = CHONK_IDX_SCORES_CAP_FLOATS / max_n_kv;
+        uint32_t b_step = m->idx_scores_cap_floats / max_n_kv;
         if (b_step == 0) b_step = 1;
         if (b_step > T) b_step = T;
         for (uint32_t bs = 0; bs < T; bs += b_step) {
@@ -4543,7 +4532,7 @@ static int mtp_forward_slots(chonk_model_t         *m,
             chonk_metal_cmd_barrier(cmd);
         }
     }
-    if (!chonk_ops_mqa_attn_slots(m->ops, cmd, m->sc.q_buf, slab_ptrs_arg, all_ptabs_arg,
+    if (!chonk_ops_mqa_attn_slots(m->ops, cmd, m->sc.mqa_q, slab_ptrs_arg, all_ptabs_arg,
                                   m->sc.slot_ids, m->sc.slot_pos, m->sc.idx_topk, m->sc.mqa_out,
                                   k_off, v_off, T, m->kv_max_pages, H_q, D_kv, topk)) goto fail;
     chonk_metal_cmd_barrier(cmd);

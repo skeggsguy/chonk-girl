@@ -522,6 +522,34 @@ int main(void) {
         chonk_shelf_close(s);
     }
 
-    printf("test_shelf: all 10 scenarios passed\n");
+    /* Scenario 11: verify hardware/software CRC-32 matches portable IEEE 802.3 bit-by-bit reference */
+    {
+        const char *dir = fresh_dir();
+        chonk_shelf *s = chonk_shelf_open(dir, MAX_BYTES, MODEL_SHA, KV);
+        CHECK(s != NULL);
+        const int32_t tok[3] = { 7, 11, 13 };
+        uint8_t r[19], k[37], m[5]; /* odd lengths exercise 8/4/2/1-byte CRC tail paths */
+        fill(r, sizeof r, 31); fill(k, sizeof k, 32); fill(m, sizeof m, 33);
+        CHECK(chonk_shelf_put(s, tok, 3, r, sizeof r, k, sizeof k, m, sizeof m) == CHONK_SHELF_OK);
+        char path[4096];
+        CHECK(find_checkpoint(dir, NULL, path, sizeof path));
+        uint64_t got_crc = checkpoint_crc(path);
+        /* Independent bit-by-bit IEEE 802.3 CRC-32 over [tok | r | k | m] */
+        uint32_t ref = 0xFFFFFFFFu;
+        const uint8_t *parts[4] = { (const uint8_t *)tok, r, k, m };
+        const size_t   lens[4]  = { sizeof tok, sizeof r, sizeof k, sizeof m };
+        for (int p = 0; p < 4; p++) {
+            for (size_t i = 0; i < lens[p]; i++) {
+                ref ^= parts[p][i];
+                for (int b = 0; b < 8; b++)
+                    ref = (ref >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(ref & 1u)));
+            }
+        }
+        ref = ~ref;
+        CHECK(got_crc == (uint64_t)ref);
+        chonk_shelf_close(s);
+    }
+
+    printf("test_shelf: all 11 scenarios passed\n");
     return 0;
 }

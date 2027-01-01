@@ -586,6 +586,22 @@ typedef struct chonk_args_indexer {
 _Static_assert(sizeof(chonk_args_indexer_t) == 32,
                "chonk_args_indexer_t must be 32 bytes (host/MSL layout lock)");
 
+/* Parallel Split-K exact Top-K arguments (3-pass 11/11/10-bit radix + parallel
+ * deterministic compaction; 100% memcmp == 0 vs single-TG chonk_ops_indexer_topk). */
+typedef struct chonk_args_idx_topk_par {
+    uint32_t pos0;         /* ignored when use_slot_pos != 0 */
+    uint32_t T;            /* number of rows (<= 256)        */
+    uint32_t n_kv;         /* row stride of scores [T, n_kv] */
+    uint32_t topk;         /* K (e.g. 2048)                  */
+    uint32_t P;            /* threadgroups per row (1..64)   */
+    uint32_t pass;         /* 0: 31..21, 1: 20..10, 2: 9..0  */
+    uint32_t use_slot_pos; /* 0 = paged pos0+t+1, 1 = slot_pos[t]+1 */
+    uint32_t _pad;
+} chonk_args_idx_topk_par_t;
+
+_Static_assert(sizeof(chonk_args_idx_topk_par_t) == 32,
+               "chonk_args_idx_topk_par_t must be 32 bytes (host/MSL layout lock)");
+
 typedef struct chonk_args_mqa {
     uint32_t pos0;
     uint32_t T;
@@ -626,6 +642,28 @@ bool chonk_ops_lightning_indexer(chonk_ops_ctx        *ops,
                                  uint32_t               H_idx,
                                  uint32_t               D_idx,
                                  uint32_t               topk);
+
+/* Direct Top-K entry points (reference single-TG vs parallel Split-K;
+ * exposed for Tier-1 bit-exactness verification in tests/test_ops.c). */
+bool chonk_ops_indexer_topk_ref(chonk_ops_ctx        *ops,
+                                chonk_metal_cmd       *cmd,
+                                chonk_metal_buf_arg_t  scores,
+                                chonk_metal_buf_arg_t  out_topk,
+                                uint32_t               pos0,
+                                uint32_t               T,
+                                uint32_t               n_kv,
+                                uint32_t               topk);
+
+bool chonk_ops_indexer_topk_par(chonk_ops_ctx        *ops,
+                                chonk_metal_cmd       *cmd,
+                                chonk_metal_buf_arg_t  scores,
+                                chonk_metal_buf_arg_t  out_topk,
+                                const chonk_metal_buf_arg_t *slot_pos_opt,
+                                uint32_t               pos0,
+                                uint32_t               T,
+                                uint32_t               n_kv,
+                                uint32_t               topk,
+                                uint32_t               P);
 
 bool chonk_ops_mqa_attn(chonk_ops_ctx        *ops,
                         chonk_metal_cmd       *cmd,

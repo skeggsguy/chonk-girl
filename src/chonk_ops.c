@@ -49,6 +49,12 @@ enum {
     K_KV_STORE_Q8,
     K_INDEXER_SCORE,
     K_INDEXER_TOPK,
+    K_IDX_TOPK_INIT,
+    K_IDX_TOPK_HIST,
+    K_IDX_TOPK_REDUCE,
+    K_IDX_TOPK_COUNT,
+    K_IDX_TOPK_SCAN,
+    K_IDX_TOPK_COMPACT,
     K_MQA_ATTN,
     K_MOE_MXFP4_UP_GRP,
     K_MOE_MXFP4_DOWN_GRP,
@@ -116,6 +122,12 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_kv_store_q8",
     "chonk_ops_indexer_score",
     "chonk_ops_indexer_topk",
+    "chonk_ops_idx_topk_init",
+    "chonk_ops_idx_topk_hist",
+    "chonk_ops_idx_topk_reduce",
+    "chonk_ops_idx_topk_count",
+    "chonk_ops_idx_topk_scan",
+    "chonk_ops_idx_topk_compact",
     "chonk_ops_mqa_attn",
     "chonk_ops_moe_mxfp4_up_grouped",
     "chonk_ops_moe_mxfp4_down_grouped",
@@ -147,9 +159,14 @@ static const char *const k_names[K_COUNT] = {
     "chonk_ops_moe_pack_indirect",
 };
 
+#define CHONK_TOPK_PAR_MAX_T  256u
+#define CHONK_TOPK_PAR_MAX_P   64u
+#define CHONK_TOPK_PAR_STRIDE 2368u /* uint32s/row = 9,472 B */
+
 struct chonk_ops_ctx {
     chonk_metal_lib    *lib;
     chonk_metal_kernel *kern[K_COUNT];
+    chonk_metal_buffer *topk_scratch; /* 256 * 9,472 B = 2.31 MiB reusable Split-K scratch */
 };
 
 chonk_ops_ctx *chonk_ops_init(chonk_metal_ctx *ctx) {
@@ -169,11 +186,20 @@ chonk_ops_ctx *chonk_ops_init(chonk_metal_ctx *ctx) {
             return NULL;
         }
     }
+    const size_t sc_bytes = (size_t)CHONK_TOPK_PAR_MAX_T * CHONK_TOPK_PAR_STRIDE * sizeof(uint32_t);
+    ops->topk_scratch = chonk_buf_new(ctx, sc_bytes);
+    if (!ops->topk_scratch ||
+        !chonk_metal_residency_add(ctx, ops->topk_scratch) ||
+        !chonk_metal_residency_commit(ctx)) {
+        chonk_ops_free(ops);
+        return NULL;
+    }
     return ops;
 }
 
 void chonk_ops_free(chonk_ops_ctx *ops) {
     if (!ops) return;
+    if (ops->topk_scratch) chonk_buf_free(ops->topk_scratch);
     for (int i = 0; i < K_COUNT; i++) {
         if (ops->kern[i]) chonk_metal_kernel_close(ops->kern[i]);
     }
@@ -725,6 +751,77 @@ bool chonk_ops_lightning_indexer(chonk_ops_ctx       *ops,
     return dispatch(ops, K_INDEXER_TOPK, cmd, tbufs, 2, &args, sizeof(args), T, 1);
 }
 
+static uint32_t choose_topk_par_P(uint32_t T, uint32_t n_kv) {
+    uint32_t P = (n_kv + 1023u) / 1024u;
+    if (P < 1u) P = 1u;
+    if (P > CHONK_TOPK_PAR_MAX_P) P = CHONK_TOPK_PAR_MAX_P;
+    while (P > 1u && P * T > 512u) P >>= 1;
+    return P;
+}
+
+bool chonk_ops_indexer_topk_ref(chonk_ops_ctx        *ops,
+                                chonk_metal_cmd       *cmd,
+                                chonk_metal_buf_arg_t  scores,
+                                chonk_metal_buf_arg_t  out_topk,
+                                uint32_t pos0, uint32_t T, uint32_t n_kv,
+                                uint32_t topk) {
+    chonk_args_indexer_t targs = { pos0, T, n_kv, 0u, 0u, topk, 0.0f, 0u };
+    const chonk_metal_buf_arg_t tbufs[2] = { scores, out_topk };
+    return dispatch(ops, K_INDEXER_TOPK, cmd, tbufs, 2, &targs, sizeof(targs), T, 1);
+}
+
+bool chonk_ops_indexer_topk_par(chonk_ops_ctx        *ops,
+                                chonk_metal_cmd       *cmd,
+                                chonk_metal_buf_arg_t  scores,
+                                chonk_metal_buf_arg_t  out_topk,
+                                const chonk_metal_buf_arg_t *slot_pos_opt,
+                                uint32_t pos0, uint32_t T, uint32_t n_kv,
+                                uint32_t topk, uint32_t P) {
+    if (!ops || !cmd || !ops->topk_scratch || T == 0u || T > CHONK_TOPK_PAR_MAX_T) {
+        return false;
+    }
+    if (P == 0u) P = choose_topk_par_P(T, n_kv);
+    if (P > CHONK_TOPK_PAR_MAX_P) P = CHONK_TOPK_PAR_MAX_P;
+
+    const chonk_metal_buf_arg_t sc_arg = { ops->topk_scratch, 0u };
+    const chonk_metal_buf_arg_t sp_arg = slot_pos_opt ? *slot_pos_opt : sc_arg;
+    const uint32_t use_sp = slot_pos_opt ? 1u : 0u;
+
+    chonk_args_idx_topk_par_t args = { pos0, T, n_kv, topk, P, 0u, use_sp, 0u };
+
+    const chonk_metal_buf_arg_t init_b[3] = { sp_arg, sc_arg, out_topk };
+    if (!dispatch(ops, K_IDX_TOPK_INIT, cmd, init_b, 3, &args, sizeof(args), T, 1)) {
+        return false;
+    }
+    chonk_metal_cmd_barrier(cmd);
+
+    const chonk_metal_buf_arg_t hist_b[3] = { scores, sp_arg, sc_arg };
+    const chonk_metal_buf_arg_t red_b[2]  = { sp_arg, sc_arg };
+    for (uint32_t pass = 0u; pass < 3u; pass++) {
+        args.pass = pass;
+        if (!dispatch(ops, K_IDX_TOPK_HIST, cmd, hist_b, 3, &args, sizeof(args), P, T)) {
+            return false;
+        }
+        chonk_metal_cmd_barrier(cmd);
+        if (!dispatch(ops, K_IDX_TOPK_REDUCE, cmd, red_b, 2, &args, sizeof(args), T, 1)) {
+            return false;
+        }
+        chonk_metal_cmd_barrier(cmd);
+    }
+
+    args.pass = 0u;
+    if (!dispatch(ops, K_IDX_TOPK_COUNT, cmd, hist_b, 3, &args, sizeof(args), P, T)) {
+        return false;
+    }
+    chonk_metal_cmd_barrier(cmd);
+    if (!dispatch(ops, K_IDX_TOPK_SCAN, cmd, red_b, 2, &args, sizeof(args), T, 1)) {
+        return false;
+    }
+    chonk_metal_cmd_barrier(cmd);
+    const chonk_metal_buf_arg_t cmp_b[4] = { scores, sp_arg, sc_arg, out_topk };
+    return dispatch(ops, K_IDX_TOPK_COMPACT, cmd, cmp_b, 4, &args, sizeof(args), P, T);
+}
+
 bool chonk_ops_mqa_attn(chonk_ops_ctx       *ops,
                         chonk_metal_cmd      *cmd,
                         chonk_metal_buf_arg_t q,
@@ -1020,11 +1117,15 @@ bool chonk_ops_lightning_indexer_paged(chonk_ops_ctx        *ops,
         }
     } else {
         if (!dispatch(ops, K_INDEXER_SCORE_PAGED, cmd, sbufs, 5, &sargs, sizeof(sargs),
-                      (n_kv + 3u) / 4u, (T + 3u) / 4u)) {
+                      (n_kv + 63u) / 64u, (T + 3u) / 4u)) {
             return false;
         }
     }
     chonk_metal_cmd_barrier(cmd);
+    if (T <= CHONK_TOPK_PAR_MAX_T && n_kv > topk && n_kv >= 4096u) {
+        return chonk_ops_indexer_topk_par(ops, cmd, scores_scratch, out_topk,
+                                          NULL, pos0, T, n_kv, topk, 0u);
+    }
     chonk_args_indexer_t targs = {
         pos0, T, n_kv, H_idx, D_idx, topk,
         1.0f / sqrtf((float)(H_idx * D_idx)), 0u
@@ -1218,16 +1319,12 @@ bool chonk_ops_lightning_indexer_slots(chonk_ops_ctx        *ops,
         q_idx, slab_ptrs, page_tables, slot_ids, slot_pos, w_idx, scores_scratch
     };
     if (!dispatch(ops, K_INDEXER_SCORE_SLOTS, cmd, sbufs, 7, &sargs, sizeof(sargs),
-                  (max_n_kv + 3u) / 4u, B)) {
+                  (max_n_kv + 63u) / 64u, B)) {
         return false;
     }
     chonk_metal_cmd_barrier(cmd);
-    chonk_args_indexer_t targs = {
-        max_n_kv, B, max_n_kv, H_idx, D_idx, topk,
-        1.0f / sqrtf((float)(H_idx * D_idx)), 0u
-    };
-    const chonk_metal_buf_arg_t tbufs[2] = { scores_scratch, out_topk };
-    return dispatch(ops, K_INDEXER_TOPK, cmd, tbufs, 2, &targs, sizeof(targs), B, 1);
+    return chonk_ops_indexer_topk_par(ops, cmd, scores_scratch, out_topk,
+                                      &slot_pos, 0u, B, max_n_kv, topk, 0u);
 }
 
 bool chonk_ops_mqa_attn_slots(chonk_ops_ctx        *ops,
